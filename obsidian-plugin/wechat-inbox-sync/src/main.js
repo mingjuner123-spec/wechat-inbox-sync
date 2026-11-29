@@ -408,7 +408,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.25';
+const PLUGIN_RUNTIME_VERSION = '1.4.26';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -3257,6 +3257,12 @@ function supportsNewFailureHandoff(record) {
   return Date.parse(record && record.createdAt) >= Date.parse('2026-11-25T03:27:59.285Z');
 }
 
+function supportsNewXiaohongshuFallback(record) {
+  // This release only changes newly collected work. Do not let a normal sync
+  // retry turn an older record into a new paid cloud fallback submission.
+  return Date.parse(record && record.createdAt) >= Date.parse('2026-11-29T13:31:44.000Z');
+}
+
 function isExpiredXiaohongshuLinkDiagnostic(diagnostic = {}) {
   const source = diagnostic && typeof diagnostic === 'object' ? diagnostic : {};
   const request = source.request && typeof source.request === 'object' ? source.request : {};
@@ -3799,9 +3805,9 @@ function normalizeCloudFallbackSubmission(value) {
   const bindingFingerprint = String(value.bindingFingerprint || '').trim().slice(0, 80);
   const clientId = String(value.clientId || '').trim().slice(0, 180);
   const clientRequestId = String(value.clientRequestId || value.idempotencyKey || '').trim().slice(0, 240);
-    const sourceUrl = String(value.sourceUrl || value.url || '').trim().slice(0, 4096);
-    const isUrlSource = isCloudFallbackUrlSourceType(sourceType);
-    if ((!isUrlSource && (sourceType !== 'uploaded_file'
+  const sourceUrl = String(value.sourceUrl || value.url || '').trim().slice(0, 4096);
+  const isUrlSource = isCloudFallbackUrlSourceType(sourceType);
+  if ((!isUrlSource && (sourceType !== 'uploaded_file'
       || !fileID
       || !isControlledCloudFallbackFileId(fileID)))
       || (isUrlSource && !/^https?:\/\//i.test(sourceUrl))
@@ -12351,8 +12357,8 @@ function isMediaDownloadInterruptedError(error) {
 }
 
 // A Xiaohongshu CDN transfer is frequently cut mid-stream by the edge node. One
-// interrupted stream must not end the record, so the same recoverable class that
-// covers 401/403 and timeout also covers an aborted/socket-reset transfer.
+// interrupted stream must not end the record, so the existing recoverable media
+// error class also covers an aborted/socket-reset transfer.
 function isRecoverableXiaohongshuMediaDownloadError(error) {
   return isRecoverableDouyinMediaDownloadError(error)
     || isMediaDownloadInterruptedError(error)
@@ -21785,13 +21791,32 @@ class WechatObsidianInboxPlugin extends Plugin {
     const extraction = diagnostic?.extraction || {};
     const emptyLanding = (extraction.genericLanding || diagnostic?.request?.pageType === 'xiaohongshu-generic-landing')
       && !Number(extraction.bodyCharacterCount) && !Number(extraction.imageCount);
-    if ((emptyLanding && (!supportsNewFailureHandoff(record) || (responseStatus >= 400 && responseStatus < 500)))
-      || isExpiredXiaohongshuLinkDiagnostic(diagnostic || {})
-      || responseStatus === 404
-      || responseStatus === 410) {
-      // A dead link stays local: the user has to copy a new share link, and no
-      // amount of cloud capture can recover the retired one.
-      return null;
+    if (emptyLanding && !supportsNewXiaohongshuFallback(record)) {
+      // Do not revive a historical record through a newly installed client.
+      // The user must create a fresh collection record for this handoff path.
+      return {
+        gateCode: 'XIAOHONGSHU_LEGACY_HANDOFF_UNSUPPORTED',
+        gateStage: 'compatibility',
+        gateMessage: '这条历史记录不会自动补交云端；如需处理，请从小程序重新收集后再同步。',
+      };
+    }
+    if (isExpiredXiaohongshuLinkDiagnostic(diagnostic || {}) || responseStatus === 404 || responseStatus === 410) {
+      // Only affirmative unavailable/retired-link evidence is terminal. The
+      // specific 403/429 access-limit responses are handled below because an
+      // operator node may still resolve them; other 4xx responses stay gated.
+      return {
+        gateCode: 'XIAOHONGSHU_LINK_UNAVAILABLE',
+        gateStage: 'source',
+        gateMessage: '小红书原笔记当前不可访问，云端未提交；请确认原笔记仍可打开后重新复制分享链接。',
+      };
+    }
+    const recoverableAccessStatuses = new Set([403, 429]);
+    if (emptyLanding && responseStatus >= 400 && responseStatus < 500 && !recoverableAccessStatuses.has(responseStatus)) {
+      return {
+        gateCode: 'XIAOHONGSHU_RESPONSE_NOT_RETRIABLE',
+        gateStage: 'source',
+        gateMessage: '小红书原笔记返回了暂不支持自动恢复的响应，云端未提交；请确认笔记可打开后重新复制分享链接。',
+      };
     }
     const gate = await this.evaluateCloudFallbackUserGate({
       binding,
@@ -23424,6 +23449,15 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
     throwIfAborted(signal);
     const candidates = [];
+    const resolutionStages = [];
+    const recordResolutionStage = (stage, attempted, beforeCount) => {
+      resolutionStages.push({
+        stage,
+        attempted,
+        ok: attempted && candidates.length > beforeCount,
+        mediaCount: Math.max(0, candidates.length - beforeCount),
+      });
+    };
     const addCandidate = (value) => {
       const candidate = String(value && typeof value === 'object' ? value.url || value.mediaUrl || '' : value || '').trim();
       if (!/^https?:\/\//i.test(candidate) || candidates.includes(candidate)) return;
@@ -23436,7 +23470,10 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (awemeId) {
       for (const shareUrl of getDouyinMobileSharePageUrls(awemeId)) {
         throwIfAborted(signal);
+        const beforeCount = candidates.length;
+        let attempted = false;
         try {
+          attempted = true;
           const response = await requestUrl({
             url: shareUrl,
             method: 'GET',
@@ -23447,30 +23484,52 @@ class WechatObsidianInboxPlugin extends Plugin {
           if (candidates.length) break;
         } catch (error) {
           if (isAbortError(error) || (signal && signal.aborted)) throw createAbortError();
+        } finally {
+          recordResolutionStage('mobile-share', attempted, beforeCount);
         }
       }
+    } else {
+      recordResolutionStage('mobile-share', false, candidates.length);
     }
     if (awemeId && typeof this.fetchDouyinMediaResolutionWithSession === 'function') {
+      const beforeCount = candidates.length;
+      let attempted = false;
       try {
+        attempted = true;
         const sessionResolution = await this.fetchDouyinMediaResolutionWithSession(pageUrl, awemeId);
         (Array.isArray(sessionResolution && sessionResolution.mediaUrls) ? sessionResolution.mediaUrls : []).forEach(addCandidate);
       } catch (_) { /* Browser refresh below can recover an expired or incomplete API response. */ }
+      finally { recordResolutionStage('authenticated-session', attempted, beforeCount); }
+    } else {
+      recordResolutionStage('authenticated-session', false, candidates.length);
     }
     if (!candidates.length && typeof this.refreshDouyinMediaUrls === 'function') {
+      const beforeCount = candidates.length;
+      let attempted = false;
       try {
+        attempted = true;
         const refreshed = await this.refreshDouyinMediaUrls(pageUrl);
         (Array.isArray(refreshed) ? refreshed : []).forEach(addCandidate);
       } catch (error) {
         if (isAbortError(error) || signal?.aborted) throw createAbortError();
       }
+      finally { recordResolutionStage('browser-refresh', attempted, beforeCount); }
+    } else {
+      recordResolutionStage('browser-refresh', false, candidates.length);
     }
     if (!candidates.length && typeof this.renderSocialMediaUrls === 'function') {
+      const beforeCount = candidates.length;
+      let attempted = false;
       try {
+        attempted = true;
         const rendered = await this.renderSocialMediaUrls(pageUrl, { signal, targetDouyinAwemeId: awemeId });
         (Array.isArray(rendered) ? rendered : []).forEach(addCandidate);
       } catch (error) {
         if (isAbortError(error) || signal?.aborted) throw createAbortError();
       }
+      finally { recordResolutionStage('browser-render', attempted, beforeCount); }
+    } else {
+      recordResolutionStage('browser-render', false, candidates.length);
     }
     let lastError = null;
     for (const candidate of candidates.slice(0, 5)) {
@@ -23483,6 +23542,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         });
       } catch (error) {
         lastError = error;
+        resolutionStages.push({ stage: 'media-download', attempted: true, ok: false, mediaCount: candidates.length });
         if (isAbortError(error) || signal?.aborted) throw createAbortError();
       }
     }
@@ -23490,6 +23550,19 @@ class WechatObsidianInboxPlugin extends Plugin {
     error.code = 'OPERATOR_MEDIA_RESOLUTION_EMPTY';
     error.retryable = true;
     error.cause = lastError || null;
+    const mediaResolutionDiagnostic = {
+      source: 'douyin-resolution',
+      outcome: 'failed',
+      targetIdState: awemeId ? 'recognized' : 'missing',
+      targetIdRecognized: Boolean(awemeId),
+      targetStageEligible: Boolean(awemeId),
+      failureCode: error.code,
+      finalOutcome: candidates.length ? 'media-download-failed' : 'no-media-candidates',
+      mediaCandidateCount: candidates.length,
+      stages: resolutionStages,
+    };
+    error.mediaResolutionDiagnostic = mediaResolutionDiagnostic;
+    error.diagnostic = { mediaResolutionDiagnostic };
     throw error;
   }
 

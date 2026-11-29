@@ -64,6 +64,32 @@ function redactError(error) {
   const bytesSent = safeInteger(error && error.bytesSent);
   const totalBytes = safeInteger(error && error.totalBytes);
   const elapsedMs = safeInteger(error && error.elapsedMs);
+  const sourceDiagnostic = error && (error.mediaResolutionDiagnostic
+    || error.diagnostic && error.diagnostic.mediaResolutionDiagnostic);
+  const stageNames = new Set(['mobile-share', 'authenticated-session', 'browser-refresh', 'browser-render', 'media-download']);
+  const safeMediaResolutionDiagnostic = sourceDiagnostic && sourceDiagnostic.source === 'douyin-resolution'
+    && sourceDiagnostic.failureCode === 'OPERATOR_MEDIA_RESOLUTION_EMPTY'
+    ? {
+      source: 'douyin-resolution',
+      outcome: 'failed',
+      targetIdState: sourceDiagnostic.targetIdState === 'recognized' ? 'recognized' : 'missing',
+      targetIdRecognized: sourceDiagnostic.targetIdRecognized === true,
+      targetStageEligible: sourceDiagnostic.targetStageEligible === true,
+      failureCode: 'OPERATOR_MEDIA_RESOLUTION_EMPTY',
+      finalOutcome: sourceDiagnostic.finalOutcome === 'media-download-failed' ? 'media-download-failed' : 'no-media-candidates',
+      mediaCandidateCount: safeInteger(sourceDiagnostic.mediaCandidateCount) === null
+        ? 0 : Math.min(safeInteger(sourceDiagnostic.mediaCandidateCount), 20),
+      stages: (Array.isArray(sourceDiagnostic.stages) ? sourceDiagnostic.stages : [])
+        .slice(0, 12)
+        .filter(item => item && stageNames.has(item.stage))
+        .map(item => ({
+          stage: item.stage,
+          attempted: item.attempted === true,
+          ok: item.ok === true,
+          mediaCount: safeInteger(item.mediaCount) === null ? 0 : Math.min(safeInteger(item.mediaCount), 20),
+        })),
+    }
+    : null;
   return {
     code,
     ...(['body_empty', 'captcha', 'unavailable', 'timeout', 'request_failed'].includes(error && error.nodeFailure) ? { nodeFailure: error.nodeFailure } : {}),
@@ -72,6 +98,7 @@ function redactError(error) {
     ...(bytesSent !== null ? { bytesSent } : {}),
     ...(totalBytes !== null ? { totalBytes } : {}),
     ...(elapsedMs !== null ? { elapsedMs } : {}),
+    ...(safeMediaResolutionDiagnostic ? { mediaResolutionDiagnostic: safeMediaResolutionDiagnostic } : {}),
   };
 }
 

@@ -53,12 +53,20 @@ function stubSubmit(plugin, job) {
 
 async function run() {
   // A blank landing page alone cannot establish that the original note expired.
-  for (const [status, unavailablePage, shouldSubmit] of [[200, false, true], [404, false, false], [410, false, false], [200, true, false]]) {
+  for (const [status, unavailablePage, shouldSubmit, expectedCode] of [
+    [200, false, true, ''],
+    [403, false, true, ''],
+    [429, false, true, ''],
+    [400, false, false, 'XIAOHONGSHU_RESPONSE_NOT_RETRIABLE'],
+    [404, false, false, 'XIAOHONGSHU_LINK_UNAVAILABLE'],
+    [410, false, false, 'XIAOHONGSHU_LINK_UNAVAILABLE'],
+    [200, true, false, 'XIAOHONGSHU_LINK_UNAVAILABLE'],
+  ]) {
     const plugin = fixture();
     plugin.settings.cloudFallbackEnabled = true;
     const gates = stubGate(plugin, { allowed: true });
     const sent = stubSubmit(plugin, { status: 'queued', jobId: 'job-landing' });
-    const attempt = plugin.maybeSubmitXiaohongshuCloudFallback({ id: 'record-landing', createdAt: '2026-11-26T00:00:00Z' }, {
+    const attempt = plugin.maybeSubmitXiaohongshuCloudFallback({ id: 'record-landing', createdAt: '2026-11-29T13:32:00Z' }, {
       url: SHARE_URL, binding: { token: 'fixture' },
       linkDiagnostic: { request: { pageType: 'unexpected-host', responseStatus: status },
         extraction: { genericLanding: true, unavailablePage, bodyCharacterCount: 0, imageCount: 0 } },
@@ -67,10 +75,32 @@ async function run() {
       await assert.rejects(attempt, { code: 'CLOUD_FALLBACK_QUEUED' });
       assert.deepEqual(sent.map(call => call.sourceUrl), [SHARE_URL]);
     } else {
-      assert.equal(await attempt, null);
+      const decision = await attempt;
+      assert.equal(decision.gateCode, expectedCode);
+      assert.equal(decision.gateStage, 'source');
+      const { attachFallbackDecision, sanitizeFallbackDecision } = require('../obsidian-plugin/wechat-inbox-sync/src/fallback-decision');
+      const error = attachFallbackDecision(new Error('未取得小红书内容'), decision);
+      assert.deepEqual(sanitizeFallbackDecision(error.diagnostic.cloudFallback), {
+        status: 'not_submitted', code: expectedCode, stage: 'source',
+      });
     }
     assert.equal(gates.length, Number(shouldSubmit));
     assert.equal(sent.length, Number(shouldSubmit));
+  }
+  {
+    const plugin = fixture();
+    plugin.settings.cloudFallbackEnabled = true;
+    const gates = stubGate(plugin, { allowed: true });
+    const submissions = stubSubmit(plugin, { status: 'queued', jobId: 'job-legacy' });
+    const decision = await plugin.maybeSubmitXiaohongshuCloudFallback({ id: 'record-legacy', createdAt: '2026-11-24T00:00:00Z' }, {
+      url: SHARE_URL, binding: { token: 'fixture' },
+      linkDiagnostic: { request: { pageType: 'xiaohongshu-generic-landing', responseStatus: 403 },
+        extraction: { genericLanding: true, bodyCharacterCount: 0, imageCount: 0 } },
+    });
+    assert.equal(decision.gateCode, 'XIAOHONGSHU_LEGACY_HANDOFF_UNSUPPORTED');
+    assert.equal(decision.gateStage, 'compatibility');
+    assert.equal(gates.length, 0);
+    assert.equal(submissions.length, 0, 'historical records are not replayed or submitted');
   }
   for (const code of ['AbortError', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN']) {
     const plugin = fixture();
@@ -81,7 +111,7 @@ async function run() {
       calls++;
       throw Object.assign(new Error('fixture'), code === 'AbortError' ? { name: code } : { code });
     };
-    await assert.rejects(plugin.maybeSubmitXiaohongshuCloudFallback({ id: 'fixture', createdAt: '2026-11-26T00:00:00Z' },
+    await assert.rejects(plugin.maybeSubmitXiaohongshuCloudFallback({ id: 'fixture', createdAt: '2026-11-29T13:32:00Z' },
       { url: SHARE_URL, binding: {token: 'fixture'}, linkDiagnostic: { extraction: {genericLanding: true} } }),
       error => error.name === code || error.code === code);
     assert.equal(calls, 1);
