@@ -45,7 +45,58 @@ async function providerFailure(mode) {
     }
   } finally { await node.stop(); }
 }
+async function douyinResolutionDiagnosticFlow() {
+  let issued = false;
+  const completions = [];
+  const plugin = {
+    settings: {},
+    uploadWorkerMediaForJob() {},
+    getLocalAsrInstallStatus: () => ({ ready: false, ffmpegPath: 'fixture' }),
+    acquireOperatorDouyinMediaToTempFile: async () => {
+      const error = Object.assign(new Error('secret URL must not be sent'), { code: 'OPERATOR_MEDIA_RESOLUTION_EMPTY' });
+      error.diagnostic = { mediaResolutionDiagnostic: {
+        source: 'douyin-resolution', outcome: 'failed', targetIdState: 'recognized',
+        targetIdRecognized: true, targetStageEligible: true, failureCode: 'OPERATOR_MEDIA_RESOLUTION_EMPTY',
+        finalOutcome: 'no-media-candidates', mediaCandidateCount: 0,
+        stages: [
+          { stage: 'mobile-share', attempted: true, ok: false, mediaCount: 0, error: 'https://private.invalid/?token=secret' },
+          { stage: 'browser-render', attempted: false, ok: false, mediaCount: 0 },
+          { stage: 'unexpected', attempted: true, ok: true, mediaCount: 99 },
+        ],
+        sourceUrl: 'https://private.invalid/?token=secret',
+      } };
+      throw error;
+    },
+  };
+  const node = createOperatorMediaNode({ plugin, env, setTimer: () => 1, clearTimer() {}, request: async (route, body) => {
+    if (route.endsWith('/claim')) {
+      if (body.phases[0] !== 'media' || issued) return { jobs: [] };
+      issued = true;
+      return { jobs: [{ jobId: 'douyin-resolution', attemptId: 'attempt', fencingVersion: 1, leaseToken: 'fixture', phase: 'media', sourceType: 'douyin_url', sourceUrl: 'https://www.douyin.com/video/123456789' }] };
+    }
+    if (route.endsWith('/complete')) { completions.push(body); return {}; }
+    return {};
+  } });
+  node.start();
+  try {
+    await node.poll();
+    const error = completions[0] && completions[0].error;
+    assert.equal(error.code, 'OPERATOR_MEDIA_RESOLUTION_EMPTY');
+    assert.deepEqual(error.mediaResolutionDiagnostic, {
+      source: 'douyin-resolution', outcome: 'failed', targetIdState: 'recognized',
+      targetIdRecognized: true, targetStageEligible: true, failureCode: 'OPERATOR_MEDIA_RESOLUTION_EMPTY',
+      finalOutcome: 'no-media-candidates', mediaCandidateCount: 0,
+      stages: [
+        { stage: 'mobile-share', attempted: true, ok: false, mediaCount: 0 },
+        { stage: 'browser-render', attempted: false, ok: false, mediaCount: 0 },
+      ],
+    });
+    assert.equal(JSON.stringify(error).includes('private.invalid'), false);
+    assert.equal(JSON.stringify(error).includes('secret'), false);
+  } finally { await node.stop(); }
+}
 async function run() {
+  await douyinResolutionDiagnosticFlow();
   // End-to-end node dispatch: idle ASR never uploads; busy/failed local work
   // hands off the already captured audio, without acquiring a second job.
   for (const mode of ['idle', 'busy', 'raced', 'preflight-raced', 'failed', 'empty', 'no-speech', 'no-speech-markers', 'no-speech-linux', 'cancelled']) {

@@ -4872,8 +4872,12 @@ var require_fallback_decision = __commonJS({
       "LOCAL_COMPONENT_SETUP_REQUIRED",
       "DOUYIN_LOGIN_REQUIRED",
       "DOUYIN_RESOLVER_NOT_INSTALLED",
-      "SOURCE_UNAVAILABLE"
+      "SOURCE_UNAVAILABLE",
+      "XIAOHONGSHU_LINK_UNAVAILABLE",
+      "XIAOHONGSHU_LEGACY_HANDOFF_UNSUPPORTED",
+      "XIAOHONGSHU_RESPONSE_NOT_RETRIABLE"
     ]);
+    var GATE_STAGES = /* @__PURE__ */ new Set(["eligibility", "source", "compatibility", "submission"]);
     function sanitizeFallbackDecision2(value) {
       const terminalCodes = /* @__PURE__ */ new Set(["OPERATOR_WECHAT_ARTICLE_EMPTY", "OPERATOR_WECHAT_ARTICLE_CAPTCHA", "OPERATOR_MEDIA_ACQUIRE_EMPTY", "OPERATOR_MEDIA_RESOLUTION_EMPTY", "CLOUD_MEDIA_UPLOAD_TIMEOUT", "CLOUD_MEDIA_UPLOAD_FAILED", "CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED", "OPERATOR_DOUBAO_ACCESS_DENIED", "OPERATOR_ASR_EMPTY", "OPERATOR_NODE_FAILED", "CLOUD_FALLBACK_EXPIRED", "CLOUD_FALLBACK_DISPATCH_RETIRED"]);
       if (value && value.status === "failed" && terminalCodes.has(value.code)) {
@@ -4881,12 +4885,17 @@ var require_fallback_decision = __commonJS({
       }
       if (!value || value.status !== "not_submitted") return null;
       const code = GATE_CODES.has(value.code) ? value.code : "CLOUD_FALLBACK_SUBMIT_FAILED";
-      return { status: "not_submitted", code, stage: code === "CLOUD_FALLBACK_SUBMIT_FAILED" ? "submission" : "eligibility" };
+      const stage = GATE_STAGES.has(value.stage) ? value.stage : code === "CLOUD_FALLBACK_SUBMIT_FAILED" ? "submission" : "eligibility";
+      return { status: "not_submitted", code, stage };
     }
     __name(sanitizeFallbackDecision2, "sanitizeFallbackDecision");
     function attachFallbackDecision2(error, decision) {
       if (!error || !decision || !decision.gateMessage) return error;
-      error.diagnostic = { ...error.diagnostic || {}, cloudFallback: sanitizeFallbackDecision2({ status: "not_submitted", code: decision.gateCode }) };
+      error.diagnostic = { ...error.diagnostic || {}, cloudFallback: sanitizeFallbackDecision2({
+        status: "not_submitted",
+        code: decision.gateCode,
+        stage: decision.gateStage
+      }) };
       error.cloudFallbackGateMessage = decision.gateMessage;
       error.message = [error.message, decision.gateMessage].filter(Boolean).join("；");
       return error;
@@ -16294,6 +16303,24 @@ var require_operator_media_node = __commonJS({
       const bytesSent = safeInteger(error && error.bytesSent);
       const totalBytes = safeInteger(error && error.totalBytes);
       const elapsedMs = safeInteger(error && error.elapsedMs);
+      const sourceDiagnostic = error && (error.mediaResolutionDiagnostic || error.diagnostic && error.diagnostic.mediaResolutionDiagnostic);
+      const stageNames = /* @__PURE__ */ new Set(["mobile-share", "authenticated-session", "browser-refresh", "browser-render", "media-download"]);
+      const safeMediaResolutionDiagnostic = sourceDiagnostic && sourceDiagnostic.source === "douyin-resolution" && sourceDiagnostic.failureCode === "OPERATOR_MEDIA_RESOLUTION_EMPTY" ? {
+        source: "douyin-resolution",
+        outcome: "failed",
+        targetIdState: sourceDiagnostic.targetIdState === "recognized" ? "recognized" : "missing",
+        targetIdRecognized: sourceDiagnostic.targetIdRecognized === true,
+        targetStageEligible: sourceDiagnostic.targetStageEligible === true,
+        failureCode: "OPERATOR_MEDIA_RESOLUTION_EMPTY",
+        finalOutcome: sourceDiagnostic.finalOutcome === "media-download-failed" ? "media-download-failed" : "no-media-candidates",
+        mediaCandidateCount: safeInteger(sourceDiagnostic.mediaCandidateCount) === null ? 0 : Math.min(safeInteger(sourceDiagnostic.mediaCandidateCount), 20),
+        stages: (Array.isArray(sourceDiagnostic.stages) ? sourceDiagnostic.stages : []).slice(0, 12).filter((item) => item && stageNames.has(item.stage)).map((item) => ({
+          stage: item.stage,
+          attempted: item.attempted === true,
+          ok: item.ok === true,
+          mediaCount: safeInteger(item.mediaCount) === null ? 0 : Math.min(safeInteger(item.mediaCount), 20)
+        }))
+      } : null;
       return {
         code,
         ...["body_empty", "captcha", "unavailable", "timeout", "request_failed"].includes(error && error.nodeFailure) ? { nodeFailure: error.nodeFailure } : {},
@@ -16301,7 +16328,8 @@ var require_operator_media_node = __commonJS({
         ...Number.isInteger(error && error.uploadAttempts) && error.uploadAttempts >= 0 && error.uploadAttempts <= 2 ? { uploadAttempts: error.uploadAttempts } : {},
         ...bytesSent !== null ? { bytesSent } : {},
         ...totalBytes !== null ? { totalBytes } : {},
-        ...elapsedMs !== null ? { elapsedMs } : {}
+        ...elapsedMs !== null ? { elapsedMs } : {},
+        ...safeMediaResolutionDiagnostic ? { mediaResolutionDiagnostic: safeMediaResolutionDiagnostic } : {}
       };
     }
     __name(redactError, "redactError");
@@ -24471,7 +24499,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.25";
+var PLUGIN_RUNTIME_VERSION = "1.4.26";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -26756,6 +26784,10 @@ function supportsNewFailureHandoff(record) {
   return Date.parse(record && record.createdAt) >= Date.parse("2026-11-25T03:27:59.285Z");
 }
 __name(supportsNewFailureHandoff, "supportsNewFailureHandoff");
+function supportsNewXiaohongshuFallback(record) {
+  return Date.parse(record && record.createdAt) >= Date.parse("2026-11-29T13:31:44.000Z");
+}
+__name(supportsNewXiaohongshuFallback, "supportsNewXiaohongshuFallback");
 function isExpiredXiaohongshuLinkDiagnostic(diagnostic = {}) {
   const source = diagnostic && typeof diagnostic === "object" ? diagnostic : {};
   const request = source.request && typeof source.request === "object" ? source.request : {};
@@ -43296,8 +43328,27 @@ ${installation}`, "sync-install-diagnostic.txt");
     const responseStatus = Number(diagnostic && diagnostic.request && diagnostic.request.responseStatus) || 0;
     const extraction = (diagnostic == null ? void 0 : diagnostic.extraction) || {};
     const emptyLanding = (extraction.genericLanding || ((_a = diagnostic == null ? void 0 : diagnostic.request) == null ? void 0 : _a.pageType) === "xiaohongshu-generic-landing") && !Number(extraction.bodyCharacterCount) && !Number(extraction.imageCount);
-    if (emptyLanding && (!supportsNewFailureHandoff(record) || responseStatus >= 400 && responseStatus < 500) || isExpiredXiaohongshuLinkDiagnostic(diagnostic || {}) || responseStatus === 404 || responseStatus === 410) {
-      return null;
+    if (emptyLanding && !supportsNewXiaohongshuFallback(record)) {
+      return {
+        gateCode: "XIAOHONGSHU_LEGACY_HANDOFF_UNSUPPORTED",
+        gateStage: "compatibility",
+        gateMessage: "这条历史记录不会自动补交云端；如需处理，请从小程序重新收集后再同步。"
+      };
+    }
+    if (isExpiredXiaohongshuLinkDiagnostic(diagnostic || {}) || responseStatus === 404 || responseStatus === 410) {
+      return {
+        gateCode: "XIAOHONGSHU_LINK_UNAVAILABLE",
+        gateStage: "source",
+        gateMessage: "小红书原笔记当前不可访问，云端未提交；请确认原笔记仍可打开后重新复制分享链接。"
+      };
+    }
+    const recoverableAccessStatuses = /* @__PURE__ */ new Set([403, 429]);
+    if (emptyLanding && responseStatus >= 400 && responseStatus < 500 && !recoverableAccessStatuses.has(responseStatus)) {
+      return {
+        gateCode: "XIAOHONGSHU_RESPONSE_NOT_RETRIABLE",
+        gateStage: "source",
+        gateMessage: "小红书原笔记返回了暂不支持自动恢复的响应，云端未提交；请确认笔记可打开后重新复制分享链接。"
+      };
     }
     const gate = await this.evaluateCloudFallbackUserGate({
       binding,
@@ -44908,6 +44959,15 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     throwIfAborted(signal);
     const candidates = [];
+    const resolutionStages = [];
+    const recordResolutionStage = /* @__PURE__ */ __name((stage, attempted, beforeCount) => {
+      resolutionStages.push({
+        stage,
+        attempted,
+        ok: attempted && candidates.length > beforeCount,
+        mediaCount: Math.max(0, candidates.length - beforeCount)
+      });
+    }, "recordResolutionStage");
     const addCandidate = /* @__PURE__ */ __name((value) => {
       const candidate = String(value && typeof value === "object" ? value.url || value.mediaUrl || "" : value || "").trim();
       if (!/^https?:\/\//i.test(candidate) || candidates.includes(candidate)) return;
@@ -44917,7 +44977,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     if (awemeId) {
       for (const shareUrl of getDouyinMobileSharePageUrls(awemeId)) {
         throwIfAborted(signal);
+        const beforeCount = candidates.length;
+        let attempted = false;
         try {
+          attempted = true;
           const response = await requestUrl({
             url: shareUrl,
             method: "GET",
@@ -44927,31 +44990,56 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           if (candidates.length) break;
         } catch (error2) {
           if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
+        } finally {
+          recordResolutionStage("mobile-share", attempted, beforeCount);
         }
       }
+    } else {
+      recordResolutionStage("mobile-share", false, candidates.length);
     }
     if (awemeId && typeof this.fetchDouyinMediaResolutionWithSession === "function") {
+      const beforeCount = candidates.length;
+      let attempted = false;
       try {
+        attempted = true;
         const sessionResolution = await this.fetchDouyinMediaResolutionWithSession(pageUrl, awemeId);
         (Array.isArray(sessionResolution && sessionResolution.mediaUrls) ? sessionResolution.mediaUrls : []).forEach(addCandidate);
       } catch (_) {
+      } finally {
+        recordResolutionStage("authenticated-session", attempted, beforeCount);
       }
+    } else {
+      recordResolutionStage("authenticated-session", false, candidates.length);
     }
     if (!candidates.length && typeof this.refreshDouyinMediaUrls === "function") {
+      const beforeCount = candidates.length;
+      let attempted = false;
       try {
+        attempted = true;
         const refreshed = await this.refreshDouyinMediaUrls(pageUrl);
         (Array.isArray(refreshed) ? refreshed : []).forEach(addCandidate);
       } catch (error2) {
         if (isAbortError(error2) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
+      } finally {
+        recordResolutionStage("browser-refresh", attempted, beforeCount);
       }
+    } else {
+      recordResolutionStage("browser-refresh", false, candidates.length);
     }
     if (!candidates.length && typeof this.renderSocialMediaUrls === "function") {
+      const beforeCount = candidates.length;
+      let attempted = false;
       try {
+        attempted = true;
         const rendered = await this.renderSocialMediaUrls(pageUrl, { signal, targetDouyinAwemeId: awemeId });
         (Array.isArray(rendered) ? rendered : []).forEach(addCandidate);
       } catch (error2) {
         if (isAbortError(error2) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
+      } finally {
+        recordResolutionStage("browser-render", attempted, beforeCount);
       }
+    } else {
+      recordResolutionStage("browser-render", false, candidates.length);
     }
     let lastError = null;
     for (const candidate of candidates.slice(0, 5)) {
@@ -44964,6 +45052,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         });
       } catch (error2) {
         lastError = error2;
+        resolutionStages.push({ stage: "media-download", attempted: true, ok: false, mediaCount: candidates.length });
         if (isAbortError(error2) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
       }
     }
@@ -44971,6 +45060,19 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     error.code = "OPERATOR_MEDIA_RESOLUTION_EMPTY";
     error.retryable = true;
     error.cause = lastError || null;
+    const mediaResolutionDiagnostic = {
+      source: "douyin-resolution",
+      outcome: "failed",
+      targetIdState: awemeId ? "recognized" : "missing",
+      targetIdRecognized: Boolean(awemeId),
+      targetStageEligible: Boolean(awemeId),
+      failureCode: error.code,
+      finalOutcome: candidates.length ? "media-download-failed" : "no-media-candidates",
+      mediaCandidateCount: candidates.length,
+      stages: resolutionStages
+    };
+    error.mediaResolutionDiagnostic = mediaResolutionDiagnostic;
+    error.diagnostic = { mediaResolutionDiagnostic };
     throw error;
   }
   /**
