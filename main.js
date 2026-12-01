@@ -24622,7 +24622,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.28";
+var PLUGIN_RUNTIME_VERSION = "1.4.29";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -49287,13 +49287,16 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
       if (post.hasVideo) {
         if (!successful.length && !silent.length || failures.length || (post.expectedVideoCount || 0) > videoUrls.length || (post.expectedVideoCount || 0) > 8) {
-          return await this.maybeSubmitXVideoCloudFallback(record, {
-            url,
-            binding,
-            signal,
-            title: pageTitle,
-            localError: failures[0] || "X 视频媒体获取或转写未完成"
-          });
+          if ((binding == null ? void 0 : binding.token) && this.settings.cloudFallbackEnabled === true) {
+            return await this.maybeSubmitXVideoCloudFallback(record, {
+              url,
+              binding,
+              signal,
+              title: pageTitle,
+              localError: failures[0] || "X 视频媒体获取或转写未完成"
+            });
+          }
+          if (!failures.length) failures.push("X 视频媒体获取或转写未完成");
         }
         if (successful.length) {
           videoTranscript = successful.map((item) => item.text).join("\n\n");
