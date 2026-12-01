@@ -176,6 +176,7 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
   plugin.showSyncProgress = () => {};
   plugin.refreshProAndMaybePromptLocalComponentInstall = async () => {};
   plugin.autoSyncController = null;
+  plugin.writeSettingsGuard = () => {};
   // The cloud fallback gate only lets a fully set-up Pro user reach the paid
   // path. Default the fixture to that state; individual tests opt out.
   plugin.getProFeatureAccessStatus = async () => ({
@@ -1275,6 +1276,102 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
   assert.strictEqual(replayBody.clientRequestId, firstUncertainRequestId, 'retry after uncertain POST must reuse its persisted URL idempotency key across generations');
   assert.strictEqual((replayPlugin.settings.cloudFallbackSubmissions || []).length, 0);
 
+
+  // Exercise the real pending POST recovery with a current record snapshot.
+  for (const explicit of [false, true]) {
+    const p = makePlugin();
+    p.settings.cloudFallbackSubmissions = structuredClone(uncertainPlugin.settings.cloudFallbackSubmissions);
+    p.currentProcessingContext = { recordId: 'record-idempotent', attemptId: 'attempt-current-123456', recordSnapshot: { id: 'record-idempotent', retryCount: 1 } };
+    let bodySeen;
+    p.requestJson = async (_path, _method, body) => {
+      bodySeen = body;
+      return { data: { jobId: 'same-accepted-job', status: 'queued', sourceType: body.sourceType, sourceUrl: body.sourceUrl } };
+    };
+    await assert.rejects(p.resumePendingCloudFallbackSubmission({ recordId: 'record-idempotent', sourceUrl: 'https://www.douyin.com/video/idempotent', binding: p.settings.bindings[0], ...(explicit ? { retryCount: 1 } : {}) }), e => e.code === 'CLOUD_FALLBACK_QUEUED');
+    assert.equal(bodySeen.recordRetryCount, 1);
+    assert.equal(bodySeen.sourceAttemptId, 'attempt-current-123456');
+    assert.equal(bodySeen.clientRequestId, firstUncertainRequestId);
+    assert.equal(p.settings.cloudFallbackJobs.length, 1);
+    assert.equal(p.settings.cloudFallbackJobs[0].jobId, 'same-accepted-job');
+  }
+  const noContextReplay = makePlugin();
+  noContextReplay.settings.cloudFallbackSubmissions = structuredClone(uncertainPlugin.settings.cloudFallbackSubmissions);
+  noContextReplay.currentProcessingContext = { recordId: 'different-record', attemptId: 'must-not-be-used', recordSnapshot: { retryCount: 9 } };
+  noContextReplay.requestJson = async (_path, _method, body) => {
+    assert.equal(body.recordRetryCount, 0);
+    assert.equal(body.sourceAttemptId, undefined);
+    assert.equal(body.clientRequestId, firstUncertainRequestId);
+    return { data: { jobId: 'no-context-job', status: 'queued' } };
+  };
+  await assert.rejects(noContextReplay.resumePendingCloudFallbackSubmission({ recordId: 'record-idempotent', sourceUrl: 'https://www.douyin.com/video/idempotent', binding: noContextReplay.settings.bindings[0] }), e => e.code === 'CLOUD_FALLBACK_QUEUED');
+
+  for (const code of ['SOURCE_ATTEMPT_CONFLICT', 'RECORD_GENERATION_CONFLICT']) {
+    const p = makePlugin();
+    p.settings.cloudFallbackSubmissions = structuredClone(uncertainPlugin.settings.cloudFallbackSubmissions);
+    p.requestJson = async () => { throw Object.assign(new Error('timeout word in a deterministic rejection'), { code, statusCode: 409 }); };
+    await assert.rejects(p.resumePendingCloudFallbackSubmission({ recordId: 'record-idempotent', sourceUrl: 'https://www.douyin.com/video/idempotent', binding: p.settings.bindings[0] }), e => e.code === code && e.diagnostic.cloudFallback.code === code && e.diagnostic.cloudFallback.status === 'not_submitted');
+    assert.equal(p.settings.cloudFallbackSubmissions.length, 0);
+    assert.equal(p.settings.cloudFallbackJobs.length, 0);
+  }
+
+  for (const uploaded of [false, true]) for (const response of [
+    { statusCode: 403, code: 'FORBIDDEN' },
+    { statusCode: 409, code: 'SOURCE_ATTEMPT_CONFLICT' },
+    { statusCode: 409, code: 'RECORD_GENERATION_CONFLICT' },
+    { statusCode: 200 },
+  ]) {
+    const p = makePlugin(); p.settings.aiProvider = 'local';
+    p.runLocalTranscription = async (_url, opts) => {
+      if (uploaded) await opts.onInputPathReady(mediaPath);
+      throw Object.assign(new Error('local error'), { code: 'LOCAL_ASR_FAILED' });
+    };
+    p.uploadLocalMediaForCloudFallback = async () => ({ fileID: 'cloud://bucket/safe-test.mp3' });
+    p.requestJson = async () => {
+      if (response.statusCode === 200) return { data: {} };
+      throw Object.assign(new Error('sensitive response must not be attached'), response);
+    };
+    await assert.rejects(p.runConfiguredTranscription('https://media.example.test/test.mp4', {
+      recordId: 'record-rejected', binding: p.settings.bindings[0],
+      ...(uploaded ? { preserveLocalMediaForCloudFallback: true } : { sourceUrl: 'https://www.douyin.com/video/rejected' }),
+    }), e => {
+      if (response.statusCode === 200) return e.code === 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
+      assert.equal(e.code, 'LOCAL_ASR_FAILED');
+      assert.deepEqual(e.diagnostic.cloudFallback, { status: 'not_submitted', stage: 'submission', code: response.code === 'FORBIDDEN' ? 'CLOUD_FALLBACK_SUBMIT_FAILED' : response.code });
+      assert(!JSON.stringify(e.diagnostic).includes('sensitive'));
+      return true;
+    });
+    assert.equal(p.settings.cloudFallbackJobs.length, 0, 'a rejection or malformed success never produces a queued job');
+  }
+
+
+  for (const identity of ['target-id-matched', 'target-id-mismatch', 'target-id-unverified']) {
+    const p = makePlugin(); let resolverCalls = 0; let resolverDownloads = 0; const budgets = [];
+    p.resolveOperatorDouyinSourceUrl = async () => 'https://www.douyin.com/video/1234567890123456789';
+    p.fetchDouyinMediaResolutionWithSession = async () => ({ mediaUrls: Array.from({ length: 20 }, (_, i) => 'https://media.example.test/stale-' + i + '.mp4') });
+    p.resolveDouyinMediaWithLocalResolver = async (url, id) => {
+      assert.equal(id, '1234567890123456789'); assert(url.includes('/video/'));
+      resolverCalls++; return { identityOutcome: identity, mediaUrls: ['https://media.example.test/resolver.mp4'] };
+    };
+    p.downloadMediaToTempFile = async (url, options) => {
+      budgets.push(options.douyinRefreshBudget);
+      if (url.endsWith('/resolver.mp4')) { resolverDownloads++; return mediaPath; }
+      throw Object.assign(new Error('stale candidate'), { statusCode: 403 });
+    };
+    const result = p.acquireOperatorDouyinMediaToTempFile('https://v.douyin.com/short-test/');
+    if (identity === 'target-id-matched') assert.equal(await result, mediaPath);
+    else await assert.rejects(result, e => e.code === 'OPERATOR_MEDIA_RESOLUTION_EMPTY' && e.mediaResolutionDiagnostic.stages.some(x => x.stage === 'local-yt-dlp' && x.ok === false));
+    assert.equal(resolverCalls, 1); assert.equal(resolverDownloads, identity === 'target-id-matched' ? 1 : 0);
+    assert(budgets.every(b => b === budgets[0]), 'all candidates share the same refresh budget');
+  }
+  {
+    const p = makePlugin(); let refreshes = 0;
+    p.downloadArrayBuffer = async () => { throw Object.assign(new Error('HTTP 403'), { status: 403, statusCode: 403 }); };
+    p.downloadMediaArrayBufferWithSession = p.downloadArrayBuffer;
+    p.refreshDouyinMediaUrls = async () => { refreshes++; return []; };
+    const budget = { remaining: 1 };
+    for (let i = 0; i < 3; i++) await assert.rejects(p.downloadMediaToTempFile('https://media.example.test/candidate.mp4', { sourceUrl: 'https://www.douyin.com/video/1234567890123456789', douyinRefreshBudget: budget }));
+    assert.equal(refreshes, 1, 'candidate download retries must not reopen the same page repeatedly');
+  }
   const operatorResolutionPlugin = Object.create(PluginClass.prototype);
   const operatorResolutionCalls = [];
   operatorResolutionPlugin.fetchDouyinMediaResolutionWithSession = async (pageUrl, awemeId) => {
