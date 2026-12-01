@@ -1,0 +1,10 @@
+'use strict';
+const assert=require('node:assert/strict');const {createOperatorMediaNode}=require('../obsidian-plugin/wechat-inbox-sync/src/operator-media-node');
+const cutoff='2026-12-01T00:00:00.000Z';
+async function scenario(mode){let queries=0,handled=0,claimed=false;const originals=Array.from({length:9},(_,i)=>({schema:1,workerId:'node',jobId:'old-'+i,submitted:true,requestId:'fixture-'+i,createdAt:'2099-01-01T00:00:00Z'}));
+ const plugin={settings:{},getLocalAsrInstallStatus:()=>({ready:true,ffmpegPath:'fixture'}),isOperatorLocalAsrAvailable:()=>true,getOperatorDoubaoPendingTasks:()=>originals,queryOperatorDoubaoTranscription:async()=>{queries++;throw Error('must not query historical provider');},clearOperatorDoubaoTask:()=>{throw Error('must preserve old state');},acquireOperatorXVideoContent:async()=>{handled++;return {transcription:'fixture',content:{markdown:'fixture'}};}};
+ const env={WECHAT_INBOX_OPERATOR_NODE_ENABLED:'1',WECHAT_INBOX_OPERATOR_NODE_ID:'node',WECHAT_INBOX_OPERATOR_NODE_TOKEN:'fixture',WECHAT_INBOX_OPERATOR_TASKS_NOT_BEFORE:mode==='invalid'?'invalid':cutoff};
+ const node=createOperatorMediaNode({plugin,env,setTimer:()=>1,clearTimer(){},request:async(route,body)=>{if(route.endsWith('/claim')){assert.equal(body.tasksNotBefore,cutoff);const jobs=claimed?[]:[{jobId:'new',attemptId:'attempt',leaseToken:'fixture',fencingVersion:1,phase:'media',sourceType:'x_url',sourceUrl:'https://x.com/example/status/123',dispatchEligibleAt:mode==='old'?'2026-11-30T00:00:00.000Z':'2026-12-01T01:00:00.000Z'}];claimed=true;return {data:{jobs,...(mode==='missing'?{}:{taskFence:{applied:true,tasksNotBefore:cutoff}})}};}return {};}});
+ node.start();try{await node.poll();assert.equal(queries,0);assert.equal(originals.length,9);assert.equal(handled,mode==='ok'?1:0);}finally{await node.stop();}
+}
+(async()=>{for(const mode of ['ok','old','missing','invalid'])await scenario(mode);console.log('Operator service cutoff handshake, old/unknown pending preservation, no replay PASS');})().catch(e=>{console.error(e);process.exitCode=1;});

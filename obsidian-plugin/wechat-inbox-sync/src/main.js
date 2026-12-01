@@ -1,3 +1,4 @@
+const xVideoDownload = require('./x-video-download');
 const { articleFailureKind, recoverMediaUpload } = require('./operator-recovery');
 const { runOperatorDoubaoTask, parseOperatorDoubaoState } = require('./operator-doubao-task');
 const operatorLinuxAsr = require('./operator-linux-asr');
@@ -408,7 +409,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.27';
+const PLUGIN_RUNTIME_VERSION = '1.4.28';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -3909,6 +3910,7 @@ function isCloudFallbackTerminalRecord(record) {
     || !metadata.cloudFallbackJobId
     || isCloudFallbackPendingRecord(record)) return false;
   const status = String(metadata.cloudFallbackStatus || metadata.transcriptionStatus || '').trim().toLowerCase();
+  if (status === 'no_speech' && metadata.platform === 'X' && metadata.markdown && metadata.noSpeechEvidence === 'cloud-confirmed-no-speech') return false;
   if (!['no_speech', 'failed', 'needs_action', 'cancelled'].includes(status)) return false;
   if (Object.prototype.hasOwnProperty.call(metadata, 'cloudFallbackRecordRetryCount')) {
     return normalizeCloudFallbackRecordRetryCount(metadata.cloudFallbackRecordRetryCount)
@@ -3923,8 +3925,9 @@ function isCloudFallbackCompletedRecord(record) {
     : {};
   return isCloudFallbackRecordGenerationCurrent(record)
     && Boolean(metadata.cloudFallbackJobId)
-    && String(metadata.transcriptionStatus || '').trim().toLowerCase() === 'success'
-    && Boolean(String(metadata.transcription || '').trim());
+    && ((String(metadata.transcriptionStatus || '').trim().toLowerCase() === 'success'
+      && Boolean(String(metadata.transcription || '').trim())) || (metadata.platform === 'X' && metadata.markdown
+      && ['succeeded', 'no_speech'].includes(metadata.cloudFallbackStatus)));
 }
 
 function getActiveCloudFallbackLifecycle(record) {
@@ -19560,7 +19563,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (isCloudFallbackUrlSourceType(sourceType)) {
       sourceUrl = String(options.sourceUrl || options.url || '').trim();
       const isAcceptedLink = /^https?:\/\//i.test(sourceUrl)
-        && (sourceType === 'douyin_url'
+        && (sourceType === 'x_url' ? /^https:\/\//i.test(sourceUrl) && xArticle.isXUrl(sourceUrl) : sourceType === 'douyin_url'
           ? isDouyinUrl(sourceUrl)
           : sourceType === 'xiaohongshu_url'
             ? isXiaohongshuUrl(sourceUrl)
@@ -19576,7 +19579,7 @@ class WechatObsidianInboxPlugin extends Plugin {
                   ? isBilibiliUrl(sourceUrl)
               : isXiaoyuzhouUrl(sourceUrl));
       if (!isAcceptedLink) {
-        const error = new Error(sourceType === 'douyin_url'
+        const error = new Error(sourceType === 'x_url' ? '云端兜底只接受有效的 X 原帖链接' : sourceType === 'douyin_url'
           ? '云端兜底只接受有效的抖音原始链接'
           : sourceType === 'xiaohongshu_url'
             ? '云端兜底只接受有效的小红书原始链接'
@@ -19933,7 +19936,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     const refreshedJobs = [];
     let changed = discovered.length > 0 || invalidated.size > 0;
     for (const current of currentJobs) {
-      if (isCloudFallbackJobTerminal(current) && !(current.status === 'succeeded' && !current.transcription && !current.content)) {
+      if (isCloudFallbackJobTerminal(current) && !((current.status === 'succeeded' && !current.transcription || current.sourceType === 'x_url' && current.status === 'no_speech') && !current.content)) {
         refreshedJobs.push(current);
         continue;
       }
@@ -20021,7 +20024,13 @@ class WechatObsidianInboxPlugin extends Plugin {
         cloudFallbackUpdatedAt: job.updatedAt || new Date().toISOString(),
         cloudFallbackError: job.error ? { code: job.error.code, stage: job.error.stage, retryable: job.error.retryable } : null,
         ...(isContentJob ? {
-          cloudFallbackResultKind: 'content',
+          cloudFallbackResultKind: job.sourceType === 'x_url' ? 'transcription' : 'content',
+        ...(job.sourceType === 'x_url' ? { platform: 'X', transcription: job.transcription || '',
+          transcriptionStatus: job.status === 'no_speech' ? 'no_speech' : (job.transcription ? 'success' : ''),
+          conversionStatus: job.status === 'no_speech' ? 'no_speech' : 'success',
+          noSpeechEvidence: job.status === 'no_speech' ? 'cloud-confirmed-no-speech' : '',
+          cloudFallbackResultKind: job.status === 'no_speech' ? 'no_speech' : (job.transcription ? 'transcription' : 'content'),
+          transcriptionSource: 'cloud-fallback', xAdvancedAiProcessed: true } : {}),
           contentCategory: '图文',
           webpageMediaType: '',
           videoUrl: '',
@@ -20032,7 +20041,10 @@ class WechatObsidianInboxPlugin extends Plugin {
           transcriptOnly: true,
         }),
       };
-      if (job.status === 'succeeded' && job.content) {
+      if (job.content && (job.status === 'succeeded' || job.sourceType === 'x_url' && job.status === 'no_speech')) {
+        if (job.sourceType === 'x_url') {
+          Object.assign(nextMetadata, this.buildCloudFallbackContentRecord(record, job, { platform: 'X' }).metadata);
+        }
         nextMetadata.markdown = String(job.content.markdown || '').trim() || metadata.markdown || '';
         nextMetadata.imageUrls = job.content.imageUrls.length
           ? job.content.imageUrls
@@ -20046,7 +20058,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (Array.isArray(job.content.tags) && job.content.tags.length) {
           nextMetadata.extractedKeywords = job.content.tags;
         }
-        nextMetadata.conversionStatus = 'success';
+        nextMetadata.conversionStatus = job.status === 'no_speech' ? 'no_speech' : 'success';
         nextMetadata.conversionError = '';
         nextMetadata.transcriptionError = '';
       } else if (job.status === 'succeeded' && String(job.transcription || '').trim()) {
@@ -21752,7 +21764,13 @@ class WechatObsidianInboxPlugin extends Plugin {
         cloudFallbackJobId: job.jobId,
         cloudFallbackStatus: job.status,
         cloudFallbackUpdatedAt: job.updatedAt || new Date().toISOString(),
-        cloudFallbackResultKind: 'content',
+        cloudFallbackResultKind: job.sourceType === 'x_url' ? 'transcription' : 'content',
+        ...(job.sourceType === 'x_url' ? { platform: 'X', transcription: job.transcription || '',
+          transcriptionStatus: job.status === 'no_speech' ? 'no_speech' : (job.transcription ? 'success' : ''),
+          conversionStatus: job.status === 'no_speech' ? 'no_speech' : 'success',
+          noSpeechEvidence: job.status === 'no_speech' ? 'cloud-confirmed-no-speech' : '',
+          cloudFallbackResultKind: job.status === 'no_speech' ? 'no_speech' : (job.transcription ? 'transcription' : 'content'),
+          transcriptionSource: 'cloud-fallback', xAdvancedAiProcessed: true } : {}),
       },
     };
   }
@@ -25508,7 +25526,8 @@ class WechatObsidianInboxPlugin extends Plugin {
   }
 
   async downloadMediaToTempFile(audioUrl, options = {}) {
-    const resolvedUrl = !options.channelsProviderMedia && shouldResolveMediaDownloadUrl(audioUrl)
+    const isXMedia = xVideoDownload.validMediaUrl(audioUrl);
+    const resolvedUrl = !isXMedia && !options.channelsProviderMedia && shouldResolveMediaDownloadUrl(audioUrl)
       ? await resolveRedirectUrl(audioUrl, 5, 'GET')
       : audioUrl;
     throwIfAborted(options.signal);
@@ -25517,6 +25536,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       const remainingMs = mediaDownloadDeadlineAt - Date.now();
       if (remainingMs <= 0) throw createMediaDownloadTimeoutError('total');
       return {
+        ...(isXMedia ? { allowRedirect: xVideoDownload.validMediaUrl } : {}),
         ...(options.channelsProviderMedia ? { allowRedirect: isChannelsProviderMediaUrl } : {}),
         signal: options.signal,
         onProgress: options.onProgress,
@@ -25619,7 +25639,17 @@ class WechatObsidianInboxPlugin extends Plugin {
         getMediaDownloadRequestOptions(),
       ));
     } catch (error) {
-      if (!canRecoverDouyin && canRecoverXiaohongshu && isRecoverableXiaohongshuMediaDownloadError(error)) {
+      if (isAbortError(error) || options.signal?.aborted) throw createAbortError();
+      if (isXMedia && !['MEDIA_TOO_LARGE', 'DOWNLOAD_TOO_LARGE'].includes(error.code)) {
+        const remote = getElectronRemote();
+        const session = remote?.session?.fromPartition('x-video-' + crypto.randomBytes(12).toString('hex'));
+        if (!session?.fetch) throw error;
+        try {
+          downloadedArrayBuffer = await runDownloadAttempt('x-isolated-session', false, () => xVideoDownload.downloadXVideo(
+            session.fetch.bind(session), resolvedUrl, { signal: options.signal, maxBytes: options.maxBytes || MAX_CLOUD_FALLBACK_MEDIA_BYTES,
+              timeoutMs: mediaDownloadDeadlineAt - Date.now(), onProgress: options.onProgress }));
+        } finally { try { await session.closeAllConnections(); } catch (_) {} }
+      } else if (!canRecoverDouyin && canRecoverXiaohongshu && isRecoverableXiaohongshuMediaDownloadError(error)) {
         // A Xiaohongshu CDN transfer can be cut mid-stream, and the same signed
         // URL can be refused by a bare Node client. Recover with at most three
         // extra attempts: the same URL on Node, the same URL through the
@@ -25810,7 +25840,8 @@ class WechatObsidianInboxPlugin extends Plugin {
     return await runOperatorDoubaoTask({
       load: async () => (this.settings.pendingDoubaoTasks || {})[key],
       save: task => this.savePendingDoubaoTask(key, { ...task, schema: 1, jobId: options.jobId,
-        workerId: options.workerId, attemptId: options.attemptId, fencingVersion: options.fencingVersion }),
+        workerId: options.workerId, attemptId: options.attemptId, fencingVersion: options.fencingVersion,
+        dispatchEligibleAt: options.dispatchEligibleAt || '' }),
       createRequestId,
       beforeSubmit: options.beforeSubmit,
       beforePost: options.beforePost,
@@ -27747,10 +27778,66 @@ class WechatObsidianInboxPlugin extends Plugin {
     return response.json || (response.text ? tryParseJson(response.text) : null) || {};
   }
 
+  async maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title, localError } = {}) {
+    if (!xArticle.isXUrl(url)) return null;
+    if (this.settings.cloudFallbackEnabled !== true) throw Object.assign(new Error('X 视频本地处理失败；请开启云端兜底。'), { code: 'CLOUD_FALLBACK_DISABLED' });
+    if (!binding?.token) throw Object.assign(new Error('X 视频云端兜底未提交：请先完成小程序绑定。'), { code: 'CLOUD_FALLBACK_BINDING_REQUIRED' });
+    const gate = await this.evaluateCloudFallbackUserGate({ binding, featureName: 'X 视频云端兜底' });
+    if (!gate.allowed) throw Object.assign(new Error(gate.message), { code: gate.code });
+    let job;
+    try {
+      job = await this.submitCloudFallbackJob({ sourceType: 'x_url', sourceUrl: url, recordId: getRecordId(record),
+        retryCount: record.retryCount, title, localError, provider: this.settings.aiProvider || '', binding, signal });
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw createAbortError();
+      if (isCloudFallbackSubmissionUncertain(error)) error.code = 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
+      throw attachFallbackSubmissionFailure(error, error);
+    }
+    if (['succeeded', 'no_speech'].includes(job.status) && job.content) {
+      return this.buildCloudFallbackContentRecord(record, job, { url, platform: 'X' });
+    }
+    throw createCloudFallbackPendingError(job, localError, 'X 视频已转交云端兜底，完成后自动同步');
+  }
+
+  async acquireOperatorXVideoContent(sourceUrl, { signal } = {}) {
+    const post = await xArticle.fetchPost(sourceUrl, (url, config) => this.requestXArticleJson(url, config), signal);
+    const urls = [...new Set((post.videos || []).map(xArticle.videoUrl).filter(Boolean))];
+    if (post.hasVideo && (!urls.length || urls.length !== post.expectedVideoCount || urls.length > 8))
+      throw Object.assign(new Error('X 视频地址未完整取得'), { code: 'X_MEDIA_RESOLUTION_EMPTY', retryable: true });
+    const texts = [];
+    for (const url of urls) {
+      throwIfAborted(signal);
+      let tempPath;
+      try {
+        tempPath = await this.downloadMediaToTempFile(url, { sourceUrl, signal, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES });
+        let result;
+        try { result = await this.runOperatorLocalTranscription(tempPath, { signal }); }
+        catch (error) {
+          if (error.code === 'TRANSCRIPTION_NO_SPEECH' && ['non-speech-markers', 'full-decode-and-vad-no-speech-segments'].includes(error.noSpeechEvidence)) result = { status: 'no_speech' };
+          else throw error;
+        }
+        const text = String(typeof result === 'string' ? result : result?.transcription || '').trim();
+        if (!text && result?.status !== 'no_speech') throw Object.assign(new Error('X 视频未取得完整语音转写'), { code: 'X_TRANSCRIPTION_INCOMPLETE', retryable: true });
+        texts.push(result?.status === 'no_speech' ? '' : text);
+      } finally { if (tempPath) { try { await fs.promises.rm(tempPath, { force: true }); } catch (_) {} } }
+    }
+    throwIfAborted(signal);
+    const transcription = texts.filter(Boolean).join('\n\n');
+    const rendered = texts.map((text, i) => '视频 ' + (i + 1) + '：' + (text || '已处理，未检测到可转写语音。')).join('\n\n');
+    return { status: urls.length && !transcription ? 'no_speech' : 'succeeded', transcription,
+      resultKind: transcription ? 'transcription' : (urls.length ? 'no_speech' : 'content'),
+      content: { title: post.title || 'X 内容', author: post.author || '', videoCount: urls.length,
+        noSpeechVideoCount: texts.filter(text => !text).length,
+        markdown: xArticle.renderPost({ ...post, videoTranscript: rendered }), imageUrls: [...(post.images || []), ...(post.quote?.images || [])] } };
+  }
+
   async hydrateXArticle(record, rootDir, dateFolder, title, binding = null, options = {}) {
     const metadata = record.metadata || {};
     const url = metadata.url || record.content;
     const signal = options.signal;
+    if (['succeeded', 'no_speech'].includes(metadata.cloudFallbackStatus) && metadata.cloudFallbackJobId && metadata.markdown) return record;
+    const pendingX = this.findCloudFallbackSubmission({ sourceType: 'x_url', sourceUrl: url, recordId: getRecordId(record), binding });
+    if (pendingX) return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title, localError: '恢复 X 视频兜底提交' });
     const request = (endpoint, config) => this.requestXArticleJson(endpoint, config);
     let post;
     try {
@@ -27766,6 +27853,10 @@ class WechatObsidianInboxPlugin extends Plugin {
         && !(this.xArticleSyndicationBlockedUntil > Date.now())) this.xArticleSyndicationBlockedUntil = Date.now() + 15 * 60 * 1000;
       if ((error.code === 'X_FXEMBED_RATE_LIMITED' || Number(error.status) === 429)
         && !(this.xArticleFxEmbedBlockedUntil > Date.now())) this.xArticleFxEmbedBlockedUntil = Date.now() + 15 * 60 * 1000;
+      if (binding?.token && this.settings.cloudFallbackEnabled === true) {
+        return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title,
+          localError: error.code || 'X_POST_FETCH_FAILED' });
+      }
       return { ...record, metadata: { ...metadata, platform: 'X', contentCategory: '图文',
         sourceMetadataComplete: true, transcriptOnly: false, webpageMediaType: 'article',
         conversionStatus: 'link_saved', conversionError: error.message, xArticleErrorCode: error.code,
@@ -27797,7 +27888,8 @@ class WechatObsidianInboxPlugin extends Plugin {
     let transcriptionError = '';
     let mediaUrls = [];
     const successful = [];
-    let videoUrls = Array.isArray(post.videos) ? [...new Set(post.videos.map(xArticle.videoUrl).filter(Boolean))].slice(0, 4) : [];
+    const silent = [];
+    let videoUrls = Array.isArray(post.videos) ? [...new Set(post.videos.map(xArticle.videoUrl).filter(Boolean))].slice(0, 8) : [];
     const videoDiagnostic = { source: 'x-video', candidateCount: videoUrls.length, fallbackAttempted: false,
       fallbackCandidateCount: 0, failureStage: '', failureCodes: [] };
     if (post.hasVideo) {
@@ -27827,6 +27919,8 @@ class WechatObsidianInboxPlugin extends Plugin {
                   ? segments.map(segment => segment.text).join('\n\n') : rawText,
                 segments,
               });
+            } else if (isRecognizedNoSpeechMetadata(resultMetadata)) {
+              silent.push({ index: baseIndex + index + 1, evidence: resultMetadata.noSpeechEvidence });
             } else {
               failures.push(String(resultMetadata.transcriptionError || '视频转写未完成'));
               const code = String(resultMetadata.transcriptionErrorCode || resultMetadata.xVideoErrorCode || '');
@@ -27841,16 +27935,17 @@ class WechatObsidianInboxPlugin extends Plugin {
         }
       };
       await transcribeCandidates(videoUrls);
-      if (post.hasVideo && !successful.length) {
+      if (post.hasVideo && !successful.length && !silent.length) {
         videoDiagnostic.fallbackAttempted = true;
         try {
           const fallbackPost = await xArticle.fetchPost(url, request, signal, { skipSyndication: true });
           const fallbackUrls = Array.isArray(fallbackPost.videos)
-            ? [...new Set(fallbackPost.videos.map(xArticle.videoUrl).filter(Boolean))].slice(0, 4)
+            ? [...new Set(fallbackPost.videos.map(xArticle.videoUrl).filter(Boolean))].slice(0, 8)
             : [];
           videoDiagnostic.fallbackCandidateCount = fallbackUrls.length;
           const newFallbackUrls = fallbackUrls.filter(candidate => !attemptedUrls.has(candidate));
-          await transcribeCandidates(newFallbackUrls, videoUrls.length);
+          if (newFallbackUrls.length) failures.length = 0;
+          await transcribeCandidates(newFallbackUrls, 0);
           videoUrls = [...videoUrls, ...newFallbackUrls].slice(0, 8);
           mediaUrls = videoUrls;
         } catch (error) {
@@ -27860,10 +27955,16 @@ class WechatObsidianInboxPlugin extends Plugin {
         }
       }
       if (post.hasVideo) {
+        if ((!successful.length && !silent.length) || failures.length || (post.expectedVideoCount || 0) > videoUrls.length || (post.expectedVideoCount || 0) > 8) {
+          return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title: pageTitle,
+            localError: failures[0] || 'X 视频媒体获取或转写未完成' });
+        }
         if (successful.length) {
           videoTranscript = successful.map(item => item.text).join('\n\n');
           transcriptionStatus = 'success';
           if (failures.length) transcriptionError = '部分视频未能完成转写。';
+        } else if (silent.length) {
+          transcriptionStatus = 'no_speech';
         } else {
           transcriptionStatus = 'failed';
           transcriptionError = failures[0] || (!videoUrls.length
@@ -27884,6 +27985,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (ai.titleTranslation) ai.titleTranslation = `${post.author || 'X'}：${ai.titleTranslation}`;
     const markdownSource = xArticle.renderPost({ ...post, title: pageTitle, videoTranscript, videoTranscriptSegments, transcriptionError }, ai);
     let markdown = markdownSource;
+    if (silent.length) markdown += '\n\n' + silent.map(item => '> 视频 ' + item.index + '：已处理，未检测到可转写语音。').join('\n');
     let imageFailures = 0;
     try {
       markdown = await this.saveMarkdownRemoteImageAssets(markdown, rootDir, dateFolder, title || pageTitle, {
@@ -27899,6 +28001,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     return { ...record, metadata: { ...articleMetadata, title: translatedTitle, markdown,
       transcription: videoTranscript, ...(videoTranscriptSegments.length ? { transcriptionSegments: videoTranscriptSegments } : {}),
       ...(post.hasVideo ? { transcriptionStatus } : {}),
+      ...(transcriptionStatus === 'no_speech' ? { conversionStatus: 'no_speech', noSpeechEvidence: silent[0].evidence } : {}),
       ...(transcriptionError ? { transcriptionError } : {}), mediaUrls, mediaUrl: mediaUrls[0] || '',
       ...(post.hasVideo ? { xVideoDiagnostic: videoDiagnostic } : {}),
       xAdvancedAiProcessed: true,
@@ -31286,9 +31389,9 @@ class WechatObsidianInboxPlugin extends Plugin {
           metadata: {
             ...(record.metadata || {}),
             url: (record.metadata && record.metadata.url) || record.content || '',
-            transcriptOnly: true,
-            webpageMediaType: 'audio_video',
-            conversionStatus: 'success',
+            transcriptOnly: record.metadata?.platform === 'X' ? false : true,
+            webpageMediaType: record.metadata?.platform === 'X' ? '' : 'audio_video',
+            conversionStatus: record.metadata?.cloudFallbackStatus === 'no_speech' ? 'no_speech' : 'success',
           },
         };
       } else {

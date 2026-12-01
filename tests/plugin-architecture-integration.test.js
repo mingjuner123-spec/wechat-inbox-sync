@@ -70,6 +70,7 @@ const expectedModules = [
   'sync-diagnostic-reporter',
   'sync-lifecycle-utils',
   'x-article',
+  'x-video-download',
   'transcript-segment-utils',
   'transcription-note-title-utils',
   'transcription-partial-note-utils',

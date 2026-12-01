@@ -248,9 +248,13 @@ function normalizeTweet(payload, expectedId, allowQuote = true) {
     language: plain(payload.lang),
     videoPoster: videoItems.map(item => videoPosterUrl(item.media_url_https || item.thumbnail_url || item.url)).find(Boolean) || '',
     author: plain(payload.user && (payload.user.name || payload.user.screen_name)) || plain(payload.author && (payload.author.name || payload.author.screen_name)),
-    createdAt: plain(payload.created_at), hasVideo: videoItems.length > 0 || cardIndicatesVideo(payload), videos, quote };
+    createdAt: plain(payload.created_at),
+    expectedVideoCount: Math.max(videos.length + videoItems.filter(item => !syndicationVideos([item]).length).length, cardIndicatesVideo(payload) ? 1 : 0)
+      + (quote?.expectedVideoCount || 0) - (quote?.videos || []).filter(url => videos.includes(url)).length,
+    hasVideo: videoItems.length > 0 || cardIndicatesVideo(payload) || quote?.hasVideo === true,
+    videos: [...new Set([...videos, ...(quote?.videos || [])])], quote };
 }
-function normalizeFxTweet(payload, expectedId) {
+function normalizeFxTweet(payload, expectedId, allowQuote = true) {
   if (payload && typeof payload === 'object' && Number(payload.code) === 429) {
     throw fail('X_FXEMBED_RATE_LIMITED', '备用 X 内容源暂时限制访问频率。');
   }
@@ -344,11 +348,17 @@ function normalizeFxTweet(payload, expectedId) {
   const completeBodyBlocks = bodyBlocks.length && comparableText(baseBlockText).includes(comparableText(focalText))
     ? [...bodyBlocks, ...threadBlocks]
     : [...(focalText ? [{ type: 'paragraph', text: focalText }] : []), ...bodyBlocks.filter(block => block.type === 'image'), ...threadBlocks];
-  return { id: expectedId, url: `https://x.com/i/web/status/${expectedId}`, title, text, images, bodyBlocks: completeBodyBlocks, coverImage: collectImages(article.cover_media)[0] || '',
+  const quoteRaw = allowQuote && (status.quote || status.quoted_tweet);
+  const quoteId = quoteRaw && String(quoteRaw.id || quoteRaw.id_str || '');
+  if (quoteRaw && !/^\d+$/.test(quoteId)) throw fail('X_IDENTITY_UNCONFIRMED', '引用推文身份未确认');
+  const quote = quoteRaw ? normalizeFxTweet({ code: 200, status: quoteRaw }, quoteId, false) : null;
+  return { id: expectedId, url: `https://x.com/i/web/status/${expectedId}`, title, text, images, quote, bodyBlocks: completeBodyBlocks, coverImage: collectImages(article.cover_media)[0] || '',
     language: plain(status.lang),
     videoPoster: (media.videos || []).map(item => videoPosterUrl(item.thumbnail_url)).find(Boolean) || '',
     author: plain(author.name || author.screen_name || author.username), createdAt,
-    hasVideo: Array.isArray(media.videos) && media.videos.length > 0, videos: videos.slice(0, 4) };
+    expectedVideoCount: videos.length + (Array.isArray(media.videos) ? media.videos.filter(item => !videoUrl(item && (item.url || item.video_url)) && !syndicationVideos([item]).length).length : 0)
+      + (quote?.expectedVideoCount || 0) - (quote?.videos || []).filter(url => videos.includes(url)).length,
+    hasVideo: Array.isArray(media.videos) && media.videos.length > 0 || quote?.hasVideo === true, videos: [...new Set([...videos, ...(quote?.videos || [])])] };
 }
 async function boundedRequest(request, url, options = {}, signal = null, timeoutMs = 30000) {
   abort(signal);
@@ -407,10 +417,11 @@ async function fetchPost(url, request, signal, options = {}) {
     if (Number(syndicationError && syndicationError.status) === 429) post.xSyndicationRateLimited = true;
     if (!syndicationPost) return post;
     const images = collectImages([...syndicationPost.images, ...post.images]);
-    const videos = [...new Set([...syndicationPost.videos, ...post.videos])].slice(0, 4);
+    const videos = [...new Set([...syndicationPost.videos, ...post.videos])].slice(0, 8);
+    const expectedVideoCount = Math.max(syndicationPost.expectedVideoCount || 0, post.expectedVideoCount || 0, videos.length);
     const richerText = post.text.length > syndicationPost.text.length ? post.text : syndicationPost.text;
     return { ...syndicationPost, ...post, title: syndicationPost.title || post.title, text: richerText,
-      images, videos, hasVideo: syndicationPost.hasVideo || post.hasVideo || videos.length > 0,
+      images, videos, expectedVideoCount, hasVideo: syndicationPost.hasVideo || post.hasVideo || videos.length > 0,
       author: syndicationPost.author || post.author, createdAt: syndicationPost.createdAt || post.createdAt };
   } catch (error) {
     if (isAbortError(error, signal)) throw abortError();

@@ -1514,9 +1514,9 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
   assert.ok(heartbeatBodies.length >= 1);
   assert.ok(heartbeatBodies.every((item) => item.stage === 'acquiring'), 'media heartbeat must use the backend-supported acquiring stage');
   assert.ok(capacityBodies.length >= 1, 'operator must register capacity before claiming work');
-  assert.deepStrictEqual(capacityBodies[0].runtimeCapabilities, ['media_acquire', 'media_handoff', 'xiaohongshu', 'media_transcode', 'wechat_article', 'toutiao_article', 'zhihu_article', 'wechat_channels', 'bilibili', 'xiaoyuzhou', 'local_asr']);
-  assert.deepStrictEqual(capacityBodies[0].availableCapabilities, ['media_acquire', 'media_handoff', 'xiaohongshu', 'media_transcode', 'wechat_article', 'toutiao_article', 'zhihu_article', 'wechat_channels', 'bilibili', 'xiaoyuzhou', 'local_asr']);
-  assert.deepStrictEqual(operatorCalls.find((item) => item.requestPath.endsWith('/claim')).body.capabilities, ['media_acquire', 'media_handoff', 'xiaohongshu', 'media_transcode', 'wechat_article', 'toutiao_article', 'zhihu_article', 'wechat_channels', 'bilibili', 'xiaoyuzhou', 'local_asr']);
+  assert.deepStrictEqual(capacityBodies[0].runtimeCapabilities, ['media_acquire', 'media_handoff', 'xiaohongshu', 'media_transcode', 'wechat_article', 'toutiao_article', 'zhihu_article', 'wechat_channels', 'bilibili', 'xiaoyuzhou', 'local_asr', 'x_video']);
+  assert.deepStrictEqual(capacityBodies[0].availableCapabilities, ['media_acquire', 'media_handoff', 'xiaohongshu', 'media_transcode', 'wechat_article', 'toutiao_article', 'zhihu_article', 'wechat_channels', 'bilibili', 'xiaoyuzhou', 'local_asr', 'x_video']);
+  assert.deepStrictEqual(operatorCalls.find((item) => item.requestPath.endsWith('/claim')).body.capabilities, ['media_acquire', 'media_handoff', 'xiaohongshu', 'media_transcode', 'wechat_article', 'toutiao_article', 'zhihu_article', 'wechat_channels', 'bilibili', 'xiaoyuzhou', 'local_asr', 'x_video']);
   assert.strictEqual(fs.existsSync(operatorMediaPath), false, 'operator temp media must never remain after completion');
 
   const channelsOperatorJob = {

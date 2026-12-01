@@ -7,6 +7,7 @@ const toSimplifiedConverter = Converter({ from: 't', to: 'cn' });
 const NO_SPEECH_MESSAGE = '仅识别到音乐/静音标记，未识别到可转写语音。';
 const NO_SPEECH_SAVED_MESSAGE = '本次未检测到可转写语音，已保存原内容和链接。';
 const RECOGNIZED_NO_SPEECH_EVIDENCE = new Set([
+  'cloud-confirmed-no-speech',
   'non-speech-markers',
   'full-decode-and-vad-no-speech-segments',
 ]);
