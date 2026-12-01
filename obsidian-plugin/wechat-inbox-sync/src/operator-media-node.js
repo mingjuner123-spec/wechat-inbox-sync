@@ -1,3 +1,4 @@
+const xArticle = require('./x-article');
 'use strict';
 const { reconcileOperatorDoubaoTasks } = require('./operator-doubao-task');
 
@@ -53,6 +54,7 @@ function readOperatorNodeConfig({ env = process.env, apiBase = '' } = {}) {
     workerId,
     workerToken,
     apiBase: configuredApiBase,
+    tasksNotBefore: String(env.WECHAT_INBOX_OPERATOR_TASKS_NOT_BEFORE || '').trim(),
   };
 }
 
@@ -331,6 +333,7 @@ function isXiaoyuzhouSourceUrl(value) {
 function resolveMediaSourcePlatform(job) {
   const sourceType = String(job && job.sourceType || '').trim().toLowerCase();
   const sourceUrl = String(job && job.sourceUrl || '').trim();
+  if (sourceType === 'x_url' && xArticle.isXUrl(sourceUrl)) return 'x';
   if (sourceType === 'douyin_url' && isDouyinSourceUrl(sourceUrl)) return 'douyin';
   if (sourceType === 'xiaohongshu_url' && isXiaohongshuSourceUrl(sourceUrl)) return 'xiaohongshu';
   if (sourceType === 'wechat_article' && isWechatArticleSourceUrl(sourceUrl)) return 'wechat_article';
@@ -571,6 +574,8 @@ function createSingleOperatorMediaNode({
           ? plugin.getOperatorLocalAsrInstallStatus() : plugin.getLocalAsrInstallStatus()).ready === true
         && (typeof plugin.isOperatorLocalAsrAvailable !== 'function' || plugin.isOperatorLocalAsrAvailable())) capabilities.push('local_asr');
     } catch (_) { /* A missing local component is not advertised as capable. */ }
+    if (!rejectedCapabilities.has('x_video') && capabilities.includes('local_asr')
+      && typeof plugin.acquireOperatorXVideoContent === 'function') capabilities.push('x_video');
     return capabilities;
   };
   const withCapabilityNegotiation = async (send) => {
@@ -770,6 +775,13 @@ function createSingleOperatorMediaNode({
         stopHeartbeat();
         return await complete(job, { phase: 'media', outcome: 'succeeded', content: articleContent });
       }
+      if (phase === 'media' && mediaPlatform === 'x') {
+        const result = await plugin.acquireOperatorXVideoContent(job.sourceUrl, { signal: activeController.signal });
+        if (activeController.signal.aborted) throw Object.assign(new Error('Operator stopped'), { name: 'AbortError' });
+        if (!result?.content?.markdown || result.status !== 'no_speech' && result.resultKind !== 'content' && !result.transcription) throw nodeError('X_VIDEO_RESULT_INCOMPLETE', 'X 视频未完整处理', { retryable: true });
+        stopHeartbeat();
+        return await complete(job, { phase: 'media', outcome: result.status === 'no_speech' ? 'no_speech' : 'succeeded', resultKind: result.resultKind, transcription: result.transcription, content: result.content });
+      }
       if (phase === 'media' && mediaPlatform === 'wechat_channels') {
         if (!plugin || typeof plugin.acquireOperatorWechatChannelsMediaToTempFile !== 'function') {
           throw nodeError('OPERATOR_MEDIA_HANDLER_UNAVAILABLE', '运营节点视频号原生提取能力未就绪', { retryable: true });
@@ -859,6 +871,7 @@ function createSingleOperatorMediaNode({
         activeJob.stage = 'acquiring';
         activeJob.progress = 45;
         const result = await plugin.runOperatorDoubaoTranscription(String(job.controlledMediaUrl || '').trim(), {
+          dispatchEligibleAt: job.dispatchEligibleAt || '',
           jobId: base.jobId,
           workerId: config.workerId, attemptId: base.attemptId, fencingVersion: base.fencingVersion,
           signal: activeController.signal,
@@ -952,7 +965,8 @@ function createSingleOperatorMediaNode({
   const recoverProviderResults = async () => {
     if (!plugin || typeof plugin.getOperatorDoubaoPendingTasks !== 'function'
       || typeof plugin.queryOperatorDoubaoTranscription !== 'function' || typeof plugin.clearOperatorDoubaoTask !== 'function') return;
-    const all = plugin.getOperatorDoubaoPendingTasks(config.workerId);
+    const all = plugin.getOperatorDoubaoPendingTasks(config.workerId).filter(task => !config.tasksNotBefore
+      || Number.isFinite(Date.parse(task.dispatchEligibleAt)) && Date.parse(task.dispatchEligibleAt) >= Date.parse(config.tasksNotBefore));
     if (!all.length) return;
     recoveryCursor %= all.length;
     const batch = [...all.slice(recoveryCursor), ...all.slice(0, recoveryCursor)].slice(0, 5);
@@ -976,6 +990,8 @@ function createSingleOperatorMediaNode({
       lastPollAt = clock();
       let claimed = false;
       try {
+        if (config.tasksNotBefore && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(config.tasksNotBefore)
+          || !Number.isFinite(Date.parse(config.tasksNotBefore)))) throw nodeError('INVALID_TASK_CUTOFF', '节点新任务切点无效');
         if (!lane || lane === 'doubao') await recoverProviderResults();
         if (!running || stopRequested) return;
         if (!capacityReady && !(await sendCapacityHeartbeat())) return;
@@ -989,8 +1005,13 @@ function createSingleOperatorMediaNode({
           capacitySlots: getCapabilities().includes('media_handoff') ? 3 : 1,
           activeSlots: 0,
           limit: 1,
+          ...(config.tasksNotBefore ? { tasksNotBefore: config.tasksNotBefore } : {}),
         }, { signal: null });
+        if (config.tasksNotBefore && (response?.data?.taskFence?.applied !== true
+          || response.data.taskFence.tasksNotBefore !== config.tasksNotBefore)) throw nodeError('TASK_FENCE_UNCONFIRMED', '服务端未确认新任务隔离');
         const jobs = normalizeJobs(response).slice(0, 1);
+        if (config.tasksNotBefore && jobs.some(job => !Number.isFinite(Date.parse(job.dispatchEligibleAt))
+          || Date.parse(job.dispatchEligibleAt) < Date.parse(config.tasksNotBefore))) throw nodeError('TASK_FENCE_VIOLATION', '历史任务已阻止执行');
         if (jobs.length) {
           claimed = true;
           // A claim can resolve just after plugin shutdown. Release that lease

@@ -268,6 +268,24 @@ async function test(name, run) { await run(); count++; console.log(`PASS ${name}
     assert.equal(await Plugin.prototype.findExistingRecordNotePath.call(p, r), item.filePath);
     assert.equal([...files.keys()].filter(f => f.endsWith('.tmp')).length, 0);
   });
+  for (const outcome of ['transcription','content','no_speech']) await test('X real write preserves original and delivery marker: '+outcome, async () => {
+    const { hasFallbackDeliveryMarker } = require(path.join(root, 'src/fallback-delivery-marker'));
+    const p = plugin(); const files = new Map();
+    p.settings = { ...Plugin.__test.mergeSettings({ inboxDir: 'Inbox', noteSaveMode: 'root', aiProvider: 'off' }), ...p.settings };
+    p.ensureFolder = async () => {}; p.nextRecordTitle = async () => 'fixture';
+    p.saveSourceMediaAttachment = p.enrichRecordMetadataWithAi = async r => r;
+    p.appendAdvancedAi = async s => s;
+    p.app = { vault: { create: async (f, s) => { assert(!files.has(f)); files.set(f, s); }, getMarkdownFiles: () => [...files.keys()].filter(f => f.endsWith('.md')).map(path => ({ path })), cachedRead: async f => files.get(f.path), adapter: { exists: async f => files.has(f), read: async f => files.get(f), write: async (f, s) => files.set(f, s), remove: async f => files.delete(f) } } };
+    const r = { ...record, type: 'webpage', content:'https://x.com/example/status/123456', metadata: { title: 'fixture', platform:'X', markdown:'## 正文\n\n原帖文字和图片\n\n'+(outcome==='transcription'?'完整转写':'原文已保存'), cloudFallbackJobId:'x-job', cloudFallbackStatus:outcome==='no_speech'?'no_speech':'succeeded', cloudFallbackResultKind:outcome, cloudFallbackDeliveryKey:'d'.repeat(64), transcriptionStatus:outcome==='no_speech'?'no_speech':outcome==='transcription'?'success':undefined, conversionStatus:outcome==='no_speech'?'no_speech':'success', noSpeechEvidence:outcome==='no_speech'?'cloud-confirmed-no-speech':undefined, transcription:outcome==='transcription'?'完整转写':'', transcriptionSource:'cloud-fallback',cloudFallbackRecordRetryCount:0 } };
+    p.hydrateXArticle = async value => value;
+    const item = await p.writeRecord(r, new Date().toISOString(), binding, false);
+    assert.equal(item.committed, true);
+    assert.match(files.get(item.filePath),/原帖文字和图片/);
+    if(outcome==='transcription')assert.match(files.get(item.filePath),/完整转写/);
+    assert(hasFallbackDeliveryMarker(files.get(item.filePath), r));
+    assert.equal(await Plugin.prototype.findExistingRecordNotePath.call(p, r), item.filePath);
+    assert.equal([...files.keys()].filter(f => f.endsWith('.tmp')).length, 0);
+  });
   for (const submitCode of ['CLOUD_FALLBACK_SUBMISSION_UNCERTAIN', 'FIXTURE_REJECTED']) await test(`real Douyin graphic hydrate never masks ${submitCode} as saved content`, async () => {
     const p = plugin(); p.checkDouyinLogin = async () => true;
     p.evaluateCloudFallbackUserGate = async () => ({ allowed: true });

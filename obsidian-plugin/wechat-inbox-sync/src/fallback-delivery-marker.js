@@ -8,7 +8,12 @@ function fallbackDeliveryId(record) {
   const metadata = record && record.metadata || {};
   const recordId = String(record && (record._id || record.id || record.recordId) || '').trim();
   const jobId = String(metadata.cloudFallbackJobId || '').trim();
-  if (!recordId || !jobId || metadata.cloudFallbackStatus !== 'succeeded') return '';
+  const deliveredNoSpeech = metadata.cloudFallbackStatus === 'no_speech'
+    && metadata.platform === 'X' && metadata.cloudFallbackResultKind === 'no_speech'
+    && metadata.noSpeechEvidence === 'cloud-confirmed-no-speech'
+    && metadata.conversionStatus === 'no_speech' && metadata.transcriptionStatus === 'no_speech'
+    && !!String(metadata.markdown || '').trim() && !String(metadata.transcription || '').trim();
+  if (!recordId || !jobId || !(metadata.cloudFallbackStatus === 'succeeded' || deliveredNoSpeech)) return '';
   return crypto.createHash('sha256').update(JSON.stringify([
     recordId, jobId, String(metadata.cloudFallbackDeliveryKey || ''),
   ])).digest('hex');
