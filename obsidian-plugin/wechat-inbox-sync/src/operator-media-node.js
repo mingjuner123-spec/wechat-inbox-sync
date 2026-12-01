@@ -66,7 +66,7 @@ function redactError(error) {
   const elapsedMs = safeInteger(error && error.elapsedMs);
   const sourceDiagnostic = error && (error.mediaResolutionDiagnostic
     || error.diagnostic && error.diagnostic.mediaResolutionDiagnostic);
-  const stageNames = new Set(['mobile-share', 'authenticated-session', 'browser-refresh', 'browser-render', 'media-download']);
+  const stageNames = new Set(['mobile-share', 'authenticated-session', 'browser-refresh', 'browser-render', 'media-download', 'local-yt-dlp']);
   const safeMediaResolutionDiagnostic = sourceDiagnostic && sourceDiagnostic.source === 'douyin-resolution'
     && sourceDiagnostic.failureCode === 'OPERATOR_MEDIA_RESOLUTION_EMPTY'
     ? {

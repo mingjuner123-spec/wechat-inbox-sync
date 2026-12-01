@@ -4865,7 +4865,9 @@ var require_xiaohongshu_diagnostic_utils = __commonJS({
 var require_fallback_decision = __commonJS({
   "src/fallback-decision.js"(exports2, module2) {
     "use strict";
+    var SUBMISSION_CODES = /* @__PURE__ */ new Set(["SOURCE_ATTEMPT_CONFLICT", "RECORD_GENERATION_CONFLICT", "RECORD_SOURCE_CONFLICT", "SOURCE_FINGERPRINT_CONFLICT", "RECORD_NOT_PROCESSABLE"]);
     var GATE_CODES = /* @__PURE__ */ new Set([
+      ...SUBMISSION_CODES,
       "CLOUD_FALLBACK_DISABLED",
       "CLOUD_FALLBACK_BINDING_REQUIRED",
       "LOCAL_TRANSCRIPTION_MEMBERSHIP_REQUIRED",
@@ -4901,7 +4903,13 @@ var require_fallback_decision = __commonJS({
       return error;
     }
     __name(attachFallbackDecision2, "attachFallbackDecision");
-    module2.exports = { sanitizeFallbackDecision: sanitizeFallbackDecision2, attachFallbackDecision: attachFallbackDecision2 };
+    function attachFallbackSubmissionFailure2(error, submissionError) {
+      const code = SUBMISSION_CODES.has(submissionError && submissionError.code) ? submissionError.code : "CLOUD_FALLBACK_SUBMIT_FAILED";
+      const message = code === "SOURCE_ATTEMPT_CONFLICT" || code === "RECORD_GENERATION_CONFLICT" ? "云端兜底未提交：本次处理标识已变化，请刷新同步状态后再试。" : "云端兜底提交被拒绝，请查看同步历史中的具体原因。";
+      return attachFallbackDecision2(error, { gateCode: code, gateStage: "submission", gateMessage: message });
+    }
+    __name(attachFallbackSubmissionFailure2, "attachFallbackSubmissionFailure");
+    module2.exports = { sanitizeFallbackDecision: sanitizeFallbackDecision2, attachFallbackDecision: attachFallbackDecision2, attachFallbackSubmissionFailure: attachFallbackSubmissionFailure2 };
   }
 });
 
@@ -16304,7 +16312,7 @@ var require_operator_media_node = __commonJS({
       const totalBytes = safeInteger(error && error.totalBytes);
       const elapsedMs = safeInteger(error && error.elapsedMs);
       const sourceDiagnostic = error && (error.mediaResolutionDiagnostic || error.diagnostic && error.diagnostic.mediaResolutionDiagnostic);
-      const stageNames = /* @__PURE__ */ new Set(["mobile-share", "authenticated-session", "browser-refresh", "browser-render", "media-download"]);
+      const stageNames = /* @__PURE__ */ new Set(["mobile-share", "authenticated-session", "browser-refresh", "browser-render", "media-download", "local-yt-dlp"]);
       const safeMediaResolutionDiagnostic = sourceDiagnostic && sourceDiagnostic.source === "douyin-resolution" && sourceDiagnostic.failureCode === "OPERATOR_MEDIA_RESOLUTION_EMPTY" ? {
         source: "douyin-resolution",
         outcome: "failed",
@@ -24122,7 +24130,7 @@ var {
 } = require_sync_diagnostic_reporter();
 var channelsDiagnostic = require_wechat_channels_diagnostic_utils();
 var bilibiliDiagnostic = require_bilibili_diagnostic_utils();
-var { sanitizeFallbackDecision, attachFallbackDecision } = require_fallback_decision();
+var { sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure } = require_fallback_decision();
 var { fallbackDeliveryId, hasFallbackDeliveryMarker, markFallbackDelivery } = require_fallback_delivery_marker();
 function retainedSyncFailureDiagnostic(value, settings, preserveActiveDiagnostic = false) {
   const specific = channelsDiagnostic.sanitize(value, settings) || bilibiliDiagnostic.sanitize(value) || sanitizePlatformArticleDiagnostic(value);
@@ -24499,7 +24507,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.26";
+var PLUGIN_RUNTIME_VERSION = "1.4.27";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -27267,7 +27275,8 @@ __name(normalizeCloudFallbackSubmissions, "normalizeCloudFallbackSubmissions");
 function isCloudFallbackSubmissionUncertain(error) {
   if (!error || isAbortError(error)) return false;
   const status = Number(error.statusCode || error.status) || 0;
-  if (status >= 500 || status === 0) return true;
+  if (status >= 500 || status === 0 || status === 408) return true;
+  if (status >= 400 && status < 500) return false;
   return /network|网络|request failed|timeout|超时|连接失败|fetch/i.test(String(error.message || ""));
 }
 __name(isCloudFallbackSubmissionUncertain, "isCloudFallbackSubmissionUncertain");
@@ -44950,12 +44959,23 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
     }
   }
+  async resolveOperatorDouyinSourceUrl(sourceUrl) {
+    if (extractDouyinAwemeId(sourceUrl)) return sourceUrl;
+    const resolved = await resolveRedirectUrl(sourceUrl, 5, "GET");
+    return isDouyinUrl(resolved) ? resolved : sourceUrl;
+  }
   async acquireOperatorDouyinMediaToTempFile(sourceUrl, { signal = null } = {}) {
-    const pageUrl = String(sourceUrl || "").trim();
+    let pageUrl = String(sourceUrl || "").trim();
     if (!isDouyinUrl(pageUrl)) {
       const error2 = new Error("运营节点只接受抖音原始链接");
       error2.code = "OPERATOR_MEDIA_SOURCE_INVALID";
       throw error2;
+    }
+    throwIfAborted(signal);
+    try {
+      pageUrl = await this.resolveOperatorDouyinSourceUrl(pageUrl);
+    } catch (error2) {
+      if (isAbortError(error2) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
     }
     throwIfAborted(signal);
     const candidates = [];
@@ -44974,6 +44994,26 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       candidates.push(candidate);
     }, "addCandidate");
     const awemeId = extractDouyinAwemeId(pageUrl);
+    let resolverAttempted = false;
+    const tryLocalResolver = /* @__PURE__ */ __name(async () => {
+      if (resolverAttempted || !awemeId || typeof this.resolveDouyinMediaWithLocalResolver !== "function") return;
+      resolverAttempted = true;
+      const before = candidates.length;
+      try {
+        throwIfAborted(signal);
+        const result = await this.resolveDouyinMediaWithLocalResolver(pageUrl, awemeId);
+        throwIfAborted(signal);
+        if ((result == null ? void 0 : result.identityOutcome) === "target-id-matched") {
+          const resolvedCandidates = new Set((result.mediaUrls || []).filter((url) => typeof url === "string"));
+          resolvedCandidates.forEach(addCandidate);
+          candidates.sort((a, b) => Number(resolvedCandidates.has(b)) - Number(resolvedCandidates.has(a)));
+        }
+      } catch (error2) {
+        if (isAbortError(error2) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
+      } finally {
+        recordResolutionStage("local-yt-dlp", true, before);
+      }
+    }, "tryLocalResolver");
     if (awemeId) {
       for (const shareUrl of getDouyinMobileSharePageUrls(awemeId)) {
         throwIfAborted(signal);
@@ -45011,6 +45051,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     } else {
       recordResolutionStage("authenticated-session", false, candidates.length);
     }
+    if (!candidates.length) await tryLocalResolver();
     if (!candidates.length && typeof this.refreshDouyinMediaUrls === "function") {
       const beforeCount = candidates.length;
       let attempted = false;
@@ -45042,20 +45083,32 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       recordResolutionStage("browser-render", false, candidates.length);
     }
     let lastError = null;
-    for (const candidate of candidates.slice(0, 5)) {
-      throwIfAborted(signal);
-      try {
-        return await this.downloadMediaToTempFile(candidate, {
-          sourceUrl: pageUrl,
-          signal,
-          maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES
-        });
-      } catch (error2) {
-        lastError = error2;
-        resolutionStages.push({ stage: "media-download", attempted: true, ok: false, mediaCount: candidates.length });
-        if (isAbortError(error2) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
+    const refreshBudget = { remaining: 1 };
+    const attemptedCandidates = /* @__PURE__ */ new Set();
+    const downloadCandidates = /* @__PURE__ */ __name(async () => {
+      for (const candidate of candidates.filter((url) => !attemptedCandidates.has(url)).slice(0, 5)) {
+        attemptedCandidates.add(candidate);
+        throwIfAborted(signal);
+        try {
+          return await this.downloadMediaToTempFile(candidate, {
+            sourceUrl: pageUrl,
+            signal,
+            maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES,
+            douyinRefreshBudget: refreshBudget
+          });
+        } catch (error2) {
+          lastError = error2;
+          resolutionStages.push({ stage: "media-download", attempted: true, ok: false, mediaCount: candidates.length });
+          if (isAbortError(error2) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
+        }
       }
-    }
+      return null;
+    }, "downloadCandidates");
+    let downloaded = await downloadCandidates();
+    if (downloaded) return downloaded;
+    await tryLocalResolver();
+    downloaded = await downloadCandidates();
+    if (downloaded) return downloaded;
     const error = new Error("运营节点未能从抖音会话获得可下载媒体");
     error.code = "OPERATOR_MEDIA_RESOLUTION_EMPTY";
     error.retryable = true;
@@ -45717,7 +45770,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
   }
   async resumePendingCloudFallbackSubmission(options = {}) {
-    var _a;
+    var _a, _b, _c;
     if (this.settings.cloudFallbackEnabled !== true) return null;
     const pending = this.findCloudFallbackSubmission(options);
     if (!pending) return null;
@@ -45728,7 +45781,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         sourceType: pending.sourceType,
         ...isCloudFallbackUrlSourceType(pending.sourceType) ? { sourceUrl: pending.sourceUrl } : { fileID: pending.fileID },
         recordId: pending.recordId,
-        retryCount: options.retryCount === void 0 ? pending.recordRetryCount : options.retryCount,
+        // Keep the idempotency key, but fence this submission to the active
+        // record generation and attempt. The server validates source continuity.
+        retryCount: options.retryCount === void 0 && ((_a = this.currentProcessingContext) == null ? void 0 : _a.recordId) === pending.recordId && ((_b = this.currentProcessingContext) == null ? void 0 : _b.recordSnapshot) ? void 0 : options.retryCount === void 0 ? pending.recordRetryCount : options.retryCount,
         clientRequestId: pending.clientRequestId,
         title: options.title,
         durationSeconds: options.durationSeconds,
@@ -45738,10 +45793,13 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         signal: options.signal
       });
     } catch (error) {
-      if (isAbortError(error) || ((_a = options.signal) == null ? void 0 : _a.aborted)) throw createAbortError();
+      if (isAbortError(error) || ((_c = options.signal) == null ? void 0 : _c.aborted)) throw createAbortError();
       if (error.code === "CLOUD_FALLBACK_QUEUED") throw error;
-      error.code = "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN";
-      throw error;
+      if (isCloudFallbackSubmissionUncertain(error)) {
+        error.code = "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN";
+        throw error;
+      }
+      throw attachFallbackSubmissionFailure(error, error);
     }
     if (job.status === "succeeded" && String(job.transcription || "").trim()) {
       return {
@@ -45822,6 +45880,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
                 fallbackError.message = "本地转写失败，云端兜底提交结果暂未确认；重试时会沿用同一链接和幂等请求号，避免重复建单。";
                 throw fallbackError;
               }
+              attachFallbackSubmissionFailure(error, fallbackError);
             }
           } else if (gate && gate.message) {
             error.message = [error.message, gate.message].filter(Boolean).join("；");
@@ -45899,6 +45958,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
               fallbackError.code = "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN";
               throw fallbackError;
             }
+            if (uploadedArtifactReady) attachFallbackSubmissionFailure(error, fallbackError);
           }
         }
         const controlledFileId = String(options.fileID || options.audioFileID || "").trim();
@@ -46865,6 +46925,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }, "getMediaDownloadRequestOptions");
     const sourceUrl = String(options.sourceUrl || "").trim();
     const refreshDouyinMediaUrlsWithinBudget = /* @__PURE__ */ __name(async () => {
+      if (options.douyinRefreshBudget) {
+        if (options.douyinRefreshBudget.remaining <= 0) return [];
+        options.douyinRefreshBudget.remaining -= 1;
+      }
       const remainingMs = mediaDownloadDeadlineAt - Date.now();
       if (remainingMs <= 0) throw createMediaDownloadTimeoutError("total");
       try {

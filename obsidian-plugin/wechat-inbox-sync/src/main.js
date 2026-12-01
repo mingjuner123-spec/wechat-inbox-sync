@@ -18,7 +18,7 @@ const {
 } = require('./sync-diagnostic-reporter');
 const channelsDiagnostic = require('./wechat-channels-diagnostic-utils');
 const bilibiliDiagnostic = require('./bilibili-diagnostic-utils');
-const { sanitizeFallbackDecision, attachFallbackDecision } = require('./fallback-decision');
+const { sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure } = require('./fallback-decision');
 const { fallbackDeliveryId, hasFallbackDeliveryMarker, markFallbackDelivery } = require('./fallback-delivery-marker');
 function retainedSyncFailureDiagnostic(value, settings, preserveActiveDiagnostic = false) {
   const specific = channelsDiagnostic.sanitize(value, settings) || bilibiliDiagnostic.sanitize(value) || sanitizePlatformArticleDiagnostic(value);
@@ -408,7 +408,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.26';
+const PLUGIN_RUNTIME_VERSION = '1.4.27';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -3850,7 +3850,8 @@ function normalizeCloudFallbackSubmissions(value) {
 function isCloudFallbackSubmissionUncertain(error) {
   if (!error || isAbortError(error)) return false;
   const status = Number(error.statusCode || error.status) || 0;
-  if (status >= 500 || status === 0) return true;
+  if (status >= 500 || status === 0 || status === 408) return true;
+  if (status >= 400 && status < 500) return false;
   return /network|网络|request failed|timeout|超时|连接失败|fetch/i.test(String(error.message || ''));
 }
 
@@ -23440,13 +23441,23 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
   }
 
+  async resolveOperatorDouyinSourceUrl(sourceUrl) {
+    if (extractDouyinAwemeId(sourceUrl)) return sourceUrl;
+    const resolved = await resolveRedirectUrl(sourceUrl, 5, 'GET');
+    return isDouyinUrl(resolved) ? resolved : sourceUrl;
+  }
+
   async acquireOperatorDouyinMediaToTempFile(sourceUrl, { signal = null } = {}) {
-    const pageUrl = String(sourceUrl || '').trim();
+    let pageUrl = String(sourceUrl || '').trim();
     if (!isDouyinUrl(pageUrl)) {
       const error = new Error('运营节点只接受抖音原始链接');
       error.code = 'OPERATOR_MEDIA_SOURCE_INVALID';
       throw error;
     }
+    throwIfAborted(signal);
+    // Resolve a share link once so every extractor receives the same target.
+    try { pageUrl = await this.resolveOperatorDouyinSourceUrl(pageUrl); }
+    catch (error) { if (isAbortError(error) || signal?.aborted) throw createAbortError(); }
     throwIfAborted(signal);
     const candidates = [];
     const resolutionStages = [];
@@ -23464,6 +23475,23 @@ class WechatObsidianInboxPlugin extends Plugin {
       candidates.push(candidate);
     };
     const awemeId = extractDouyinAwemeId(pageUrl);
+    let resolverAttempted = false;
+    const tryLocalResolver = async () => {
+      if (resolverAttempted || !awemeId || typeof this.resolveDouyinMediaWithLocalResolver !== 'function') return;
+      resolverAttempted = true;
+      const before = candidates.length;
+      try {
+        throwIfAborted(signal);
+        const result = await this.resolveDouyinMediaWithLocalResolver(pageUrl, awemeId);
+        throwIfAborted(signal);
+        if (result?.identityOutcome === 'target-id-matched') {
+          const resolvedCandidates = new Set((result.mediaUrls || []).filter(url => typeof url === 'string'));
+          resolvedCandidates.forEach(addCandidate);
+          candidates.sort((a, b) => Number(resolvedCandidates.has(b)) - Number(resolvedCandidates.has(a)));
+        }
+      } catch (error) { if (isAbortError(error) || signal?.aborted) throw createAbortError(); }
+      finally { recordResolutionStage('local-yt-dlp', true, before); }
+    };
     // Direct first: the public share page usually carries the media without
     // any account, so a node that happens to have a cookie must not start from
     // it. The logged-in session below is the second attempt, not the first.
@@ -23503,6 +23531,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     } else {
       recordResolutionStage('authenticated-session', false, candidates.length);
     }
+    if (!candidates.length) await tryLocalResolver();
     if (!candidates.length && typeof this.refreshDouyinMediaUrls === 'function') {
       const beforeCount = candidates.length;
       let attempted = false;
@@ -23532,13 +23561,18 @@ class WechatObsidianInboxPlugin extends Plugin {
       recordResolutionStage('browser-render', false, candidates.length);
     }
     let lastError = null;
-    for (const candidate of candidates.slice(0, 5)) {
+    const refreshBudget = { remaining: 1 };
+    const attemptedCandidates = new Set();
+    const downloadCandidates = async () => {
+    for (const candidate of candidates.filter(url => !attemptedCandidates.has(url)).slice(0, 5)) {
+      attemptedCandidates.add(candidate);
       throwIfAborted(signal);
       try {
         return await this.downloadMediaToTempFile(candidate, {
           sourceUrl: pageUrl,
           signal,
           maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES,
+          douyinRefreshBudget: refreshBudget,
         });
       } catch (error) {
         lastError = error;
@@ -23546,6 +23580,14 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (isAbortError(error) || signal?.aborted) throw createAbortError();
       }
     }
+    return null;
+    };
+    let downloaded = await downloadCandidates();
+    if (downloaded) return downloaded;
+    // A stale browser/CDN candidate must not bypass the already-installed resolver.
+    await tryLocalResolver();
+    downloaded = await downloadCandidates();
+    if (downloaded) return downloaded;
     const error = new Error('运营节点未能从抖音会话获得可下载媒体');
     error.code = 'OPERATOR_MEDIA_RESOLUTION_EMPTY';
     error.retryable = true;
@@ -24250,7 +24292,13 @@ class WechatObsidianInboxPlugin extends Plugin {
           ? { sourceUrl: pending.sourceUrl }
           : { fileID: pending.fileID }),
         recordId: pending.recordId,
-        retryCount: options.retryCount === undefined ? pending.recordRetryCount : options.retryCount,
+        // Keep the idempotency key, but fence this submission to the active
+        // record generation and attempt. The server validates source continuity.
+        retryCount: options.retryCount === undefined
+          && this.currentProcessingContext?.recordId === pending.recordId
+          && this.currentProcessingContext?.recordSnapshot
+          ? undefined
+          : (options.retryCount === undefined ? pending.recordRetryCount : options.retryCount),
         clientRequestId: pending.clientRequestId,
         title: options.title,
         durationSeconds: options.durationSeconds,
@@ -24262,11 +24310,13 @@ class WechatObsidianInboxPlugin extends Plugin {
     } catch (error) {
       if (isAbortError(error) || options.signal?.aborted) throw createAbortError();
       if (error.code === 'CLOUD_FALLBACK_QUEUED') throw error;
-      // A durable pending source must never be replaced by the original URL
-      // after any failed replay; the server may already have accepted the
-      // same idempotency key.
-      error.code = 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
-      throw error;
+      if (isCloudFallbackSubmissionUncertain(error)) {
+        error.code = 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
+        throw error;
+      }
+      // A definite rejection must remain distinguishable from a lost response.
+      // Never start another source submission from this recovery path.
+      throw attachFallbackSubmissionFailure(error, error);
     }
     if (job.status === 'succeeded' && String(job.transcription || '').trim()) {
       return {
@@ -24381,8 +24431,8 @@ class WechatObsidianInboxPlugin extends Plugin {
                 fallbackError.message = '本地转写失败，云端兜底提交结果暂未确认；重试时会沿用同一链接和幂等请求号，避免重复建单。';
                 throw fallbackError;
               }
-              // Keep the Xiaohongshu content outcome below: a submission
-              // problem is not a transcription defect.
+              attachFallbackSubmissionFailure(error, fallbackError);
+              // Keep the local content outcome with its separate submission decision.
             }
           } else if (gate && gate.message) {
             error.message = [error.message, gate.message].filter(Boolean).join('；');
@@ -24470,6 +24520,7 @@ class WechatObsidianInboxPlugin extends Plugin {
               fallbackError.code = 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
               throw fallbackError;
             }
+            if (uploadedArtifactReady) attachFallbackSubmissionFailure(error, fallbackError);
             // Upload/prepare/complete failures leave the original Douyin URL
             // as the only accepted cloud source. Do not expose signed URL or
             // local path details in the eventual user-facing error.
@@ -25479,6 +25530,10 @@ class WechatObsidianInboxPlugin extends Plugin {
     };
     const sourceUrl = String(options.sourceUrl || '').trim();
     const refreshDouyinMediaUrlsWithinBudget = async () => {
+      if (options.douyinRefreshBudget) {
+        if (options.douyinRefreshBudget.remaining <= 0) return [];
+        options.douyinRefreshBudget.remaining -= 1;
+      }
       const remainingMs = mediaDownloadDeadlineAt - Date.now();
       if (remainingMs <= 0) throw createMediaDownloadTimeoutError('total');
       try {
