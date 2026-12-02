@@ -15984,6 +15984,23 @@ var require_cloud_fallback_job_utils = __commonJS({
   }
 });
 
+// src/cloud-fallback-status-snapshot.js
+var require_cloud_fallback_status_snapshot = __commonJS({
+  "src/cloud-fallback-status-snapshot.js"(exports2, module2) {
+    "use strict";
+    var { sameCloudFallbackDelivery: sameCloudFallbackDelivery2 } = require_cloud_fallback_job_utils();
+    var REUSABLE_STATUSES = /* @__PURE__ */ new Set(["queued", "acquiring", "transcribing", "submitting"]);
+    var MAX_SNAPSHOT_AGE_MS = 5e3;
+    function canReuseCloudFallbackStatusSnapshot2(current, snapshot, now = Date.now()) {
+      const observed = snapshot && snapshot.job;
+      const age = now - (snapshot && snapshot.receivedAt);
+      return Boolean(current && observed && Number.isFinite(age) && age >= 0 && age < MAX_SNAPSHOT_AGE_MS && REUSABLE_STATUSES.has(current.status) && current.status === observed.status && current.jobId === observed.jobId && current.deliveryKey && current.deliveryKey === observed.deliveryKey && current.attemptId === observed.attemptId && current.updatedAt === observed.updatedAt && sameCloudFallbackDelivery2(current, observed));
+    }
+    __name(canReuseCloudFallbackStatusSnapshot2, "canReuseCloudFallbackStatusSnapshot");
+    module2.exports = { canReuseCloudFallbackStatusSnapshot: canReuseCloudFallbackStatusSnapshot2 };
+  }
+});
+
 // src/cloud-media-upload.js
 var require_cloud_media_upload = __commonJS({
   "src/cloud-media-upload.js"(exports2, module2) {
@@ -24437,6 +24454,7 @@ var {
   isCloudFallbackUrlSourceType,
   isControlledCloudFallbackFileId
 } = require_cloud_fallback_job_utils();
+var { canReuseCloudFallbackStatusSnapshot } = require_cloud_fallback_status_snapshot();
 var {
   MAX_CLOUD_FALLBACK_MEDIA_BYTES,
   hashFileSha256,
@@ -24691,7 +24709,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.30";
+var PLUGIN_RUNTIME_VERSION = "1.4.31";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -26336,7 +26354,7 @@ function formatRedeemAccessError(error, mode = "redeem") {
   return message || "兑换码验证失败，请稍后重试。";
 }
 __name(formatRedeemAccessError, "formatRedeemAccessError");
-function downloadTextViaNode(url, requestHeaders = {}, redirectCount = 0) {
+function downloadTextViaNode(url, requestHeaders = {}, redirectCount = 0, wechatWebpage = false) {
   return new Promise((resolve, reject) => {
     if (redirectCount > 5 || !/^https:\/\//.test(String(url))) return reject(new Error("invalid manifest redirect"));
     let parsed;
@@ -26346,6 +26364,7 @@ function downloadTextViaNode(url, requestHeaders = {}, redirectCount = 0) {
       reject(error);
       return;
     }
+    const maxBytes = wechatWebpage && parsed.hostname === "mp.weixin.qq.com" ? 8 * 1024 * 1024 : 2 * 1024 * 1024;
     const client = parsed.protocol === "http:" ? http : https;
     const request = client.request(parsed, {
       method: "GET",
@@ -26362,13 +26381,17 @@ function downloadTextViaNode(url, requestHeaders = {}, redirectCount = 0) {
       response.on("aborted", () => reject(new Error("manifest download aborted")));
       response.on("data", (chunk) => {
         size += chunk.length;
-        if (size > 2 * 1024 * 1024) request.destroy(new Error("manifest too large"));
-        else chunks.push(chunk);
+        if (size > maxBytes) {
+          const error = new Error("response too large");
+          error.code = "RESPONSE_TOO_LARGE";
+          reject(error);
+          request.destroy(error);
+        } else chunks.push(chunk);
       });
       response.on("end", () => {
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
           try {
-            downloadTextViaNode(new URL(response.headers.location, url).toString(), requestHeaders, redirectCount + 1).then(resolve, reject);
+            downloadTextViaNode(new URL(response.headers.location, url).toString(), requestHeaders, redirectCount + 1, wechatWebpage).then(resolve, reject);
           } catch (error) {
             reject(error);
           }
@@ -41790,16 +41813,20 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     this.cloudFallbackRecoveryCursors ||= /* @__PURE__ */ new Map();
     const key = `${bindingFingerprint}:${clientId}`;
     let cursor = this.cloudFallbackRecoveryCursors.get(key) || "";
-    const jobs = [], invalidatedJobIds = [];
+    const jobs = [], invalidatedJobIds = [], statusSnapshots = /* @__PURE__ */ new Map();
     for (let page = 0; page < 5; page += 1) {
       try {
+        const receivedAt = Date.now();
         const response = await this.requestJson("/transcriptions/fallback/jobs/recover", "POST", { cursor }, binding, { noCache: true });
         const data = (response == null ? void 0 : response.data) || response;
         if (!Array.isArray(data == null ? void 0 : data.jobs)) break;
         if (Array.isArray(data.invalidatedJobIds)) invalidatedJobIds.push(...data.invalidatedJobIds.filter((id) => typeof id === "string"));
         for (const value of data.jobs) {
           const job = normalizeCloudFallbackJob({ ...value, bindingFingerprint, clientId });
-          if ((job == null ? void 0 : job.deliveryKey) && (!job.recordSnapshot || isCloudFallbackJobForRecord(job, job.recordSnapshot))) jobs.push(job);
+          if ((job == null ? void 0 : job.deliveryKey) && (!job.recordSnapshot || isCloudFallbackJobForRecord(job, job.recordSnapshot))) {
+            jobs.push(job);
+            if (value.statusPollReusable === true) statusSnapshots.set(job.jobId, { job, receivedAt });
+          }
         }
         const next = String(data.nextCursor || "");
         if (next && next <= cursor) break;
@@ -41810,10 +41837,10 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         break;
       }
     }
-    return { jobs, invalidatedJobIds };
+    return { jobs, invalidatedJobIds, statusSnapshots };
   }
   async pollCloudFallbackJobs(binding, records = []) {
-    var _a;
+    var _a, _b;
     let allJobs = normalizeCloudFallbackJobs(this.settings && this.settings.cloudFallbackJobs);
     const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding) : {};
     const discovered = discovery.jobs || [];
@@ -41846,8 +41873,14 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       return { records, jobs: [] };
     }
     const refreshedJobs = [];
+    let reusedStatusReads = 0;
     let changed = discovered.length > 0 || invalidated.size > 0;
     for (const current of currentJobs) {
+      if (canReuseCloudFallbackStatusSnapshot(current, (_b = discovery.statusSnapshots) == null ? void 0 : _b.get(current.jobId))) {
+        refreshedJobs.push(current);
+        reusedStatusReads += 1;
+        continue;
+      }
       if (isCloudFallbackJobTerminal(current) && !((current.status === "succeeded" && !current.transcription || current.sourceType === "x_url" && current.status === "no_speech") && !current.content)) {
         refreshedJobs.push(current);
         continue;
@@ -42003,7 +42036,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       nextRecords.push(syntheticRecord);
       existingRecordIds.add(job.recordId);
     });
-    return { records: nextRecords, jobs: refreshedJobs };
+    return { records: nextRecords, jobs: refreshedJobs, queryStats: { reusedStatusReads } };
   }
   async markBindingUnbound(token, reason = "") {
     const normalizedToken = normalizeBindCodeInput(token);
@@ -44869,7 +44902,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     return renderFeishuUrlToSimpleMarkdownWithElectron(url);
   }
   async downloadWebpageHtmlViaNode(url, headers = {}) {
-    return downloadTextViaNode(url, headers);
+    return downloadTextViaNode(url, headers, 0, true);
   }
   async renderWechatArticleFallback(record, url, rootDir, dateFolder, title, requestError, nodeError = null) {
     const rendered = await this.renderWebpageWithElectron(url);
