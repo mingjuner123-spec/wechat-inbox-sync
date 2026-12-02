@@ -22,6 +22,7 @@ function fixture(settings = {}) {
   const p = new Plugin();
   p.settings = h.mergeSettings({ apiBase: 'https://example.com/sync', clientId: 'fixture', bindings: [binding], ...settings });
   p.saveData = async () => {};
+  p.writeSettingsGuard = () => {}; // Keep mocked sync settings out of the release source.
   p.showSyncProgress = () => {};
   p.clearSyncProgressNotice = () => {};
   p.findExistingRecordNotePath = async () => '';

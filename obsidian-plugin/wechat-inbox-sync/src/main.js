@@ -410,7 +410,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.31';
+const PLUGIN_RUNTIME_VERSION = '1.4.32';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -25554,7 +25554,55 @@ class WechatObsidianInboxPlugin extends Plugin {
     return urls;
   }
 
+  async downloadXMediaToTempFile(audioUrl, options = {}) {
+    const filePath = path.join(os.tmpdir(), 'wechat-inbox-sync-x-' + crypto.randomBytes(12).toString('hex') + '.mp4');
+    const deadline = Date.now() + 15 * 60 * 1000;
+    let session = null;
+    const transfer = async (transport, fetch) => {
+      const started = Date.now();
+      try {
+        const result = await xVideoDownload.downloadXVideoToFile(fetch, audioUrl, filePath, {
+          signal: options.signal, timeoutMs: deadline - Date.now(), onProgress: options.onProgress,
+        });
+        options.onMediaDownloadDiagnostic?.({ transport, ok: true, status: 200, bytes: result.bytes, durationMs: Date.now() - started });
+        return result;
+      } catch (error) {
+        options.onMediaDownloadDiagnostic?.({ transport, ok: false,
+          code: /^[A-Z][A-Z0-9_]{2,64}$/.test(error.code || '') ? error.code : 'DOWNLOAD_ERROR', durationMs: Date.now() - started });
+        throw error;
+      }
+    };
+    try {
+      try { await transfer('node-http-file', xVideoDownload.nodeFetch); }
+      catch (error) {
+        if (isAbortError(error) || options.signal?.aborted) throw createAbortError();
+        if (['X_MEDIA_DISK_SPACE_LOW', 'X_MEDIA_DISK_CHECK_UNAVAILABLE', 'EEXIST'].includes(error.code)
+          || /^X_MEDIA_HTTP_(401|403|404|410)$/.test(error.code || '') || Date.now() >= deadline) throw error;
+        const remote = getElectronRemote();
+        session = remote?.session?.fromPartition('x-video-' + crypto.randomBytes(12).toString('hex'));
+        if (!session?.fetch) throw error;
+        await transfer('x-isolated-session-file', session.fetch.bind(session));
+      }
+      throwIfAborted(options.signal);
+      const handle = await fs.promises.open(filePath, 'r');
+      let prefix;
+      try { const buffer = Buffer.alloc(4096); const read = await handle.read(buffer, 0, buffer.length, 0); prefix = buffer.subarray(0, read.bytesRead); }
+      finally { await handle.close(); }
+      if (getInvalidDownloadedMediaReason(prefix)) throw Object.assign(new Error('X 视频返回了无效媒体，尚未开始转写。'), { code: 'MEDIA_DOWNLOAD_INVALID' });
+      return filePath;
+    } catch (error) {
+      // The stream helper only removes files it created. Never remove EEXIST.
+      if (error.code !== 'EEXIST') { try { await fs.promises.unlink(filePath); } catch (_) {} }
+      const messages = { X_MEDIA_DISK_SPACE_LOW: '临时磁盘空间不足，请释放空间后重试。',
+        X_MEDIA_DISK_CHECK_UNAVAILABLE: '当前 Obsidian 运行环境无法检查磁盘空间，请升级 Obsidian 后重试。', X_MEDIA_TIMEOUT: 'X 视频下载超时，请稍后重试。',
+        X_MEDIA_INCOMPLETE: 'X 视频下载不完整，请稍后重试。' };
+      if (messages[error.code]) error.message = messages[error.code];
+      error.channelsStage = 'download'; throw error;
+    } finally { try { await session?.closeAllConnections(); } catch (_) {} }
+  }
+
   async downloadMediaToTempFile(audioUrl, options = {}) {
+    if (xVideoDownload.validMediaUrl(audioUrl)) return this.downloadXMediaToTempFile(audioUrl, options);
     const isXMedia = xVideoDownload.validMediaUrl(audioUrl);
     const resolvedUrl = !isXMedia && !options.channelsProviderMedia && shouldResolveMediaDownloadUrl(audioUrl)
       ? await resolveRedirectUrl(audioUrl, 5, 'GET')
@@ -26655,7 +26703,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     return nextMarkdown;
   }
 
-  async saveSourceMediaAttachment(record, rootDir, dateFolder, title) {
+  async saveSourceMediaAttachment(record, rootDir, dateFolder, title, options = {}) {
     rootDir = normalizeConfiguredVaultPath(rootDir);
     const metadata = (record && record.metadata) || {};
     const isXVideo = xArticle.isXUrl(metadata.url || record.content || '')
@@ -26696,6 +26744,39 @@ class WechatObsidianInboxPlugin extends Plugin {
         ...(Array.isArray(metadata.mediaUrls) ? metadata.mediaUrls : []),
         mediaUrl,
       ].map((item) => String(item || '').trim()).filter(Boolean)));
+      if (isXVideo && typeof this.app.vault.adapter.getFullPath === 'function') {
+        for (const candidateUrl of candidates.filter(xArticle.videoUrl)) {
+          let tempPath, savedPath;
+          try {
+            tempPath = await this.downloadMediaToTempFile(candidateUrl, { sourceUrl, signal: options.signal });
+            let hasVideo = false, tail = Buffer.alloc(0);
+            for await (const chunk of fs.createReadStream(tempPath, { highWaterMark: 65536 })) {
+              throwIfAborted(options.signal);
+              const part = Buffer.concat([tail, chunk]);
+              if (hasVideoTrackInMediaBuffer(part)) { hasVideo = true; break; }
+              tail = part.subarray(Math.max(0, part.length - 3));
+            }
+            if (!hasVideo) continue;
+            const folder = normalizeVaultPath(rootDir + '/音视频附件/' + dateFolder);
+            await this.ensureFolder(folder);
+            const name = sanitizeAttachmentName(title || metadata.title, 'X视频') + '-' + crypto.randomBytes(6).toString('hex') + '.mp4';
+            const attachmentPath = normalizeVaultPath(folder + '/' + name);
+            const destination = this.app.vault.adapter.getFullPath(attachmentPath);
+            const disk = await fs.promises.statfs(path.dirname(destination));
+            if (Number(disk.bavail) * Number(disk.bsize) < (await fs.promises.stat(tempPath)).size + 512 * 1024 * 1024) throw Object.assign(new Error('磁盘空间不足'), { code: 'X_MEDIA_DISK_SPACE_LOW' });
+            throwIfAborted(options.signal);
+            await fs.promises.copyFile(tempPath, destination, fs.constants.COPYFILE_EXCL);
+            savedPath = destination;
+            throwIfAborted(options.signal);
+            return { ...record, metadata: { ...metadata, sourceMediaAttachmentPath: attachmentPath, sourceMediaAttachmentError: '' } };
+          } catch (error) {
+            if (savedPath) { try { await fs.promises.unlink(savedPath); } catch (_) {} }
+            if (isAbortError(error) || options.signal?.aborted) throw createAbortError();
+            if (['X_MEDIA_DISK_SPACE_LOW', 'X_MEDIA_DISK_CHECK_UNAVAILABLE', 'ENOSPC'].includes(error.code)) throw error;
+          } finally { if (tempPath) { try { await fs.promises.unlink(tempPath); } catch (_) {} } }
+        }
+        return attachmentFailure();
+      }
       let selectedBuffer = null;
       let selectedUrl = '';
       for (const candidateUrl of candidates) {
@@ -26735,6 +26816,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         },
       };
     } catch (error) {
+      if (isAbortError(error) || options.signal?.aborted) throw createAbortError();
       return attachmentFailure();
     }
   }
@@ -27212,6 +27294,9 @@ class WechatObsidianInboxPlugin extends Plugin {
           ...(failureMetadata.mediaResolutionDiagnostic || {}),
           cloudFallback: finalError.diagnostic.cloudFallback,
         };
+      }
+      if (platform === 'X' && /^[A-Z][A-Z0-9_]{2,64}$/.test(finalError.code || '')) {
+        failureMetadata.transcriptionErrorCode = finalError.code;
       }
       const qualityRejectedChannels = platform === '视频号' && error.code === 'TRANSCRIPTION_LOW_QUALITY';
       return {
@@ -28012,7 +28097,9 @@ class WechatObsidianInboxPlugin extends Plugin {
           transcriptionError = failures[0] || (!videoUrls.length
             ? 'X 帖子包含视频，但暂未获取到可转写的视频地址。'
             : 'X 视频转写未完成。');
-          videoDiagnostic.failureStage = videoUrls.length ? 'transcription' : 'media-url';
+          videoDiagnostic.failureStage = !videoUrls.length ? 'media-url'
+            : videoDiagnostic.failureCodes.length && videoDiagnostic.failureCodes.every(code => /^(?:X_MEDIA_|MEDIA_DOWNLOAD_|MEDIA_TOO_LARGE$|ECONN|ETIMEDOUT$|ENET|EHOST)/.test(code))
+              ? 'media-download' : 'transcription';
         }
         videoDiagnostic.failureCodes = [...new Set(videoDiagnostic.failureCodes)].slice(0, 8);
       }
@@ -31478,7 +31565,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           );
         }
       }
-      recordForMarkdown = await this.saveSourceMediaAttachment(recordForMarkdown, rootDir, dateFolder, title);
+      recordForMarkdown = await this.saveSourceMediaAttachment(recordForMarkdown, rootDir, dateFolder, title, { signal });
       title = await this.nextRecordTitle(noteDir, recordForMarkdown);
     }
     throwIfAborted(signal);
@@ -31538,6 +31625,10 @@ class WechatObsidianInboxPlugin extends Plugin {
       if (!lifecycleOutcomeError.diagnostic
         && mediaResolutionDiagnostic && typeof mediaResolutionDiagnostic === 'object') {
         lifecycleOutcomeError.diagnostic = mediaResolutionDiagnostic;
+      }
+      const xDiagnostic = recordForMarkdown.metadata?.xVideoDiagnostic;
+      if (!lifecycleOutcomeError.diagnostic && xDiagnostic?.source === 'x-video') {
+        lifecycleOutcomeError.diagnostic = xDiagnostic;
       }
       const conversionDiagnostic = recordForMarkdown.metadata
         && recordForMarkdown.metadata.conversionDiagnostic;

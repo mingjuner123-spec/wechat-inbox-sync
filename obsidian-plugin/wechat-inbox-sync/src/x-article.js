@@ -47,6 +47,16 @@ function videoPosterUrl(value) {
     return u.href.replace(/[()\\<>]/g, character => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
   } catch (_) { return ''; }
 }
+function uniqueVideos(values) {
+  const seen = new Set();
+  return values.filter(value => {
+    const url = videoUrl(value);
+    if (!url) return false;
+    const identity = new URL(url).pathname.match(/^\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[0] || url;
+    if (seen.has(identity)) return false;
+    seen.add(identity); return true;
+  });
+}
 function syndicationVideos(items) {
   const videos = [];
   for (const item of Array.isArray(items) ? items : []) {
@@ -55,7 +65,9 @@ function syndicationVideos(items) {
       .filter(variant => variant && (!variant.content_type || variant.content_type === 'video/mp4'))
       .map(variant => ({ url: videoUrl(variant.url), bitrate: Number(variant.bitrate) || 0 }))
       .filter(variant => variant.url)
-      .sort((a, b) => b.bitrate - a.bitrate);
+      // ASR needs the audio track, not the largest video rendition. Keep one
+      // rendition per video; unknown bitrates follow known bounded renditions.
+      .sort((a, b) => (a.bitrate > 0 ? a.bitrate : Infinity) - (b.bitrate > 0 ? b.bitrate : Infinity));
     if (candidates.length && !videos.includes(candidates[0].url)) videos.push(candidates[0].url);
   }
   return videos.slice(0, 4);
@@ -250,9 +262,9 @@ function normalizeTweet(payload, expectedId, allowQuote = true) {
     author: plain(payload.user && (payload.user.name || payload.user.screen_name)) || plain(payload.author && (payload.author.name || payload.author.screen_name)),
     createdAt: plain(payload.created_at),
     expectedVideoCount: Math.max(videos.length + videoItems.filter(item => !syndicationVideos([item]).length).length, cardIndicatesVideo(payload) ? 1 : 0)
-      + (quote?.expectedVideoCount || 0) - (quote?.videos || []).filter(url => videos.includes(url)).length,
+      + (quote?.expectedVideoCount || 0) - (videos.length + (quote?.videos || []).length - uniqueVideos([...videos, ...(quote?.videos || [])]).length),
     hasVideo: videoItems.length > 0 || cardIndicatesVideo(payload) || quote?.hasVideo === true,
-    videos: [...new Set([...videos, ...(quote?.videos || [])])], quote };
+    videos: uniqueVideos([...videos, ...(quote?.videos || [])]), quote };
 }
 function normalizeFxTweet(payload, expectedId, allowQuote = true) {
   if (payload && typeof payload === 'object' && Number(payload.code) === 429) {
@@ -341,7 +353,8 @@ function normalizeFxTweet(payload, expectedId, allowQuote = true) {
   const videos = [];
   for (const item of Array.isArray(media.videos) ? media.videos : []) {
     const url = videoUrl(item && (item.url || item.video_url));
-    for (const candidate of [url, ...syndicationVideos([item])]) if (candidate && !videos.includes(candidate)) videos.push(candidate);
+    const candidate = syndicationVideos([item])[0] || url;
+    if (candidate && !videos.includes(candidate)) videos.push(candidate);
   }
   if (!text && !images.length && !videos.length) throw fail('X_FXEMBED_CONTENT_EMPTY', '备用 X 内容源没有返回可保存的正文、图片或视频。');
   const baseBlockText = bodyBlocks.filter(block => block.type !== 'image').map(block => block.text || '').join('\n\n');
@@ -357,8 +370,8 @@ function normalizeFxTweet(payload, expectedId, allowQuote = true) {
     videoPoster: (media.videos || []).map(item => videoPosterUrl(item.thumbnail_url)).find(Boolean) || '',
     author: plain(author.name || author.screen_name || author.username), createdAt,
     expectedVideoCount: videos.length + (Array.isArray(media.videos) ? media.videos.filter(item => !videoUrl(item && (item.url || item.video_url)) && !syndicationVideos([item]).length).length : 0)
-      + (quote?.expectedVideoCount || 0) - (quote?.videos || []).filter(url => videos.includes(url)).length,
-    hasVideo: Array.isArray(media.videos) && media.videos.length > 0 || quote?.hasVideo === true, videos: [...new Set([...videos, ...(quote?.videos || [])])] };
+      + (quote?.expectedVideoCount || 0) - (videos.length + (quote?.videos || []).length - uniqueVideos([...videos, ...(quote?.videos || [])]).length),
+    hasVideo: Array.isArray(media.videos) && media.videos.length > 0 || quote?.hasVideo === true, videos: uniqueVideos([...videos, ...(quote?.videos || [])]) };
 }
 async function boundedRequest(request, url, options = {}, signal = null, timeoutMs = 30000) {
   abort(signal);
@@ -378,6 +391,7 @@ async function fetchPost(url, request, signal, options = {}) {
   const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
   let syndicationError = null;
   let syndicationPost = null;
+  let syndicationMedia = [];
   let requiresFallback = false;
   let articleBodyMissing = false;
   if (!options.skipSyndication) {
@@ -385,6 +399,11 @@ async function fetchPost(url, request, signal, options = {}) {
       const payload = await boundedRequest(request, `https://cdn.syndication.twimg.com/tweet-result?id=${id}&lang=en&token=${encodeURIComponent(token)}`, {
         method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://platform.twitter.com/' },
       }, signal);
+      // Long-post text may require FxEmbed while its same-post media variants
+      // are already complete. Preserve those variants without accepting preview text.
+      if (payload?.__typename === 'Tweet' && String(payload.id_str || '') === id) {
+        syndicationMedia = syndicationVideos(collectMedia(payload));
+      }
       syndicationPost = normalizeTweet(payload, id);
       articleBodyMissing = Boolean(payload.article && articleTitle(payload.article) && !articleHasBody(payload.article));
       requiresFallback = articleNeedsFallback(payload)
@@ -415,9 +434,15 @@ async function fetchPost(url, request, signal, options = {}) {
     }, signal);
     const post = normalizeFxTweet(payload, id);
     if (Number(syndicationError && syndicationError.status) === 429) post.xSyndicationRateLimited = true;
-    if (!syndicationPost) return post;
+    if (!syndicationPost) {
+      const mediaId = value => new URL(value).pathname.match(/^\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[0];
+      return { ...post, videos: post.videos.map(url => {
+        const identity = mediaId(url);
+        return identity && syndicationMedia.find(candidate => mediaId(candidate) === identity) || url;
+      }) };
+    }
     const images = collectImages([...syndicationPost.images, ...post.images]);
-    const videos = [...new Set([...syndicationPost.videos, ...post.videos])].slice(0, 8);
+    const videos = uniqueVideos([...syndicationPost.videos, ...post.videos]).slice(0, 8);
     const expectedVideoCount = Math.max(syndicationPost.expectedVideoCount || 0, post.expectedVideoCount || 0, videos.length);
     const richerText = post.text.length > syndicationPost.text.length ? post.text : syndicationPost.text;
     return { ...syndicationPost, ...post, title: syndicationPost.title || post.title, text: richerText,

@@ -88,6 +88,22 @@ async function main() {
   const imageOnly = { ...hydrated, metadata: { ...hydrated.metadata, xVideoDiagnostic: undefined, mediaUrl: '', mediaUrls: [] } };
   assert.equal(await article.plugin.saveSourceMediaAttachment(imageOnly, 'Inbox', 'date', 'title'), imageOnly);
   assert.equal(article.downloads.length, 0);
+  const fs=require('fs'),path=require('path'),os=require('os');
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'x-attachment-stream-'));
+  try {
+    const stream=setup();let attempts=0,tempFile;
+    stream.plugin.app.vault.adapter.getFullPath=p=>path.join(directory,p);
+    stream.plugin.ensureFolder=async p=>fs.promises.mkdir(path.join(directory,p),{recursive:true});
+    stream.plugin.downloadArrayBuffer=async()=>{throw Error('buffer path forbidden');};
+    stream.plugin.downloadMediaToTempFile=async(target,options)=>{attempts++;if(target.includes('expired'))throw Object.assign(Error('expired'),{code:'X_MEDIA_HTTP_403'});tempFile=path.join(directory,'temp.mp4');await fs.promises.writeFile(tempFile,video);return tempFile;};
+    const streamed=await stream.plugin.saveSourceMediaAttachment({...hydrated,metadata:{...hydrated.metadata,mediaUrls:['https://video.twimg.com/expired.mp4',mediaUrl]}},'Inbox','date','title');
+    assert.equal(attempts,2);assert.ok(streamed.metadata.sourceMediaAttachmentPath);assert.deepEqual(fs.readFileSync(path.join(directory,streamed.metadata.sourceMediaAttachmentPath)),video);assert.equal(fs.existsSync(tempFile),false);
+    const controller=new AbortController();const copy=fs.promises.copyFile;
+    try {fs.promises.copyFile=async(...args)=>{await copy(...args);controller.abort();};
+      await assert.rejects(stream.plugin.saveSourceMediaAttachment(hydrated,'Inbox','cancelled','title',{signal:controller.signal}),{name:'AbortError'});
+    }finally{fs.promises.copyFile=copy;}
+    assert.equal(fs.readdirSync(path.join(directory,'Inbox/音视频附件/cancelled')).length,0);assert.equal(fs.existsSync(tempFile),false);
+  }finally{fs.rmSync(directory,{recursive:true,force:true});}
   console.log('X video original attachment: real writer, setting, Pro, video track, failure preservation and fallback passed.');
 }
 module.exports = { main };

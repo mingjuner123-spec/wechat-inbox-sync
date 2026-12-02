@@ -129,6 +129,7 @@ jobs:
           node tests/plugin-xhs-static-document.test.js
           node tests/plugin-xhs-runtime-snapshot.test.js
           node tests/plugin-main-ai.test.js
+          node tests/x-stream-download.test.js
           node tests/x-article-local.test.js
           node tests/x-article-fallback.test.js
           node tests/x-article-integration.test.js
