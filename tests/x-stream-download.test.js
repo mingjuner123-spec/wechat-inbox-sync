@@ -40,6 +40,13 @@ async function main(){
  const second=url.replace('/123/','/456/');const multi=x.normalizeTweet({...tweet,mediaDetails:[...tweet.mediaDetails,{type:'video',video_info:{variants:[{url:second,bitrate:632000}]}}]},'123456');assert.equal(multi.expectedVideoCount,2);assert.equal(multi.videos.length,2);
  const quoted=x.normalizeTweet({...tweet,quoted_tweet:{...tweet,id_str:'234567',mediaDetails:[{type:'video',video_info:{variants:[variants[0]]}}]}},'123456');
  assert.equal(quoted.expectedVideoCount,1);assert.equal(quoted.videos.length,1);
+ const fxLarge={code:200,status:{id:'123456',text:'Complete long post body.',author:{name:'fixture'},media:{videos:[{url:variants[0].url}]}}};
+ const fallback=await x.fetchPost('https://x.com/example/status/123456',async target=>target.includes('syndication')?{...tweet,truncated:true}:fxLarge);
+ assert.equal(fallback.text,'Complete long post body.');assert.deepEqual(fallback.videos,[url]);assert.equal(fallback.expectedVideoCount,1);
+ const mismatch=await x.fetchPost('https://x.com/example/status/123456',async target=>target.includes('syndication')?{...tweet,id_str:'999999',truncated:true}:fxLarge);
+ assert.deepEqual(mismatch.videos,[variants[0].url],'different post media cannot replace selected source');
+ const otherVideo=await x.fetchPost('https://x.com/example/status/123456',async target=>target.includes('syndication')?{...tweet,truncated:true}:({...fxLarge,status:{...fxLarge.status,media:{videos:[{url:second}]}}}));
+ assert.deepEqual(otherVideo.videos,[second],'different video identity cannot replace selected source');
  console.log('X >100MiB streaming, disk reserve, cancellation, incomplete response, redirect, exclusive file and rendition identity PASS');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

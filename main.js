@@ -3031,6 +3031,7 @@ var require_x_article = __commonJS({
       const token = (Number(id) / 1e15 * Math.PI).toString(36).replace(/(0+|\.)/g, "");
       let syndicationError = null;
       let syndicationPost = null;
+      let syndicationMedia = [];
       let requiresFallback = false;
       let articleBodyMissing = false;
       if (!options.skipSyndication) {
@@ -3039,6 +3040,9 @@ var require_x_article = __commonJS({
             method: "GET",
             headers: { "User-Agent": "Mozilla/5.0", Referer: "https://platform.twitter.com/" }
           }, signal);
+          if ((payload == null ? void 0 : payload.__typename) === "Tweet" && String(payload.id_str || "") === id) {
+            syndicationMedia = syndicationVideos(collectMedia(payload));
+          }
           syndicationPost = normalizeTweet(payload, id);
           articleBodyMissing = Boolean(payload.article && articleTitle(payload.article) && !articleHasBody(payload.article));
           requiresFallback = articleNeedsFallback(payload) || (syndicationPost.hasVideo || cardIndicatesVideo(payload)) && !syndicationPost.videos.length;
@@ -3068,7 +3072,16 @@ var require_x_article = __commonJS({
         }, signal);
         const post = normalizeFxTweet(payload, id);
         if (Number(syndicationError && syndicationError.status) === 429) post.xSyndicationRateLimited = true;
-        if (!syndicationPost) return post;
+        if (!syndicationPost) {
+          const mediaId = /* @__PURE__ */ __name((value) => {
+            var _a;
+            return (_a = new URL(value).pathname.match(/^\/(?:ext_tw_video|amplify_video)\/(\d+)\//)) == null ? void 0 : _a[0];
+          }, "mediaId");
+          return { ...post, videos: post.videos.map((url2) => {
+            const identity = mediaId(url2);
+            return identity && syndicationMedia.find((candidate) => mediaId(candidate) === identity) || url2;
+          }) };
+        }
         const images = collectImages([...syndicationPost.images, ...post.images]);
         const videos = uniqueVideos([...syndicationPost.videos, ...post.videos]).slice(0, 8);
         const expectedVideoCount = Math.max(syndicationPost.expectedVideoCount || 0, post.expectedVideoCount || 0, videos.length);

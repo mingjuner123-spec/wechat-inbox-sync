@@ -391,6 +391,7 @@ async function fetchPost(url, request, signal, options = {}) {
   const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
   let syndicationError = null;
   let syndicationPost = null;
+  let syndicationMedia = [];
   let requiresFallback = false;
   let articleBodyMissing = false;
   if (!options.skipSyndication) {
@@ -398,6 +399,11 @@ async function fetchPost(url, request, signal, options = {}) {
       const payload = await boundedRequest(request, `https://cdn.syndication.twimg.com/tweet-result?id=${id}&lang=en&token=${encodeURIComponent(token)}`, {
         method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://platform.twitter.com/' },
       }, signal);
+      // Long-post text may require FxEmbed while its same-post media variants
+      // are already complete. Preserve those variants without accepting preview text.
+      if (payload?.__typename === 'Tweet' && String(payload.id_str || '') === id) {
+        syndicationMedia = syndicationVideos(collectMedia(payload));
+      }
       syndicationPost = normalizeTweet(payload, id);
       articleBodyMissing = Boolean(payload.article && articleTitle(payload.article) && !articleHasBody(payload.article));
       requiresFallback = articleNeedsFallback(payload)
@@ -428,7 +434,13 @@ async function fetchPost(url, request, signal, options = {}) {
     }, signal);
     const post = normalizeFxTweet(payload, id);
     if (Number(syndicationError && syndicationError.status) === 429) post.xSyndicationRateLimited = true;
-    if (!syndicationPost) return post;
+    if (!syndicationPost) {
+      const mediaId = value => new URL(value).pathname.match(/^\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[0];
+      return { ...post, videos: post.videos.map(url => {
+        const identity = mediaId(url);
+        return identity && syndicationMedia.find(candidate => mediaId(candidate) === identity) || url;
+      }) };
+    }
     const images = collectImages([...syndicationPost.images, ...post.images]);
     const videos = uniqueVideos([...syndicationPost.videos, ...post.videos]).slice(0, 8);
     const expectedVideoCount = Math.max(syndicationPost.expectedVideoCount || 0, post.expectedVideoCount || 0, videos.length);
