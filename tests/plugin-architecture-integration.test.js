@@ -13,6 +13,7 @@ const manifestPath = path.join(pluginRoot, 'manifest.json');
 const versionsPath = path.join(pluginRoot, 'versions.json');
 
 const expectedModules = [
+  'article-transport-diagnostic',
   'douyin-browser-safety',
   'douyin-diagnostic-utils',
   'ai-metadata-error-utils',

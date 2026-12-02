@@ -57,6 +57,8 @@ async function runCase(bundle, item) {
     if (['500','503','403'].includes(response)) throw Object.assign(new Error('解析服务错误'), {status:Number(response), code:'MEDIA_RESOLVE_FAILED'});
     if (response === '503-text') throw new Error('Request failed, status 503');
     if (response === '404') throw Object.assign(new Error('HTTP 404'), { status: 404, statusCode: 404 });
+    if (response === 'node-timeout') throw Object.assign(new Error('request deadline'), { code: 'NODE_HTTP_TIMEOUT' });
+    if (response === '403-reset') throw Object.assign(new Error('ECONNRESET'), { status: 403, code: 'ECONNRESET' });
     if (response === 'transport') throw Object.assign(new Error('simulated connection reset'), { code: 'ECONNRESET' });
     return platform === 'podcast' ? { status: 200, text: '<html></html>' } : { success: true, data: {} };
   }
@@ -104,7 +106,7 @@ async function runCase(bundle, item) {
     outcome = error.code || error.name;
   }
   const expectedInputs = platform === 'podcast' ? [['GET', url]] : [['POST', '/media/prepare', url]];
-  const repeated = ['500','503','503-text','503-recovered'].includes(response) && item.createdAt !== oldCreatedAt;
+  const repeated = (['500','503','503-text','503-recovered'].includes(response) && item.createdAt !== oldCreatedAt) || (platform === 'channels' && ['transport','node-timeout'].includes(response));
   assert.deepEqual(observedInputs, storedResult ? [] : repeated ? [...expectedInputs,...expectedInputs] : expectedInputs);
   assert.equal(committedNotes.length, Number(storedResult));
   if (storedResult) {
@@ -149,6 +151,18 @@ function cases() {
   add('podcast','empty','uncertain',true,uncertain);
   add('podcast','empty','allow',true,queued,oldCreatedAt);
   for (const status of ['500','503','503-text','503-recovered']) add('channels', status, 'allow', true, queued);
+  for (const response of ['transport','node-timeout']) {
+    add('channels',response,'allow',true,queued,'2026-12-03T00:00:00Z');
+    add('channels',response,'deny',true,failed,'2026-12-03T00:00:00Z');
+    add('channels',response,'uncertain',true,uncertain,'2026-12-03T00:00:00Z');
+    add('channels',response,'allow',false,failed,oldCreatedAt);
+    add('channels',response,'allow',false,failed,'2026-12-02T02:59:59.999Z');
+    add('channels',response,'allow',true,queued,'2026-12-02T03:00:00Z');
+    add('channels',response,'allow',false,failed,null);
+  }
+  for (const response of ['403-reset','403','404','cancel']) {
+    add('channels',response,'allow',false,response === 'cancel' ? 'AbortError' : failed,'2026-12-03T00:00:00Z');
+  }
   add('channels','403','allow',false,failed);
   add('channels','500','allow',false,failed, oldCreatedAt);
   return list;
@@ -157,4 +171,16 @@ module.exports = async function verifyPreMediaHandoff() {
   const filename = path.resolve(__dirname, '../obsidian-plugin/wechat-inbox-sync/main.js');
   const bundle = {filename, code:fs.readFileSync(filename,'utf8')};
   for (const item of cases()) await runCase(bundle, item);
+  const Plugin = loadPlugin(bundle, async () => { throw Error('unexpected network'); });
+  for (const guard of ['forceLocal','operatorNode','disabled','unbound']) {
+    const p = new Plugin(); let submitted = 0;
+    p.settings = { cloudFallbackEnabled: guard !== 'disabled' };
+    p.prepareWechatChannelsMedia = async () => { throw Object.assign(Error('deadline'), {code:'NODE_HTTP_TIMEOUT'}); };
+    p.buildTranscriptRecordFromMedia = async () => { submitted++; throw Error('guard bypassed'); };
+    const result = await p.hydrateWechatChannelsTranscript(
+      {_id:'fixture',createdAt:'2026-12-03T00:00:00Z',metadata:{}}, urls.channels,
+      guard === 'unbound' ? null : {token:'fixture'}, '', {[guard]:true});
+    assert.equal(submitted,0,guard);
+    assert.equal(result.metadata.transcriptionStatus,'failed',guard);
+  }
 };

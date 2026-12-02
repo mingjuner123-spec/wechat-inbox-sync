@@ -409,7 +409,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.29';
+const PLUGIN_RUNTIME_VERSION = '1.4.30';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -23641,6 +23641,8 @@ class WechatObsidianInboxPlugin extends Plugin {
    * captcha, never as a generic failure.
    */
   async acquireOperatorWechatArticleContent(sourceUrl, { signal = null } = {}) {
+    const { captureArticleTransportFailure } = require('./article-transport-diagnostic');
+    const articleTransportDiagnostic = {};
     const pageUrl = String(sourceUrl || '').trim();
     if (!/^https:\/\/mp\.weixin\.qq\.com\//i.test(pageUrl)) {
       const error = new Error('运营节点只接受公众号文章 HTTPS 链接');
@@ -23661,6 +23663,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     } catch (error) {
       if (isAbortError(error) || (signal && signal.aborted)) throw createAbortError();
       nodeFailure = articleFailureKind(error);
+      articleTransportDiagnostic.node = captureArticleTransportFailure(error);
     }
     if (!html && !nodeFailure) nodeFailure = 'body_empty';
     const diagnosis = html ? diagnoseWechatArticleHtml(html) : { pageKind: 'unknown' };
@@ -23702,6 +23705,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       } catch (renderError) {
         if (isAbortError(renderError) || (signal && signal.aborted)) throw createAbortError();
         browserFailure = articleFailureKind(renderError);
+        articleTransportDiagnostic.browser = captureArticleTransportFailure(renderError);
       }
     }
     if (!browserFailure) browserFailure = typeof this.renderWechatArticleWithElectron === 'function' ? 'body_empty' : 'unavailable';
@@ -23715,6 +23719,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     error.retryable = true;
     error.nodeFailure = nodeFailure || 'body_empty';
     error.browserFailure = browserFailure;
+    error.articleTransportDiagnostic = articleTransportDiagnostic;
     throw error;
   }
 
@@ -27659,11 +27664,21 @@ class WechatObsidianInboxPlugin extends Plugin {
       const diagnostic = channelsDiagnostic.noteFailure(trace, error, 'prepare');
       resolutionError = channelsDiagnostic.outcome(diagnostic).message;
       const status = getTransportErrorDiagnostic(error).status || Number(/^HTTP_(\d{3})$/.exec(error?.code)?.[1]);
-      const unavailable = error?.code === 'MEDIA_PREPARE_EMPTY' || (status >= 500 && status <= 599);
+      // Failure before a media URL exists must reach the same original-link
+      // handoff as an empty/5xx response. HTTP refusals and cancellation remain
+      // outside this recovery; eligibility is checked by the existing handoff.
+      const transport = getTransportErrorDiagnostic(error);
+      const networkFailure = !status && (
+        /^(?:NODE_HTTP_TIMEOUT|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE)$/.test(transport.code)
+        || isRequestUrlTransportError(transport.message)
+      );
+      const networkHandoffEligible = networkFailure
+        && Date.parse(record?.createdAt) >= Date.UTC(2026, 11, 2, 3);
+      const unavailable = error?.code === 'MEDIA_PREPARE_EMPTY' || (status >= 500 && status <= 599) || networkHandoffEligible;
       if (unavailable && this.isNewPreMediaHandoff(record, binding, options)) {
         return this.buildTranscriptRecordFromMedia(record, {
           url, platform: '视频号', source: 'wechat-channels-media-prepare', binding, title,
-          signal: options.signal || null, mediaResolutionDiagnostic: trace, noMediaError: status ? '视频号媒体解析服务暂不可用' : '视频号解析未返回媒体地址',
+          signal: options.signal || null, mediaResolutionDiagnostic: trace, noMediaError: status ? '视频号媒体解析服务暂不可用' : networkFailure ? '视频号媒体解析请求失败，未取得媒体地址' : '视频号解析未返回媒体地址',
         });
       }
     }
