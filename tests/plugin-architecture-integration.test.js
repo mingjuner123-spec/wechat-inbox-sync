@@ -28,6 +28,7 @@ const expectedModules = [
   'channels-asr-quality-recovery',
   'channels-vad-optional-assets',
   'cloud-fallback-job-utils',
+  'cloud-fallback-status-snapshot',
   'cloud-media-upload',
   'cloud-transcription-response-utils',
   'compact-sync-diagnostic',

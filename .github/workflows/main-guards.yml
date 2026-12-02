@@ -38,6 +38,8 @@ jobs:
           node tests/x-video-fallback.test.js
           node tests/operator-new-task-fence.test.js
           node tests/plugin-fallback-delivery.test.js
+          node tests/plugin-cloud-fallback-status-snapshot.test.js
+          node tests/plugin-wechat-webpage-budget.test.js
           node tests/plugin-operator-capability-negotiation.test.js
           node tests/plugin-build-foundation.test.js
           node tests/plugin-component-cloudbase.test.js
