@@ -372,7 +372,147 @@ var require_x_video_download = __commonJS({
       }
     }
     __name(downloadXVideo, "downloadXVideo");
-    module2.exports = { validMediaUrl, downloadXVideo };
+    function nodeFetch(url, { signal, headers = {}, transport = require("https") } = {}) {
+      return new Promise((resolve, reject) => {
+        const request = transport.get(url, { headers, signal }, (response) => {
+          try {
+            const iterator = response[Symbol.asyncIterator]();
+            const cancel = /* @__PURE__ */ __name(async () => {
+              response.destroy();
+            }, "cancel");
+            resolve({ status: response.statusCode, headers: { get(name) {
+              const value = response.headers[String(name).toLowerCase()];
+              return value == null ? null : Array.isArray(value) ? value.join(", ") : String(value);
+            } }, body: { cancel, getReader: /* @__PURE__ */ __name(() => ({ read: /* @__PURE__ */ __name(() => iterator.next(), "read"), cancel }), "getReader") } });
+          } catch (cause) {
+            response.destroy();
+            reject(cause);
+          }
+        });
+        request.once("error", reject);
+      });
+    }
+    __name(nodeFetch, "nodeFetch");
+    async function downloadXVideoToFile(fetch, url, filePath, {
+      signal,
+      timeoutMs = 15 * 60 * 1e3,
+      idleTimeoutMs = 9e4,
+      reserveBytes = 512 * 1024 * 1024,
+      onProgress,
+      fileSystem = require("fs")
+    } = {}) {
+      var _a, _b, _c;
+      if (!validMediaUrl(url)) throw error("X_MEDIA_URL_INVALID");
+      if (signal == null ? void 0 : signal.aborted) throw Object.assign(error("ABORT_ERR"), { name: "AbortError" });
+      const controller = new AbortController();
+      let timedOut = false, idle = null, reader = null, handle = null, owned = false, complete = false;
+      const abort = /* @__PURE__ */ __name(() => controller.abort(), "abort");
+      const expire = /* @__PURE__ */ __name(() => {
+        timedOut = true;
+        controller.abort();
+      }, "expire");
+      const total = setTimeout(expire, Math.max(1, Math.min(15 * 60 * 1e3, timeoutMs)));
+      const resetIdle = /* @__PURE__ */ __name(() => {
+        clearTimeout(idle);
+        idle = setTimeout(expire, Math.max(1, Math.min(9e4, idleTimeoutMs)));
+      }, "resetIdle");
+      const check = /* @__PURE__ */ __name(() => {
+        if (controller.signal.aborted) throw error("X_MEDIA_TIMEOUT");
+      }, "check");
+      const freeBytes = /* @__PURE__ */ __name(async () => {
+        if (typeof fileSystem.promises.statfs !== "function") throw error("X_MEDIA_DISK_CHECK_UNAVAILABLE");
+        const stat = await fileSystem.promises.statfs(require("path").dirname(filePath));
+        const free = Number(stat.bavail) * Number(stat.bsize);
+        if (!Number.isFinite(free) || free < reserveBytes) throw error("X_MEDIA_DISK_SPACE_LOW");
+        return free;
+      }, "freeBytes");
+      signal == null ? void 0 : signal.addEventListener("abort", abort, { once: true });
+      resetIdle();
+      let bytes = 0;
+      try {
+        await freeBytes();
+        check();
+        for (let hops = 0; hops <= 3; hops++) {
+          const response = await fetch(url, {
+            method: "GET",
+            credentials: "omit",
+            redirect: "manual",
+            signal: controller.signal,
+            headers: { Accept: "video/mp4,application/octet-stream" }
+          });
+          check();
+          resetIdle();
+          if ([301, 302, 303, 307, 308].includes(response.status)) {
+            await ((_a = response.body) == null ? void 0 : _a.cancel());
+            const location = response.headers.get("location");
+            if (!location) throw error("X_MEDIA_REDIRECT_REJECTED");
+            const target = new URL(location, url).href;
+            if (!validMediaUrl(target)) throw error("X_MEDIA_REDIRECT_REJECTED");
+            url = target;
+            continue;
+          }
+          if (response.status !== 200) {
+            await ((_b = response.body) == null ? void 0 : _b.cancel());
+            throw error("X_MEDIA_HTTP_" + response.status);
+          }
+          if (!((_c = response.body) == null ? void 0 : _c.getReader)) throw error("X_MEDIA_STREAM_UNAVAILABLE");
+          const sizeHeader = response.headers.get("content-length");
+          const expected = sizeHeader !== null && /^\d+$/.test(sizeHeader) ? Number(sizeHeader) : null;
+          reader = response.body.getReader();
+          if (expected !== null && expected > await freeBytes() - reserveBytes) throw error("X_MEDIA_DISK_SPACE_LOW");
+          handle = await fileSystem.promises.open(filePath, "wx");
+          owned = true;
+          for (; ; ) {
+            check();
+            const item = await reader.read();
+            check();
+            resetIdle();
+            if (item.done) break;
+            if (item.value.byteLength > await freeBytes() - reserveBytes) throw error("X_MEDIA_DISK_SPACE_LOW");
+            await handle.writeFile(item.value);
+            bytes += item.value.byteLength;
+            if (typeof onProgress === "function") onProgress({
+              bytesReceived: bytes,
+              ...expected > 0 ? { totalBytes: expected, percent: Math.min(100, bytes / expected * 100) } : {}
+            });
+          }
+          if (!bytes) throw error("X_MEDIA_EMPTY");
+          if (expected !== null && bytes !== expected) throw error("X_MEDIA_INCOMPLETE");
+          await handle.close();
+          handle = null;
+          check();
+          complete = true;
+          return { filePath, bytes };
+        }
+        throw error("X_MEDIA_TOO_MANY_REDIRECTS");
+      } catch (e) {
+        if (signal == null ? void 0 : signal.aborted) throw Object.assign(error("ABORT_ERR"), { name: "AbortError" });
+        if (timedOut) throw error("X_MEDIA_TIMEOUT");
+        if (e.code === "ENOSPC") throw error("X_MEDIA_DISK_SPACE_LOW");
+        throw e;
+      } finally {
+        clearTimeout(total);
+        clearTimeout(idle);
+        signal == null ? void 0 : signal.removeEventListener("abort", abort);
+        controller.abort();
+        try {
+          await (reader == null ? void 0 : reader.cancel());
+        } catch (_) {
+        }
+        try {
+          await (handle == null ? void 0 : handle.close());
+        } catch (_) {
+        }
+        if (owned && !complete) {
+          try {
+            await fileSystem.promises.unlink(filePath);
+          } catch (_) {
+          }
+        }
+      }
+    }
+    __name(downloadXVideoToFile, "downloadXVideoToFile");
+    module2.exports = { validMediaUrl, downloadXVideo, downloadXVideoToFile, nodeFetch };
   }
 });
 
@@ -2502,11 +2642,24 @@ var require_x_article = __commonJS({
       }
     }
     __name(videoPosterUrl, "videoPosterUrl");
+    function uniqueVideos(values) {
+      const seen = /* @__PURE__ */ new Set();
+      return values.filter((value) => {
+        var _a;
+        const url = videoUrl(value);
+        if (!url) return false;
+        const identity = ((_a = new URL(url).pathname.match(/^\/(?:ext_tw_video|amplify_video)\/(\d+)\//)) == null ? void 0 : _a[0]) || url;
+        if (seen.has(identity)) return false;
+        seen.add(identity);
+        return true;
+      });
+    }
+    __name(uniqueVideos, "uniqueVideos");
     function syndicationVideos(items) {
       const videos = [];
       for (const item of Array.isArray(items) ? items : []) {
         const variants = item && item.video_info && Array.isArray(item.video_info.variants) ? item.video_info.variants : [];
-        const candidates = variants.filter((variant) => variant && (!variant.content_type || variant.content_type === "video/mp4")).map((variant) => ({ url: videoUrl(variant.url), bitrate: Number(variant.bitrate) || 0 })).filter((variant) => variant.url).sort((a, b) => b.bitrate - a.bitrate);
+        const candidates = variants.filter((variant) => variant && (!variant.content_type || variant.content_type === "video/mp4")).map((variant) => ({ url: videoUrl(variant.url), bitrate: Number(variant.bitrate) || 0 })).filter((variant) => variant.url).sort((a, b) => (a.bitrate > 0 ? a.bitrate : Infinity) - (b.bitrate > 0 ? b.bitrate : Infinity));
         if (candidates.length && !videos.includes(candidates[0].url)) videos.push(candidates[0].url);
       }
       return videos.slice(0, 4);
@@ -2734,9 +2887,9 @@ var require_x_article = __commonJS({
         videoPoster: videoItems.map((item) => videoPosterUrl(item.media_url_https || item.thumbnail_url || item.url)).find(Boolean) || "",
         author: plain(payload.user && (payload.user.name || payload.user.screen_name)) || plain(payload.author && (payload.author.name || payload.author.screen_name)),
         createdAt: plain(payload.created_at),
-        expectedVideoCount: Math.max(videos.length + videoItems.filter((item) => !syndicationVideos([item]).length).length, cardIndicatesVideo(payload) ? 1 : 0) + ((quote == null ? void 0 : quote.expectedVideoCount) || 0) - ((quote == null ? void 0 : quote.videos) || []).filter((url) => videos.includes(url)).length,
+        expectedVideoCount: Math.max(videos.length + videoItems.filter((item) => !syndicationVideos([item]).length).length, cardIndicatesVideo(payload) ? 1 : 0) + ((quote == null ? void 0 : quote.expectedVideoCount) || 0) - (videos.length + ((quote == null ? void 0 : quote.videos) || []).length - uniqueVideos([...videos, ...(quote == null ? void 0 : quote.videos) || []]).length),
         hasVideo: videoItems.length > 0 || cardIndicatesVideo(payload) || (quote == null ? void 0 : quote.hasVideo) === true,
-        videos: [.../* @__PURE__ */ new Set([...videos, ...(quote == null ? void 0 : quote.videos) || []])],
+        videos: uniqueVideos([...videos, ...(quote == null ? void 0 : quote.videos) || []]),
         quote
       };
     }
@@ -2821,7 +2974,8 @@ var require_x_article = __commonJS({
       const videos = [];
       for (const item of Array.isArray(media.videos) ? media.videos : []) {
         const url = videoUrl(item && (item.url || item.video_url));
-        for (const candidate of [url, ...syndicationVideos([item])]) if (candidate && !videos.includes(candidate)) videos.push(candidate);
+        const candidate = syndicationVideos([item])[0] || url;
+        if (candidate && !videos.includes(candidate)) videos.push(candidate);
       }
       if (!text && !images.length && !videos.length) throw fail("X_FXEMBED_CONTENT_EMPTY", "备用 X 内容源没有返回可保存的正文、图片或视频。");
       const baseBlockText = bodyBlocks.filter((block) => block.type !== "image").map((block) => block.text || "").join("\n\n");
@@ -2843,9 +2997,9 @@ var require_x_article = __commonJS({
         videoPoster: (media.videos || []).map((item) => videoPosterUrl(item.thumbnail_url)).find(Boolean) || "",
         author: plain(author.name || author.screen_name || author.username),
         createdAt,
-        expectedVideoCount: videos.length + (Array.isArray(media.videos) ? media.videos.filter((item) => !videoUrl(item && (item.url || item.video_url)) && !syndicationVideos([item]).length).length : 0) + ((quote == null ? void 0 : quote.expectedVideoCount) || 0) - ((quote == null ? void 0 : quote.videos) || []).filter((url) => videos.includes(url)).length,
+        expectedVideoCount: videos.length + (Array.isArray(media.videos) ? media.videos.filter((item) => !videoUrl(item && (item.url || item.video_url)) && !syndicationVideos([item]).length).length : 0) + ((quote == null ? void 0 : quote.expectedVideoCount) || 0) - (videos.length + ((quote == null ? void 0 : quote.videos) || []).length - uniqueVideos([...videos, ...(quote == null ? void 0 : quote.videos) || []]).length),
         hasVideo: Array.isArray(media.videos) && media.videos.length > 0 || (quote == null ? void 0 : quote.hasVideo) === true,
-        videos: [.../* @__PURE__ */ new Set([...videos, ...(quote == null ? void 0 : quote.videos) || []])]
+        videos: uniqueVideos([...videos, ...(quote == null ? void 0 : quote.videos) || []])
       };
     }
     __name(normalizeFxTweet, "normalizeFxTweet");
@@ -2916,7 +3070,7 @@ var require_x_article = __commonJS({
         if (Number(syndicationError && syndicationError.status) === 429) post.xSyndicationRateLimited = true;
         if (!syndicationPost) return post;
         const images = collectImages([...syndicationPost.images, ...post.images]);
-        const videos = [.../* @__PURE__ */ new Set([...syndicationPost.videos, ...post.videos])].slice(0, 8);
+        const videos = uniqueVideos([...syndicationPost.videos, ...post.videos]).slice(0, 8);
         const expectedVideoCount = Math.max(syndicationPost.expectedVideoCount || 0, post.expectedVideoCount || 0, videos.length);
         const richerText = post.text.length > syndicationPost.text.length ? post.text : syndicationPost.text;
         return {
@@ -24709,7 +24863,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.31";
+var PLUGIN_RUNTIME_VERSION = "1.4.32";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -47151,8 +47305,81 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     return urls;
   }
+  async downloadXMediaToTempFile(audioUrl, options = {}) {
+    var _a, _b;
+    const filePath = path.join(os.tmpdir(), "wechat-inbox-sync-x-" + crypto.randomBytes(12).toString("hex") + ".mp4");
+    const deadline = Date.now() + 15 * 60 * 1e3;
+    let session = null;
+    const transfer = /* @__PURE__ */ __name(async (transport, fetch) => {
+      var _a2, _b2;
+      const started = Date.now();
+      try {
+        const result = await xVideoDownload.downloadXVideoToFile(fetch, audioUrl, filePath, {
+          signal: options.signal,
+          timeoutMs: deadline - Date.now(),
+          onProgress: options.onProgress
+        });
+        (_a2 = options.onMediaDownloadDiagnostic) == null ? void 0 : _a2.call(options, { transport, ok: true, status: 200, bytes: result.bytes, durationMs: Date.now() - started });
+        return result;
+      } catch (error) {
+        (_b2 = options.onMediaDownloadDiagnostic) == null ? void 0 : _b2.call(options, {
+          transport,
+          ok: false,
+          code: /^[A-Z][A-Z0-9_]{2,64}$/.test(error.code || "") ? error.code : "DOWNLOAD_ERROR",
+          durationMs: Date.now() - started
+        });
+        throw error;
+      }
+    }, "transfer");
+    try {
+      try {
+        await transfer("node-http-file", xVideoDownload.nodeFetch);
+      } catch (error) {
+        if (isAbortError(error) || ((_a = options.signal) == null ? void 0 : _a.aborted)) throw createAbortError();
+        if (["X_MEDIA_DISK_SPACE_LOW", "X_MEDIA_DISK_CHECK_UNAVAILABLE", "EEXIST"].includes(error.code) || /^X_MEDIA_HTTP_(401|403|404|410)$/.test(error.code || "") || Date.now() >= deadline) throw error;
+        const remote = getElectronRemote();
+        session = (_b = remote == null ? void 0 : remote.session) == null ? void 0 : _b.fromPartition("x-video-" + crypto.randomBytes(12).toString("hex"));
+        if (!(session == null ? void 0 : session.fetch)) throw error;
+        await transfer("x-isolated-session-file", session.fetch.bind(session));
+      }
+      throwIfAborted(options.signal);
+      const handle = await fs.promises.open(filePath, "r");
+      let prefix;
+      try {
+        const buffer = Buffer.alloc(4096);
+        const read = await handle.read(buffer, 0, buffer.length, 0);
+        prefix = buffer.subarray(0, read.bytesRead);
+      } finally {
+        await handle.close();
+      }
+      if (getInvalidDownloadedMediaReason(prefix)) throw Object.assign(new Error("X 视频返回了无效媒体，尚未开始转写。"), { code: "MEDIA_DOWNLOAD_INVALID" });
+      return filePath;
+    } catch (error) {
+      if (error.code !== "EEXIST") {
+        try {
+          await fs.promises.unlink(filePath);
+        } catch (_) {
+        }
+      }
+      const messages = {
+        X_MEDIA_DISK_SPACE_LOW: "临时磁盘空间不足，请释放空间后重试。",
+        X_MEDIA_DISK_CHECK_UNAVAILABLE: "当前 Obsidian 运行环境无法检查磁盘空间，请升级 Obsidian 后重试。",
+        X_MEDIA_TIMEOUT: "X 视频下载超时，请稍后重试。",
+        X_MEDIA_INCOMPLETE: "X 视频下载不完整，请稍后重试。"
+      };
+      if (messages[error.code]) error.message = messages[error.code];
+      error.channelsStage = "download";
+      throw error;
+    } finally {
+      try {
+        await (session == null ? void 0 : session.closeAllConnections());
+      } catch (_) {
+      }
+    }
+  }
   async downloadMediaToTempFile(audioUrl, options = {}) {
     var _a, _b, _c, _d;
+    if (xVideoDownload.validMediaUrl(audioUrl)) return this.downloadXMediaToTempFile(audioUrl, options);
     const isXMedia = xVideoDownload.validMediaUrl(audioUrl);
     const resolvedUrl = !isXMedia && !options.channelsProviderMedia && shouldResolveMediaDownloadUrl(audioUrl) ? await resolveRedirectUrl(audioUrl, 5, "GET") : audioUrl;
     throwIfAborted(options.signal);
@@ -48143,8 +48370,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     return nextMarkdown;
   }
-  async saveSourceMediaAttachment(record, rootDir, dateFolder, title) {
-    var _a;
+  async saveSourceMediaAttachment(record, rootDir, dateFolder, title, options = {}) {
+    var _a, _b, _c;
     rootDir = normalizeConfiguredVaultPath(rootDir);
     const metadata = record && record.metadata || {};
     const isXVideo = xArticle.isXUrl(metadata.url || record.content || "") && ((_a = metadata.xVideoDiagnostic) == null ? void 0 : _a.source) === "x-video";
@@ -48177,6 +48404,54 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         ...Array.isArray(metadata.mediaUrls) ? metadata.mediaUrls : [],
         mediaUrl
       ].map((item) => String(item || "").trim()).filter(Boolean)));
+      if (isXVideo && typeof this.app.vault.adapter.getFullPath === "function") {
+        for (const candidateUrl of candidates.filter(xArticle.videoUrl)) {
+          let tempPath, savedPath;
+          try {
+            tempPath = await this.downloadMediaToTempFile(candidateUrl, { sourceUrl, signal: options.signal });
+            let hasVideo = false, tail = Buffer.alloc(0);
+            for await (const chunk of fs.createReadStream(tempPath, { highWaterMark: 65536 })) {
+              throwIfAborted(options.signal);
+              const part = Buffer.concat([tail, chunk]);
+              if (hasVideoTrackInMediaBuffer(part)) {
+                hasVideo = true;
+                break;
+              }
+              tail = part.subarray(Math.max(0, part.length - 3));
+            }
+            if (!hasVideo) continue;
+            const folder = normalizeVaultPath(rootDir + "/音视频附件/" + dateFolder);
+            await this.ensureFolder(folder);
+            const name = sanitizeAttachmentName(title || metadata.title, "X视频") + "-" + crypto.randomBytes(6).toString("hex") + ".mp4";
+            const attachmentPath2 = normalizeVaultPath(folder + "/" + name);
+            const destination = this.app.vault.adapter.getFullPath(attachmentPath2);
+            const disk = await fs.promises.statfs(path.dirname(destination));
+            if (Number(disk.bavail) * Number(disk.bsize) < (await fs.promises.stat(tempPath)).size + 512 * 1024 * 1024) throw Object.assign(new Error("磁盘空间不足"), { code: "X_MEDIA_DISK_SPACE_LOW" });
+            throwIfAborted(options.signal);
+            await fs.promises.copyFile(tempPath, destination, fs.constants.COPYFILE_EXCL);
+            savedPath = destination;
+            throwIfAborted(options.signal);
+            return { ...record, metadata: { ...metadata, sourceMediaAttachmentPath: attachmentPath2, sourceMediaAttachmentError: "" } };
+          } catch (error) {
+            if (savedPath) {
+              try {
+                await fs.promises.unlink(savedPath);
+              } catch (_) {
+              }
+            }
+            if (isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted)) throw createAbortError();
+            if (["X_MEDIA_DISK_SPACE_LOW", "X_MEDIA_DISK_CHECK_UNAVAILABLE", "ENOSPC"].includes(error.code)) throw error;
+          } finally {
+            if (tempPath) {
+              try {
+                await fs.promises.unlink(tempPath);
+              } catch (_) {
+              }
+            }
+          }
+        }
+        return attachmentFailure();
+      }
       let selectedBuffer = null;
       let selectedUrl = "";
       for (const candidateUrl of candidates) {
@@ -48213,6 +48488,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         }
       };
     } catch (error) {
+      if (isAbortError(error) || ((_c = options.signal) == null ? void 0 : _c.aborted)) throw createAbortError();
       return attachmentFailure();
     }
   }
@@ -48615,6 +48891,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           ...failureMetadata.mediaResolutionDiagnostic || {},
           cloudFallback: finalError.diagnostic.cloudFallback
         };
+      }
+      if (platform === "X" && /^[A-Z][A-Z0-9_]{2,64}$/.test(finalError.code || "")) {
+        failureMetadata.transcriptionErrorCode = finalError.code;
       }
       const qualityRejectedChannels = platform === "视频号" && error.code === "TRANSCRIPTION_LOW_QUALITY";
       return {
@@ -49417,7 +49696,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         } else {
           transcriptionStatus = "failed";
           transcriptionError = failures[0] || (!videoUrls.length ? "X 帖子包含视频，但暂未获取到可转写的视频地址。" : "X 视频转写未完成。");
-          videoDiagnostic.failureStage = videoUrls.length ? "transcription" : "media-url";
+          videoDiagnostic.failureStage = !videoUrls.length ? "media-url" : videoDiagnostic.failureCodes.length && videoDiagnostic.failureCodes.every((code) => /^(?:X_MEDIA_|MEDIA_DOWNLOAD_|MEDIA_TOO_LARGE$|ECONN|ETIMEDOUT$|ENET|EHOST)/.test(code)) ? "media-download" : "transcription";
         }
         videoDiagnostic.failureCodes = [...new Set(videoDiagnostic.failureCodes)].slice(0, 8);
       }
@@ -52433,7 +52712,7 @@ ${finalized.markdown}
     return record;
   }
   async writeRecord(record, syncedAt, binding = null, legacyShouldPrefixTitle = false, progress = {}) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     if (legacyShouldPrefixTitle && typeof legacyShouldPrefixTitle === "object") {
       progress = legacyShouldPrefixTitle;
     }
@@ -52522,7 +52801,7 @@ ${finalized.markdown}
           );
         }
       }
-      recordForMarkdown = await this.saveSourceMediaAttachment(recordForMarkdown, rootDir, dateFolder, title);
+      recordForMarkdown = await this.saveSourceMediaAttachment(recordForMarkdown, rootDir, dateFolder, title, { signal });
       title = await this.nextRecordTitle(noteDir, recordForMarkdown);
     }
     throwIfAborted(signal);
@@ -52570,6 +52849,10 @@ ${finalized.markdown}
       const mediaResolutionDiagnostic = recordForMarkdown.metadata && recordForMarkdown.metadata.mediaResolutionDiagnostic;
       if (!lifecycleOutcomeError.diagnostic && mediaResolutionDiagnostic && typeof mediaResolutionDiagnostic === "object") {
         lifecycleOutcomeError.diagnostic = mediaResolutionDiagnostic;
+      }
+      const xDiagnostic = (_d = recordForMarkdown.metadata) == null ? void 0 : _d.xVideoDiagnostic;
+      if (!lifecycleOutcomeError.diagnostic && (xDiagnostic == null ? void 0 : xDiagnostic.source) === "x-video") {
+        lifecycleOutcomeError.diagnostic = xDiagnostic;
       }
       const conversionDiagnostic = recordForMarkdown.metadata && recordForMarkdown.metadata.conversionDiagnostic;
       if (!lifecycleOutcomeError.diagnostic && conversionDiagnostic && typeof conversionDiagnostic === "object") {
@@ -52672,7 +52955,7 @@ ${finalized.markdown}
         }
       }
     }
-    if (verifiedArticleLease) (_d = this.wechatVerifiedArticleCache) == null ? void 0 : _d.take(verifiedArticleLease.url, verifiedArticleLease.article);
+    if (verifiedArticleLease) (_e = this.wechatVerifiedArticleCache) == null ? void 0 : _e.take(verifiedArticleLease.url, verifiedArticleLease.article);
     return {
       recordId: getRecordId(record),
       filePath,
