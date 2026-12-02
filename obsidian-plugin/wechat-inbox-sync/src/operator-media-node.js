@@ -1,6 +1,7 @@
 const xArticle = require('./x-article');
 'use strict';
 const { reconcileOperatorDoubaoTasks } = require('./operator-doubao-task');
+const { sanitizeArticleTransportDiagnostic } = require('./article-transport-diagnostic');
 
 const fs = require('fs');
 const http = require('http');
@@ -101,6 +102,8 @@ function redactError(error) {
     ...(totalBytes !== null ? { totalBytes } : {}),
     ...(elapsedMs !== null ? { elapsedMs } : {}),
     ...(safeMediaResolutionDiagnostic ? { mediaResolutionDiagnostic: safeMediaResolutionDiagnostic } : {}),
+    ...(sanitizeArticleTransportDiagnostic(error && error.articleTransportDiagnostic)
+      ? { articleTransportDiagnostic: sanitizeArticleTransportDiagnostic(error.articleTransportDiagnostic) } : {}),
   };
 }
 

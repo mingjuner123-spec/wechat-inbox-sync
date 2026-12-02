@@ -350,5 +350,20 @@ async function test(name, run) { await run(); count++; console.log(`PASS ${name}
     assert.equal(result.uploadId,'same-upload');assert.deepEqual([transcodes,hashes,prepares,uploads,completes],[1,1,1,2,2]);assert.deepEqual(used,['synthetic-owned.mp3','synthetic-owned.mp3']);assert.deepEqual(removed,['synthetic-owned.mp3']);
   });
 
+  await test('article transport diagnostics keep machine reasons without private text',async()=>{
+    const {captureArticleTransportFailure,sanitizeArticleTransportDiagnostic}=require('../obsidian-plugin/wechat-inbox-sync/src/article-transport-diagnostic');
+    const p=plugin();
+    p.downloadWebpageHtmlViaNode=async()=>{throw Object.assign(Error('private source https://fixture.invalid/?secret=test'),{code:'ECONNRESET'});};
+    p.renderWechatArticleWithElectron=async()=>{throw Error('HTTP 403: private page fragment');};
+    let failure;try { await p.acquireOperatorWechatArticleContent('https://mp.weixin.qq.com/s/fixture'); } catch(e) {failure=e;}
+    assert.equal(failure.code,'OPERATOR_WECHAT_ARTICLE_EMPTY');
+    assert.deepEqual(failure.articleTransportDiagnostic,{node:{code:'ECONNRESET'},browser:{httpStatus:403}});
+    assert.deepEqual(captureArticleTransportFailure(Error('net::ERR_CONNECTION_RESET https://fixture.invalid/private')),{code:'ERR_CONNECTION_RESET'});
+    assert.deepEqual(captureArticleTransportFailure({cause:{code:'ETIMEDOUT'}}),{code:'ETIMEDOUT'});
+    assert.deepEqual(sanitizeArticleTransportDiagnostic({node:{code:'PRIVATE-TOKEN',httpStatus:'403',message:'secret'},browser:{httpStatus:700},other:'secret'}),null);
+    assert.equal(JSON.stringify(failure.articleTransportDiagnostic).includes('private'),false);
+    const node=require('../obsidian-plugin/wechat-inbox-sync/src/operator-media-node');
+    assert.deepEqual(node.redactError(failure).articleTransportDiagnostic,failure.articleTransportDiagnostic);
+  });
   console.log(`plugin fallback delivery: ${count} behavioral cases passed`);
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
