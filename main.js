@@ -54006,8 +54006,6 @@ ${finalized.markdown}
         }));
         const forceCheck = this.backgroundSyncActive !== true || written.length > 0 || recentFailureEntries.some((item) => normalizeBindCodeInput(item.bindingToken) === bindingToken);
         if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: forceCheck })) continue;
-        const force = this.backgroundSyncActive !== true || written.length > 0 || recentFailureEntries.some((item) => normalizeBindCodeInput(item.bindingToken) === bindingToken);
-        if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force })) continue;
         try {
           const response = await this.requestJson("/records/failure-states", "POST", {
             recordIds: requestedIds

@@ -32801,9 +32801,6 @@ class WechatObsidianInboxPlugin extends Plugin {
         const forceCheck = this.backgroundSyncActive !== true || written.length > 0
           || recentFailureEntries.some(item => normalizeBindCodeInput(item.bindingToken) === bindingToken);
         if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: forceCheck })) continue;
-        const force = this.backgroundSyncActive !== true || written.length > 0
-          || recentFailureEntries.some(item => normalizeBindCodeInput(item.bindingToken) === bindingToken);
-        if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force })) continue;
         try {
           // The server scopes this read to the authenticated owner + clientId and
           // returns success only for a durable synced receipt. Incomplete, stale,
