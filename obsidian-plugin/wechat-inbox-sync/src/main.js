@@ -411,7 +411,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.34';
+const PLUGIN_RUNTIME_VERSION = '1.4.35';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -19919,7 +19919,14 @@ class WechatObsidianInboxPlugin extends Plugin {
         break;
       }
     }
-    this.cloudCostPollGate.settle(pollKey, { quiet: complete && !jobs.length && !invalidatedJobIds.length });
+    // An invalidation was already applied to local recovery state. Repeatedly
+    // seeing the same obsolete IDs is not new work and must not defeat idle
+    // backoff. Active jobs, new content, manual sync and incomplete pages still
+    // bypass this gate; a changed invalidation set resets the quiet interval.
+    this.cloudCostPollGate.settle(pollKey, {
+      quiet: complete && !jobs.length,
+      observation: JSON.stringify([...new Set(invalidatedJobIds)].sort()),
+    });
     return { jobs, invalidatedJobIds, statusSnapshots };
   }
 
@@ -32795,12 +32802,24 @@ class WechatObsidianInboxPlugin extends Plugin {
         ));
         if (!binding) continue;
         const pollKey = `failures:${this.settings?.apiBase || ''}:${getSyncLifecycleBindingFingerprint(bindingToken)}:${this.settings?.clientId || ''}`;
-        const requestedIds = [...new Set(recordIds)].slice(0, 200);
-        const signature = JSON.stringify(requestedIds.slice().sort().map(id => [id,
-          this.getRecentSyncFailures().find(item => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)?.retryCount || 0]));
+        const candidateIds = [...new Set(recordIds)].slice(0, 200);
+        const activeFailureIds = new Set(normalizeCloudFallbackJobs(this.settings?.cloudFallbackJobs)
+          .filter(job => job.bindingFingerprint === getSyncLifecycleBindingFingerprint(bindingToken)
+            && job.clientId === this.settings?.clientId
+            && (!isCloudFallbackJobTerminal(job) || ['succeeded', 'no_speech'].includes(job.status)))
+          .map(job => job.recordId));
+        const signatures = new Map(candidateIds.map(id => [id, JSON.stringify([
+          this.getRecentSyncFailures().find(item => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)?.retryCount || 0,
+        ])]));
         const forceCheck = this.backgroundSyncActive !== true || written.length > 0
           || recentFailureEntries.some(item => normalizeBindCodeInput(item.bindingToken) === bindingToken);
-        if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: forceCheck })) continue;
+        // This lookup reconciles historical error notices; delivery, active
+        // job polling, receipt ACKs and current content processing already ran
+        // above. One unknown/active row must not wake every old failure.
+        const requestedIds = candidateIds.filter(id => this.cloudCostPollGate.shouldPoll(`${pollKey}:${id}`, {
+          signature: signatures.get(id), force: forceCheck || activeFailureIds.has(id),
+        }));
+        if (!requestedIds.length) continue;
         try {
           // The server scopes this read to the authenticated owner + clientId and
           // returns success only for a durable synced receipt. Incomplete, stale,
@@ -32812,11 +32831,23 @@ class WechatObsidianInboxPlugin extends Plugin {
           getDurablyResolvedFailureRecordIds(requestedIds, response).forEach((recordId) => {
             remotelyResolvedFailureKeys.add(`${bindingToken}:${recordId}`);
           });
-          const observation = quietFailureObservation(requestedIds, response);
-          this.cloudCostPollGate.settle(pollKey, { signature, observation, quiet: observation !== null });
+          const rows = response?.data?.records;
+          const valid = response?.success === true && response?.data?.schemaVersion === 1
+            && Array.isArray(rows) && rows.length === requestedIds.length
+            && new Set(rows.map(row => row?.recordId)).size === requestedIds.length
+            && rows.every(row => row && requestedIds.includes(row.recordId));
+          for (const id of requestedIds) {
+            const row = valid ? rows.find(item => item.recordId === id) : null;
+            const observation = row ? quietFailureObservation([id], {
+              success: true, data: { schemaVersion: 1, records: [row] },
+            }, { reconciliationOnly: !activeFailureIds.has(id) }) : null;
+            this.cloudCostPollGate.settle(`${pollKey}:${id}`, {
+              signature: signatures.get(id), observation, quiet: observation !== null,
+            });
+          }
         } catch (error) {
           // A missing endpoint or network failure is not evidence of success.
-          this.cloudCostPollGate.reset(pollKey);
+          for (const id of requestedIds) this.cloudCostPollGate.reset(`${pollKey}:${id}`);
         }
       }
       for (const storedFailure of this.getRecentSyncFailures()) {

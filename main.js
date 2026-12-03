@@ -536,7 +536,7 @@ var require_cloud_cost_poll_policy = __commonJS({
           }
           const previous = entries.get(key), now = clock();
           const step = previous && previous.signature === signature && previous.observation === observation ? Math.min(previous.step + 1, DELAYS.length - 1) : 0;
-          if (entries.size >= 200 && !entries.has(key)) entries.delete(entries.keys().next().value);
+          if (entries.size >= 1e3 && !entries.has(key)) entries.delete(entries.keys().next().value);
           entries.set(key, { signature, observation, step, checkedAt: now, nextAt: now + DELAYS[step] });
         },
         reset(key) {
@@ -551,13 +551,14 @@ var require_cloud_cost_poll_policy = __commonJS({
       return Number.isFinite(created) && now - created > DAY_MS;
     }
     __name(isDormantCloudFailure2, "isDormantCloudFailure");
-    function quietFailureObservation2(recordIds, response) {
+    function quietFailureObservation2(recordIds, response, { reconciliationOnly = false } = {}) {
       var _a;
       if ((response == null ? void 0 : response.success) !== true || ((_a = response == null ? void 0 : response.data) == null ? void 0 : _a.schemaVersion) !== 1 || !Array.isArray(response.data.records)) return null;
       const wanted = new Set(recordIds), rows = response.data.records, seen = /* @__PURE__ */ new Set();
       if (rows.length !== wanted.size) return null;
       for (const row of rows) {
-        if (!row || !wanted.has(row.recordId) || seen.has(row.recordId) || !["failed", "deleted", "absent"].includes(row.status)) return null;
+        const quietStatuses = reconciliationOnly ? ["failed", "deleted", "absent", "pending", "processing", "security_pending", "security_submitting"] : ["failed", "deleted", "absent"];
+        if (!row || !wanted.has(row.recordId) || seen.has(row.recordId) || !quietStatuses.includes(row.status)) return null;
         seen.add(row.recordId);
       }
       return JSON.stringify(rows.map((row) => [row.recordId, row.status]).sort((a, b) => a[0].localeCompare(b[0])));
@@ -24956,7 +24957,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.34";
+var PLUGIN_RUNTIME_VERSION = "1.4.35";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -42094,7 +42095,10 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         break;
       }
     }
-    this.cloudCostPollGate.settle(pollKey, { quiet: complete && !jobs.length && !invalidatedJobIds.length });
+    this.cloudCostPollGate.settle(pollKey, {
+      quiet: complete && !jobs.length,
+      observation: JSON.stringify([...new Set(invalidatedJobIds)].sort())
+    });
     return { jobs, invalidatedJobIds, statusSnapshots };
   }
   async pollCloudFallbackJobs(binding, records = []) {
@@ -53872,7 +53876,7 @@ ${finalized.markdown}
     }
   }
   async runSyncInboxOnce(showNotice = true) {
-    var _a, _b;
+    var _a, _b, _c, _d, _e;
     const errors = validateSettings(this.settings);
     if (errors.length) {
       if (showNotice) new Notice(errors[0]);
@@ -53996,16 +54000,23 @@ ${finalized.markdown}
         const binding = bindings.find((candidate) => normalizeBindCodeInput(candidate && candidate.token) === bindingToken);
         if (!binding) continue;
         const pollKey = `failures:${((_a = this.settings) == null ? void 0 : _a.apiBase) || ""}:${getSyncLifecycleBindingFingerprint(bindingToken)}:${((_b = this.settings) == null ? void 0 : _b.clientId) || ""}`;
-        const requestedIds = [...new Set(recordIds)].slice(0, 200);
-        const signature = JSON.stringify(requestedIds.slice().sort().map((id) => {
+        const candidateIds = [...new Set(recordIds)].slice(0, 200);
+        const activeFailureIds = new Set(normalizeCloudFallbackJobs((_c = this.settings) == null ? void 0 : _c.cloudFallbackJobs).filter((job) => {
           var _a2;
-          return [
-            id,
+          return job.bindingFingerprint === getSyncLifecycleBindingFingerprint(bindingToken) && job.clientId === ((_a2 = this.settings) == null ? void 0 : _a2.clientId) && (!isCloudFallbackJobTerminal(job) || ["succeeded", "no_speech"].includes(job.status));
+        }).map((job) => job.recordId));
+        const signatures = new Map(candidateIds.map((id) => {
+          var _a2;
+          return [id, JSON.stringify([
             ((_a2 = this.getRecentSyncFailures().find((item) => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)) == null ? void 0 : _a2.retryCount) || 0
-          ];
+          ])];
         }));
         const forceCheck = this.backgroundSyncActive !== true || written.length > 0 || recentFailureEntries.some((item) => normalizeBindCodeInput(item.bindingToken) === bindingToken);
-        if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: forceCheck })) continue;
+        const requestedIds = candidateIds.filter((id) => this.cloudCostPollGate.shouldPoll(`${pollKey}:${id}`, {
+          signature: signatures.get(id),
+          force: forceCheck || activeFailureIds.has(id)
+        }));
+        if (!requestedIds.length) continue;
         try {
           const response = await this.requestJson("/records/failure-states", "POST", {
             recordIds: requestedIds
@@ -54013,10 +54024,22 @@ ${finalized.markdown}
           getDurablyResolvedFailureRecordIds(requestedIds, response).forEach((recordId) => {
             remotelyResolvedFailureKeys.add(`${bindingToken}:${recordId}`);
           });
-          const observation = quietFailureObservation(requestedIds, response);
-          this.cloudCostPollGate.settle(pollKey, { signature, observation, quiet: observation !== null });
+          const rows = (_d = response == null ? void 0 : response.data) == null ? void 0 : _d.records;
+          const valid = (response == null ? void 0 : response.success) === true && ((_e = response == null ? void 0 : response.data) == null ? void 0 : _e.schemaVersion) === 1 && Array.isArray(rows) && rows.length === requestedIds.length && new Set(rows.map((row) => row == null ? void 0 : row.recordId)).size === requestedIds.length && rows.every((row) => row && requestedIds.includes(row.recordId));
+          for (const id of requestedIds) {
+            const row = valid ? rows.find((item) => item.recordId === id) : null;
+            const observation = row ? quietFailureObservation([id], {
+              success: true,
+              data: { schemaVersion: 1, records: [row] }
+            }, { reconciliationOnly: !activeFailureIds.has(id) }) : null;
+            this.cloudCostPollGate.settle(`${pollKey}:${id}`, {
+              signature: signatures.get(id),
+              observation,
+              quiet: observation !== null
+            });
+          }
         } catch (error) {
-          this.cloudCostPollGate.reset(pollKey);
+          for (const id of requestedIds) this.cloudCostPollGate.reset(`${pollKey}:${id}`);
         }
       }
       for (const storedFailure of this.getRecentSyncFailures()) {
