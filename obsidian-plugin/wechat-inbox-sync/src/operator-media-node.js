@@ -348,8 +348,17 @@ function resolveMediaSourcePlatform(job) {
   return '';
 }
 
+// One capacity lease belongs to the machine; job leases remain lane-local.
+function createCapacityState() {
+  return { participants: new Set(), rejectedCapabilities: new Set(), timer: null,
+    inFlight: null, controller: null, ready: false, generation: 0 };
+}
+
 function createSingleOperatorMediaNode({
   lane = '',
+  sharedCapacity = null,
+  setCapacityTimer = (fn, delay) => setInterval(fn, delay),
+  clearCapacityTimer = (id) => clearInterval(id),
   plugin = null,
   env = process.env,
   apiBase = '',
@@ -374,10 +383,8 @@ function createSingleOperatorMediaNode({
   let activePromise = null;
   let activeController = null;
   let activeHeartbeatTimer = null;
-  let capacityHeartbeatTimer = null;
-  let capacityHeartbeatInFlight = null;
-  let capacityController = null;
-  let capacityReady = false;
+  const capacity = sharedCapacity || createCapacityState();
+  const capacityParticipant = () => Boolean(activeJob);
   let stopRequested = false;
   let lastErrorCode = '';
   let lastPollAt = 0;
@@ -525,7 +532,7 @@ function createSingleOperatorMediaNode({
   // (WORKER_CAPABILITY_FORBIDDEN), which would take the node offline the moment
   // a new plugin starts. Drop the rejected optional capability and retry, so an
   // older server keeps receiving everything the plugin already supported.
-  const rejectedCapabilities = new Set();
+  const rejectedCapabilities = capacity.rejectedCapabilities;
   const getCapabilities = () => {
     const capabilities = ['media_acquire'];
     if (!rejectedCapabilities.has('media_handoff') && plugin && typeof plugin.uploadWorkerMediaForJob === 'function') capabilities.push('media_handoff');
@@ -581,7 +588,7 @@ function createSingleOperatorMediaNode({
       && typeof plugin.acquireOperatorXVideoContent === 'function') capabilities.push('x_video');
     return capabilities;
   };
-  const withCapabilityNegotiation = async (send) => {
+  const withCapabilityNegotiation = async (send, isCurrent = () => true) => {
     const offered = getCapabilities();
     try {
       return await send(offered);
@@ -604,6 +611,7 @@ function createSingleOperatorMediaNode({
       }
     }
     const result = await send(accepted);
+    if (!isCurrent()) throw Object.assign(new Error('Operator node stopped'), { code: 'OPERATOR_NODE_STOPPED' });
     for (const candidate of rejected) {
       rejectedCapabilities.add(candidate);
       lastErrorCode = 'WORKER_CAPABILITY_DOWNGRADED';
@@ -612,53 +620,66 @@ function createSingleOperatorMediaNode({
     return result;
   };
   const stopCapacityHeartbeat = () => {
-    if (capacityHeartbeatTimer) clearInterval(capacityHeartbeatTimer);
-    capacityHeartbeatTimer = null;
-    if (capacityController && !capacityController.signal.aborted) capacityController.abort();
-    capacityController = null;
-    capacityReady = false;
+    capacity.participants.delete(capacityParticipant);
+    if (capacity.participants.size) return;
+    capacity.generation += 1;
+    if (capacity.timer !== null) clearCapacityTimer(capacity.timer);
+    capacity.timer = null;
+    if (capacity.controller && !capacity.controller.signal.aborted) capacity.controller.abort();
+    capacity.controller = null;
+    capacity.inFlight = null;
+    capacity.ready = false;
   };
   const sendCapacityHeartbeat = async () => {
-    if (!running) return false;
-    if (capacityHeartbeatInFlight) return await capacityHeartbeatInFlight;
+    if (!capacity.participants.size) return false;
+    if (capacity.inFlight) return await capacity.inFlight;
     const controller = new AbortController();
-    capacityController = controller;
-    capacityHeartbeatInFlight = (async () => {
+    const generation = capacity.generation;
+    capacity.controller = controller;
+    const isCurrent = () => capacity.generation === generation && !controller.signal.aborted && capacity.participants.size > 0;
+    // Assign inFlight before running a request that can fail synchronously.
+    const attempt = Promise.resolve().then(async () => {
       try {
-        await withCapabilityNegotiation((capabilities) => {
-          return callApi('/transcriptions/fallback/worker/capacity', {
+        await withCapabilityNegotiation(async (capabilities) => {
+          if (!isCurrent()) throw Object.assign(new Error('Operator node stopped'), { code: 'OPERATOR_NODE_STOPPED' });
+          const result = await callApi('/transcriptions/fallback/worker/capacity', {
             workerId: config.workerId,
             protocolVersion: WORKER_PROTOCOL_VERSION,
             capabilities,
             runtimeCapabilities: capabilities,
             availableCapabilities: capabilities,
             phases: ['media', 'asr'],
-            capacitySlots: getCapabilities().includes('media_handoff') ? 3 : 1,
-            activeSlots: activeJob ? 1 : 0,
+            capacitySlots: capabilities.includes('media_handoff') ? 3 : 1,
+            activeSlots: [...capacity.participants].filter(isActive => isActive()).length,
           }, { signal: controller.signal });
-        });
-        capacityReady = true;
+          if (!isCurrent()) throw Object.assign(new Error('Operator node stopped'), { code: 'OPERATOR_NODE_STOPPED' });
+          return result;
+        }, isCurrent);
+        if (!isCurrent()) return false;
+        capacity.ready = true;
         return true;
       } catch (error) {
-        capacityReady = false;
+        if (!isCurrent()) return false;
+        capacity.ready = false;
         lastErrorCode = redactError(error).code;
-        try { logger({ type: 'capacity-heartbeat-failed', code: lastErrorCode }); } catch (_) { /* Diagnostics are advisory. */ }
+        try { logger({ type: 'capacity-heartbeat-failed', code: lastErrorCode }); } catch (_) { /* advisory */ }
         return false;
       } finally {
-        if (capacityController === controller) capacityController = null;
-        capacityHeartbeatInFlight = null;
+        if (capacity.controller === controller) capacity.controller = null;
+        if (capacity.inFlight === attempt) capacity.inFlight = null;
       }
-    })();
-    return await capacityHeartbeatInFlight;
+    });
+    capacity.inFlight = attempt;
+    return await attempt;
   };
   const startCapacityHeartbeat = () => {
-    if (capacityHeartbeatTimer) clearInterval(capacityHeartbeatTimer);
-    capacityHeartbeatTimer = null;
+    capacity.participants.add(capacityParticipant);
+    if (capacity.timer !== null) return;
     void sendCapacityHeartbeat().catch(() => {});
-    capacityHeartbeatTimer = setInterval(() => {
+    capacity.timer = setCapacityTimer(() => {
       void sendCapacityHeartbeat().catch(() => {});
     }, Math.max(5000, Number(capacityHeartbeatIntervalMs) || DEFAULT_HEARTBEAT_INTERVAL_MS));
-    if (capacityHeartbeatTimer && typeof capacityHeartbeatTimer.unref === 'function') capacityHeartbeatTimer.unref();
+    if (capacity.timer && typeof capacity.timer.unref === 'function') capacity.timer.unref();
   };
   const failBody = (error, stage, { shutdown = false } = {}) => ({
     // Closing an operator node must release the lease for another node. It is
@@ -997,7 +1018,8 @@ function createSingleOperatorMediaNode({
           || !Number.isFinite(Date.parse(config.tasksNotBefore)))) throw nodeError('INVALID_TASK_CUTOFF', '节点新任务切点无效');
         if (!lane || lane === 'doubao') await recoverProviderResults();
         if (!running || stopRequested) return;
-        if (!capacityReady && !(await sendCapacityHeartbeat())) return;
+        if ((capacity.inFlight || !capacity.ready) && !(await sendCapacityHeartbeat())) return;
+        if (!running || stopRequested) return;
         const offered = getCapabilities();
         if ((lane === 'local_asr' && !offered.includes('local_asr')) || (lane === 'doubao' && !offered.includes('doubao'))) return;
         const response = await callApi('/transcriptions/fallback/worker/claim', {
@@ -1094,7 +1116,8 @@ function createSingleOperatorMediaNode({
 // request must never stop media acquisition or provider polling.
 function createOperatorMediaNode(options = {}) {
   if (!options.plugin || typeof options.plugin.uploadWorkerMediaForJob !== 'function') return createSingleOperatorMediaNode(options);
-  const lanes = ['media', 'local_asr', 'doubao'].map(lane => createSingleOperatorMediaNode({ ...options, lane }));
+  const sharedCapacity = createCapacityState();
+  const lanes = ['media', 'local_asr', 'doubao'].map(lane => createSingleOperatorMediaNode({ ...options, lane, sharedCapacity }));
   return {
     config: lanes[0].config,
     isEnabled: () => lanes[0].isEnabled(),
