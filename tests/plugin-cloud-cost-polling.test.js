@@ -25,3 +25,37 @@ test('incomplete pagination and failed recovery cannot suppress next query',asyn
 test('24h dormant rule never discards successful undelivered or active task',()=>{const now=Date.now(),createdAt=new Date(now-48*3600000).toISOString();assert.equal(isDormantCloudFailure({status:'failed',createdAt},now),true);for(const status of ['succeeded','no_speech','queued','transcribing','submission_unknown'])assert.equal(isDormantCloudFailure({status,createdAt},now),false);assert.equal(isDormantCloudFailure({status:'failed',retryable:true,createdAt},now),false);assert.equal(isDormantCloudFailure({status:'failed',createdAt:''},now),false)});
 test('backward clock movement and independent scopes remain immediately checkable',()=>{let now=100;const gate=createCloudCostPollGate({clock:()=>now});gate.settle('a',{quiet:true});assert.equal(gate.shouldPoll('a'),false);assert.equal(gate.shouldPoll('b'),true);now=50;assert.equal(gate.shouldPoll('a'),true)});
 
+test('unchanged invalidated historical jobs back off instead of defeating idle detection',async()=>{
+ const f=setup();let calls=0;
+ f.p.requestJson=async()=>{calls++;return {success:true,data:{jobs:[],invalidatedJobIds:['cfb_old'],nextCursor:''}}};
+ for(let i=0;i<60;i++){f.clock.now=i*60000;await f.p.discoverCloudFallbackJobs(binding)}
+ assert.equal(calls,14);f.p.backgroundSyncActive=false;await f.p.discoverCloudFallbackJobs(binding);assert.equal(calls,15);
+});
+test('one unknown status cannot force all stable old failures into every request',async()=>{
+ const f=setup();f.p.settings.recentSyncFailures.push({recordId:'unknown-record',bindingToken:binding.token,message:'synthetic',retryCount:0});
+ const counts={'old-failure':0,'unknown-record':0};
+ f.p.requestJson=async(route,method,body)=>{for(const id of body.recordIds)counts[id]++;return {success:true,data:{schemaVersion:1,records:body.recordIds.map(recordId=>({recordId,status:recordId==='old-failure'?'failed':'unknown'}))}}};
+ for(let i=0;i<60;i++){f.clock.now=i*60000;await f.p.runSyncInboxOnce(false)}
+ assert.deepEqual(counts,{'old-failure':14,'unknown-record':60});assert.equal(f.p.getRecentSyncFailures().length,2);
+});
+test('historical pending error notices back off but normal sync pipeline runs every cycle',async()=>{
+ const f=setup();let syncs=0,calls=0;
+ const normal=f.p.syncBinding;f.p.syncBinding=async(...args)=>{syncs++;return normal(...args)};
+ f.p.requestJson=async(route,method,body)=>{calls++;return {success:true,data:{schemaVersion:1,records:body.recordIds.map(recordId=>({recordId,status:'pending'}))}}};
+ for(let i=0;i<60;i++){f.clock.now=i*60000;await f.p.runSyncInboxOnce(false)}
+ assert.equal(calls,14);assert.equal(syncs,60);assert.equal(f.p.getRecentSyncFailures().length,1);
+});
+test('known active fallback failure notices remain immediately checkable',async()=>{
+ const f=setup();let calls=0;
+ f.p.settings.cloudFallbackJobs=[{jobId:'cfb_active',recordId:'old-failure',sourceType:'douyin_url',sourceUrl:'https://v.douyin.com/fixture/',status:'transcribing',bindingFingerprint:getSyncLifecycleBindingFingerprint(binding.token),clientId:f.p.settings.clientId}];
+ f.p.requestJson=async(route,method,body)=>{calls++;return {success:true,data:{schemaVersion:1,records:body.recordIds.map(recordId=>({recordId,status:'processing'}))}}};
+ for(let i=0;i<8;i++){f.clock.now=i*60000;await f.p.runSyncInboxOnce(false)}
+ assert.equal(calls,8);
+});
+test('a changed retry generation wakes only that record and manual sync wakes all',async()=>{
+ const f=setup();f.p.settings.recentSyncFailures.push({recordId:'second-old',bindingToken:binding.token,message:'synthetic',retryCount:0});let batches=[];
+ f.p.requestJson=async(route,method,body)=>{batches.push(body.recordIds);return {success:true,data:{schemaVersion:1,records:body.recordIds.map(recordId=>({recordId,status:'failed'}))}}};
+ await f.p.runSyncInboxOnce(false);f.p.settings.recentSyncFailures.find(x=>x.recordId==='second-old').retryCount=1;await f.p.runSyncInboxOnce(false);
+ assert.deepEqual(batches[1],['second-old']);f.p.backgroundSyncActive=false;await f.p.runSyncInboxOnce(false);assert.equal(batches[2].length,2);
+});
+

@@ -16,7 +16,7 @@ function createCloudCostPollGate({ clock = Date.now } = {}) {
       const previous = entries.get(key), now = clock();
       const step = previous && previous.signature === signature && previous.observation === observation
         ? Math.min(previous.step + 1, DELAYS.length - 1) : 0;
-      if (entries.size >= 200 && !entries.has(key)) entries.delete(entries.keys().next().value);
+      if (entries.size >= 1000 && !entries.has(key)) entries.delete(entries.keys().next().value);
       entries.set(key, { signature, observation, step, checkedAt: now, nextAt: now + DELAYS[step] });
     },
     reset(key) { entries.delete(key); },
@@ -30,12 +30,15 @@ function isDormantCloudFailure(job, now = Date.now()) {
   return Number.isFinite(created) && now - created > DAY_MS;
 }
 
-function quietFailureObservation(recordIds, response) {
+function quietFailureObservation(recordIds, response, { reconciliationOnly = false } = {}) {
   if (response?.success !== true || response?.data?.schemaVersion !== 1 || !Array.isArray(response.data.records)) return null;
   const wanted = new Set(recordIds), rows = response.data.records, seen = new Set();
   if (rows.length !== wanted.size) return null;
   for (const row of rows) {
-    if (!row || !wanted.has(row.recordId) || seen.has(row.recordId) || !['failed', 'deleted', 'absent'].includes(row.status)) return null;
+    const quietStatuses = reconciliationOnly
+      ? ['failed', 'deleted', 'absent', 'pending', 'processing', 'security_pending', 'security_submitting']
+      : ['failed', 'deleted', 'absent'];
+    if (!row || !wanted.has(row.recordId) || seen.has(row.recordId) || !quietStatuses.includes(row.status)) return null;
     seen.add(row.recordId);
   }
   return JSON.stringify(rows.map(row => [row.recordId, row.status]).sort((a,b) => a[0].localeCompare(b[0])));
