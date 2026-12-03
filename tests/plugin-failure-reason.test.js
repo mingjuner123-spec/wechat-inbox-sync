@@ -40,7 +40,7 @@ assert.match(failureMessage(expired), /24 小时/);
 
 assert.equal(selectFailureDetail({ code: 'PLUGIN_VERSION_MISMATCH', diagnostic: { failureCode: 'PRO_REQUIRED' } }), 'PLUGIN_VERSION_MISMATCH');
 assert.equal(queue({ code: 'PLUGIN_VERSION_MISMATCH' }).errorCode, 'PLUGIN_VERSION_MISMATCH');
-assert.equal(selectFailureDetail({ code: 'ENOENT', syscall: 'open' }), '', 'write ENOENT cannot imply ASR missing');
+assert.equal(selectFailureDetail({ code: 'ENOENT', syscall: 'open' }), 'ENOENT', 'file error remains specific without implying ASR missing');
 assert.equal(selectFailureDetail({ message: 'PRO_REQUIRED token=secret', diagnostic: { previous: { code: 'PRO_REQUIRED' } } }), '');
 assert.equal(queue({ code: 'PRO_REQUIRED' }).errorType, 'SYNC_FAILED', 'specific code is not a new lifecycle category');
 const report = { kind: 'sync_failure', text: JSON.stringify({ schemaVersion: 1, kind: 'sync_failure', failure: {
@@ -52,3 +52,17 @@ assert.equal(reportedFailureDetail({ outcome: 'succeeded', technicalReport: repo
 assert.equal(reportedFailureDetail({ technicalReport: { ...report, text: ' '.repeat(128*1024+1) } }), '');
 assert.equal(reportedFailureDetail({ technicalReport: { ...report, text: JSON.stringify({ schemaVersion: 1, kind: 'sync_failure', previous: { failure: { code: 'PRO_REQUIRED' } } }) } }), '');
 console.log('failure reason: nested code, built bundle hook, reporter, privacy, cloud/local separation and legacy report passed');
+
+// Observed transport and legacy static messages stay specific without inferring a root cause.
+assert.equal(selectFailureDetail({code:'ECONNRESET'}),'ECONNRESET');
+assert.equal(selectFailureDetail({code:'TRANSCRIPTION_FAILED',message:'媒体下载大小超限'}),'MEDIA_TOO_LARGE');
+assert.equal(selectFailureDetail({name:'AggregateError',errors:[{code:'ETIMEDOUT'}]}),'AGGREGATE_ERROR');
+assert.equal(selectFailureDetail({message:'内容中提到媒体下载大小超限'}),'');
+const technicalBuilder=require('../obsidian-plugin/wechat-inbox-sync/src/failure-technical-report');
+const parent=new AggregateError([Object.assign(new Error('private child body'),{code:'ECONNRESET',url:'https://secret.invalid'})], 'multiple');
+parent.cause=parent;
+const nestedReport=technicalBuilder.buildFailureTechnicalReport({error:parent,stage:'transcribe',recordId:'test-record',attemptId:'test-attempt'});
+const child=JSON.parse(nestedReport.text).failure.causes;
+assert.deepEqual(child,[{code:'ECONNRESET'}]);
+assert.ok(!nestedReport.text.includes('private child body'));
+assert.ok(!nestedReport.text.includes('secret.invalid'));

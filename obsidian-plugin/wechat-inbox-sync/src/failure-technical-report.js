@@ -605,6 +605,26 @@ function safeXiaohongshuExtractionDiagnostic(value, settings = {}) {
   if (browser) result.browser = xhsDiagnostic.sanitize(browser, settings);
   return redactTree(result, settings);
 }
+function safeErrorCauses(error) {
+  const seen = new Set(), result = [];
+  function visit(value, depth) {
+    if (!value || typeof value !== 'object' || seen.has(value) || depth > 3 || result.length >= 8) return;
+    seen.add(value);
+    if (depth > 0) {
+      const code = String(value.code || '');
+      const allowed = new Set(['ECONNRESET','ETIMEDOUT','ECONNREFUSED','ENOTFOUND','EAI_AGAIN','EPIPE','ENOENT','ENOSPC','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET','ERR_SSL_BAD_PACKET_LENGTH']);
+      const entry = {};
+      if (allowed.has(code)) entry.code = code;
+      const status = value.statusCode || value.status;
+      if (Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
+      if (Object.keys(entry).length) result.push(entry);
+    }
+    visit(value.cause, depth + 1);
+    if (Array.isArray(value.errors)) for (const child of value.errors.slice(0, 8)) visit(child, depth + 1);
+  }
+  visit(error, 0);
+  return result;
+}
 function safeError(error, settings = {}) {
   const source = error && typeof error === 'object' ? error : { message: String(error || '') };
   const allFrames = String(source.stack || '').split(/\r?\n/).map(line => line.trim())
@@ -621,6 +641,8 @@ function safeError(error, settings = {}) {
     stackFrames: allFrames.slice(0, 16),
     stackFramesOmittedCount: Math.max(0, allFrames.length - 16),
   };
+  const causes = safeErrorCauses(source);
+  if (causes.length) value.causes = causes;
   const mediaResolutionDiagnostic = safeMediaResolutionDiagnostic(source, settings);
   if (mediaResolutionDiagnostic) value.mediaResolutionDiagnostic = mediaResolutionDiagnostic;
   const extractionDiagnostic = safeWechatArticleExtractionDiagnostic(source.diagnostic, settings);
@@ -1123,6 +1145,8 @@ function compactTechnicalReport(value, reason = 'outbox_limit') {
         if (typeof parsed.failure[key] === 'string' || Number.isSafeInteger(parsed.failure[key])) failure[key] = parsed.failure[key];
       }
       if (typeof parsed.failure.message === 'string') failure.message = takeUtf8(parsed.failure.message, 512);
+      if (Array.isArray(parsed.failure.causes)) failure.causes = parsed.failure.causes.slice(0, 8);
+      if (parsed.failure.cloudFallback) failure.cloudFallback = sanitizeFallbackDecision(parsed.failure.cloudFallback);
       if (Object.keys(failure).length) compact.failure = failure;
     }
     if (parsed.asr && typeof parsed.asr === 'object') {
