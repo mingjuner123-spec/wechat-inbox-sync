@@ -3526,6 +3526,29 @@ var require_failure_reason_utils = __commonJS({
   "src/failure-reason-utils.js"(exports2, module2) {
     "use strict";
     var FAILURE_DETAILS = Object.freeze({
+      PLUGIN_UPDATE_REQUIRED: ["当前处理需要更新插件。", "请更新插件后使用正常新任务验证，保留原有绑定与设置。"],
+      PLUGIN_VERSION_MISMATCH: ["插件安装版本与正在运行的代码不一致。", "请保存内容并正常重启 Obsidian，再核对插件版本。"],
+      PLUGIN_VERSION_UNSUPPORTED: ["当前插件版本不支持本次处理。", "请更新插件后使用正常新任务验证。"],
+      ECONNRESET: ["连接在处理过程中被中断。", "请检查网络或代理后再试；当前证据不能确定是本机网络还是远端断开，无需因此重装组件。"],
+      ETIMEDOUT: ["处理所需的连接超时。", "请检查网络或代理后再试；持续失败时保留任务编号排查具体请求。"],
+      ECONNREFUSED: ["目标连接被拒绝。", "请检查当前网络与代理是否可用；不要关闭证书校验或重复安装组件。"],
+      ENOTFOUND: ["处理所需的域名未能解析。", "请检查网络、DNS或代理后再试。"],
+      EAI_AGAIN: ["域名解析暂时失败。", "请在网络恢复后再试。"],
+      AGGREGATE_ERROR: ["多次底层处理尝试均失败。", "已保留可取得的子错误码；缺少子错误时还不能确定根因，无需反复重新上传。"],
+      MEDIA_TOO_LARGE: ["此次处理遇到了媒体大小限制。", "请更新插件后再试；新版X视频使用流式本地下载，云端附件上传仍有独立限制。"],
+      LOCAL_ASR_LANGUAGE_UNSUPPORTED: ["当前本地组件不支持所选的英文转写。", "请在插件设置中安装或更新本地转写组件，完成后再试；无需重新购买权益。"],
+      ENOENT: ["本地文件操作找不到所需的文件或目录。", "请检查目标库及临时目录是否可用；当前证据不足以认定模型或程序缺失，不要盲目重装。"],
+      INVALID_SOURCE: ["云端未接受此次兜底提交，来源格式未通过校验。", "请更新插件后再试；仍失败时保留任务编号，由我们核对来源识别与提交。"],
+      SOURCE_ATTEMPT_CONFLICT: ["此次兜底提交与已有来源尝试不一致。", "已保留原任务身份保护；请保留任务编号，由我们核对提交关联，不要重复上传。"],
+      X_MEDIA_RESOLUTION_EMPTY: ["没有取得这条X内容可用的视频地址。", "请确认原帖可正常打开；可打开仍失败时保留任务编号排查媒体识别。"],
+      X_MEDIA_TIMEOUT: ["X视频下载超时，尚未完成下载。", "请检查网络或代理后再试；无需因此重装转写组件。"],
+      X_MEDIA_INCOMPLETE: ["X视频下载不完整，尚未开始转写。", "请在连接恢复后再试；插件会丢弃本次不完整的临时文件。"],
+      X_MEDIA_DISK_SPACE_LOW: ["本地临时磁盘空间不足，无法完成视频下载。", "请释放临时磁盘空间后再试。"],
+      X_MEDIA_DISK_CHECK_UNAVAILABLE: ["当前运行环境无法检查临时磁盘空间。", "请更新Obsidian后再试，保留原有插件设置。"],
+      X_MEDIA_HTTP_403: ["X媒体下载请求被来源返回HTTP 403拒绝。", "请确认原帖仍可访问；这不能直接证明账号或本地组件有问题。"],
+      X_MEDIA_HTTP_404: ["X媒体地址返回HTTP 404。", "请确认原帖仍可访问，更新插件后使用正常的新任务验证。"],
+      X_POST_FETCH_FAILED: ["未能取得这条X帖子的可用内容。", "当前记录缺少更具体的提取原因；请保留任务编号，不要反复上传。"],
+      DIAGNOSTIC_REPORT_INVALID: ["本次同步失败，上传的技术报告格式不完整。", "这是诊断记录的问题，暂不能据此判断转写根因；我们需要修复报告保留，无需你提交正文。"],
       DOUYIN_LOGIN_REQUIRED: ["抖音登录校验未通过。", "请在插件设置中确认抖音登录状态后重试；已登录仍失败时，保留任务编号排查登录校验连接。"],
       OPERATOR_WECHAT_ARTICLE_EMPTY: ["云端节点未取得公众号正文。", "请确认原文可打开，保留任务编号；无需重装本地组件。"],
       OPERATOR_WECHAT_ARTICLE_CAPTCHA: ["公众号要求云端节点完成访问验证。", "我们需要处理节点访问验证，请保留任务编号；无需调整你的本地组件。"],
@@ -3563,6 +3586,12 @@ var require_failure_reason_utils = __commonJS({
     function selectFailureDetail2(error = {}) {
       const diagnostic = object(error.diagnostic);
       const media = object(error.mediaResolutionDiagnostic || diagnostic.mediaResolutionDiagnostic || diagnostic);
+      const legacyMessages = {
+        "媒体下载大小超限": "MEDIA_TOO_LARGE",
+        "AggregateError": "AGGREGATE_ERROR",
+        "当前本地转写组件不支持 English。请在插件设置中点击“安装／更新本地组件”后重试。": "LOCAL_ASR_LANGUAGE_UNSUPPORTED"
+      };
+      const exactLegacy = Object.prototype.hasOwnProperty.call(legacyMessages, error.message) ? legacyMessages[error.message] : "";
       const top = codeOf(error.code);
       const terminal = object(diagnostic.cloudFallback || error.cloudFallback);
       if (top === "CLOUD_FALLBACK_FAILED" && terminal.status === "failed" && (TERMINAL_FALLBACK_CODES.has(codeOf(terminal.code)) || /^(OPERATOR_|CLOUD_MEDIA_)/.test(codeOf(terminal.code)) && DETAIL_CODES.has(codeOf(terminal.code)))) return codeOf(terminal.code);
@@ -3576,7 +3605,10 @@ var require_failure_reason_utils = __commonJS({
         codeOf(media.errorCode),
         codeOf(object(media.failure).code)
       ];
-      return candidates.find((code) => VERSION_CODES.has(code)) || candidates.find((code) => DETAIL_CODES.has(code)) || "";
+      const primary = candidates.find((code) => VERSION_CODES.has(code)) || candidates.find((code) => DETAIL_CODES.has(code)) || "";
+      if (primary || /^CLOUD_/.test(top)) return primary;
+      if (terminal.status === "not_submitted" && terminal.stage === "eligibility" && terminal.code === "DOUYIN_LOGIN_REQUIRED") return "DOUYIN_LOGIN_REQUIRED";
+      return exactLegacy || (error.name === "AggregateError" ? "AGGREGATE_ERROR" : "");
     }
     __name(selectFailureDetail2, "selectFailureDetail");
     function observedFailureStage2(error = {}, fallback = "sync") {
@@ -3619,6 +3651,7 @@ var require_failure_reason_utils = __commonJS({
       if (event.outcome === "succeeded") return "";
       const top = codeOf(event.errorCode);
       if (VERSION_CODES.has(top) || DETAIL_CODES.has(top) && top !== "CLOUD_FALLBACK_FAILED") return top;
+      if (/^CLOUD_/.test(top) && top !== "CLOUD_FALLBACK_FAILED") return "";
       const fallbackDetail = top === "CLOUD_FALLBACK_FAILED" ? top : "";
       const report = object(event.technicalReport);
       if (report.kind !== "sync_failure" || report.truncated === true || typeof report.text !== "string" || Buffer.byteLength(report.text, "utf8") > 128 * 1024) return fallbackDetail;
@@ -3632,7 +3665,37 @@ var require_failure_reason_utils = __commonJS({
       }
     }
     __name(reportedFailureDetail, "reportedFailureDetail");
-    module2.exports = { DETAIL_CODES, selectFailureDetail: selectFailureDetail2, observedFailureStage: observedFailureStage2, failureGuidance, failureMessage: failureMessage2, reportedFailureDetail };
+    function observedCustomerFeedback(event, existing) {
+      if (event.outcome !== "failed") return existing || null;
+      if (existing && existing.category !== "investigating") return existing;
+      const code = reportedFailureDetail(event);
+      let guidance = failureGuidance(code);
+      let reportInvalid = false;
+      const report = event.technicalReport;
+      if (!guidance && report && report.kind === "sync_failure" && report.truncated !== true && typeof report.text === "string" && report.text.length > 0 && report.text.length <= 128 * 1024) {
+        try {
+          JSON.parse(report.text);
+        } catch (_) {
+          reportInvalid = true;
+          guidance = failureGuidance("DIAGNOSTIC_REPORT_INVALID");
+        }
+      }
+      if (!guidance) return existing || null;
+      const product = reportInvalid || code === "DIAGNOSTIC_REPORT_INVALID";
+      const userAction = VERSION_CODES.has(code) || ["LOCAL_ASR_LANGUAGE_UNSUPPORTED", "LOCAL_COMPONENT_SETUP_REQUIRED", "LOCAL_TRANSCRIPTION_BINDING_REQUIRED", "LOCAL_TRANSCRIPTION_MEMBERSHIP_REQUIRED", "PRO_REQUIRED", "XIAOHONGSHU_PRO_REQUIRED", "DOUYIN_LOGIN_REQUIRED", "X_MEDIA_DISK_SPACE_LOW", "X_MEDIA_DISK_CHECK_UNAVAILABLE"].includes(code);
+      return {
+        schemaVersion: 1,
+        revision: Math.max(1, Number(existing && existing.revision) || 1),
+        category: product ? "product_defect" : userAction ? "user_action" : "observed_failure",
+        releaseKind: "diagnostic",
+        conclusion: guidance.reason,
+        actionSuggestion: guidance.nextStep,
+        workStatus: product ? "pending" : userAction ? "action_required" : "investigating",
+        fixVersion: ""
+      };
+    }
+    __name(observedCustomerFeedback, "observedCustomerFeedback");
+    module2.exports = { observedCustomerFeedback, DETAIL_CODES, selectFailureDetail: selectFailureDetail2, observedFailureStage: observedFailureStage2, failureGuidance, failureMessage: failureMessage2, reportedFailureDetail };
   }
 });
 
@@ -5857,6 +5920,28 @@ var require_failure_technical_report = __commonJS({
       return redactTree(result, settings);
     }
     __name(safeXiaohongshuExtractionDiagnostic, "safeXiaohongshuExtractionDiagnostic");
+    function safeErrorCauses(error) {
+      const seen = /* @__PURE__ */ new Set(), result = [];
+      function visit(value, depth) {
+        if (!value || typeof value !== "object" || seen.has(value) || depth > 3 || result.length >= 8) return;
+        seen.add(value);
+        if (depth > 0) {
+          const code = String(value.code || "");
+          const allowed = /* @__PURE__ */ new Set(["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EPIPE", "ENOENT", "ENOSPC", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "ERR_SSL_BAD_PACKET_LENGTH"]);
+          const entry = {};
+          if (allowed.has(code)) entry.code = code;
+          const status = value.statusCode || value.status;
+          if (Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
+          if (Object.keys(entry).length) result.push(entry);
+        }
+        visit(value.cause, depth + 1);
+        if (Array.isArray(value.errors)) for (const child of value.errors.slice(0, 8)) visit(child, depth + 1);
+      }
+      __name(visit, "visit");
+      visit(error, 0);
+      return result;
+    }
+    __name(safeErrorCauses, "safeErrorCauses");
     function safeError(error, settings = {}) {
       const source = error && typeof error === "object" ? error : { message: String(error || "") };
       const allFrames = String(source.stack || "").split(/\r?\n/).map((line) => line.trim()).filter((line) => /^at\s|^[A-Za-z][A-Za-z0-9_]*Error:/.test(line));
@@ -5872,6 +5957,8 @@ var require_failure_technical_report = __commonJS({
         stackFrames: allFrames.slice(0, 16),
         stackFramesOmittedCount: Math.max(0, allFrames.length - 16)
       };
+      const causes = safeErrorCauses(source);
+      if (causes.length) value.causes = causes;
       const mediaResolutionDiagnostic = safeMediaResolutionDiagnostic(source, settings);
       if (mediaResolutionDiagnostic) value.mediaResolutionDiagnostic = mediaResolutionDiagnostic;
       const extractionDiagnostic = safeWechatArticleExtractionDiagnostic(source.diagnostic, settings);
@@ -6380,6 +6467,8 @@ var require_failure_technical_report = __commonJS({
             if (typeof parsed.failure[key] === "string" || Number.isSafeInteger(parsed.failure[key])) failure[key] = parsed.failure[key];
           }
           if (typeof parsed.failure.message === "string") failure.message = takeUtf8(parsed.failure.message, 512);
+          if (Array.isArray(parsed.failure.causes)) failure.causes = parsed.failure.causes.slice(0, 8);
+          if (parsed.failure.cloudFallback) failure.cloudFallback = sanitizeFallbackDecision2(parsed.failure.cloudFallback);
           if (Object.keys(failure).length) compact.failure = failure;
         }
         if (parsed.asr && typeof parsed.asr === "object") {
@@ -24957,7 +25046,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.35";
+var PLUGIN_RUNTIME_VERSION = "1.4.36";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -46706,7 +46795,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     const supportsLanguage = platform === "darwin" ? scriptSource.includes('TRANSCRIPTION_LANGUAGE="${2:-zh}"') : scriptSource.includes('[ValidateSet("zh", "en")][string]$Language = "zh"');
     if (transcriptionLanguage === "en" && !supportsLanguage) {
-      throw new Error("当前本地转写组件不支持 English。请在插件设置中点击“安装／更新本地组件”后重试。");
+      throw Object.assign(new Error("当前本地转写组件不支持 English。请在插件设置中点击“安装／更新本地组件”后重试。"), { code: "LOCAL_ASR_LANGUAGE_UNSUPPORTED" });
     }
     let commandTemplate = this.getEffectiveLocalTranscriptionCommand();
     if (!commandTemplate) {
