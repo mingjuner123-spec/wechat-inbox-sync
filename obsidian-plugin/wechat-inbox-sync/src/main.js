@@ -410,7 +410,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.32';
+const PLUGIN_RUNTIME_VERSION = '1.4.33';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -17760,7 +17760,7 @@ class WechatObsidianInboxPlugin extends Plugin {
               ? 'fetch'
               : 'sync');
     let asrRoot = '';
-    if (errorType === 'TRANSCRIPTION_FAILED') {
+    if (errorType === 'TRANSCRIPTION_FAILED' || error?.mediaResolutionDiagnostic?.source === 'x-video') {
       try { asrRoot = this.getConfiguredLocalAsrInstallRoot(); } catch (_) { asrRoot = ''; }
     }
     let technicalReport;
@@ -26861,6 +26861,13 @@ class WechatObsidianInboxPlugin extends Plugin {
       if (!mediaDiagnosticTrace) return;
       mediaDiagnosticTrace.downloadAttempts.push(attempt);
       mediaDiagnosticTrace.downloadAttempts = mediaDiagnosticTrace.downloadAttempts.slice(-24);
+      if (mediaDiagnosticTrace.source === 'x-video') {
+        mediaDiagnosticTrace.stages = [...(mediaDiagnosticTrace.stages || []), {
+          stage: 'media-download', inputKind: 'video', attempted: true, ok: attempt.ok === true,
+          durationMs: attempt.durationMs,
+          ...(attempt.ok === false ? { error: { code: attempt.code || 'MEDIA_DOWNLOAD_FAILED', status: attempt.status } } : {}),
+        }].slice(-12);
+      }
     };
     const getMediaResolutionDiagnostic = (finalOutcome) => {
       if (!mediaDiagnosticTrace) return null;
@@ -27083,7 +27090,7 @@ class WechatObsidianInboxPlugin extends Plugin {
               recordId: getRecordId(record),
               diagnosticAttemptId: mediaDiagnosticTrace?.source === 'xiaohongshu-browser' ? mediaDiagnosticTrace.attemptId : '',
               decryptKey: candidateDecryptKey,
-              forceLocal: forceLocal === true || platform === '视频号' || metadata.transcriptionMode === 'local',
+              forceLocal: forceLocal === true || platform === '视频号' || platform === 'X' || metadata.transcriptionMode === 'local',
               sourcePlatform: platform,
               transcriptionLanguage,
               retryLocalQualityOnce: platform === '视频号',
@@ -27139,6 +27146,14 @@ class WechatObsidianInboxPlugin extends Plugin {
             continue;
           }
           firstRealError = firstRealError || candidateError;
+          if (mediaDiagnosticTrace?.source === 'x-video') {
+            mediaDiagnosticTrace.failure = {
+              code: /^[A-Z][A-Z0-9_]{2,64}$/.test(candidateError.code || '') ? candidateError.code : 'X_LOCAL_TRANSCRIPTION_FAILED',
+              stage: candidateError.channelsStage === 'download' ? 'media-download' : 'transcription',
+              status: getTransportErrorDiagnostic(candidateError).status,
+            };
+            candidateError.mediaResolutionDiagnostic = getMediaResolutionDiagnostic('transcription-failed');
+          }
           if (mediaDiagnosticTrace?.platform === 'bilibili') {
             appendBilibiliDiagnosticStage(mediaDiagnosticTrace, {
               stage: candidateError.channelsStage === 'download' ? 'media-download' : 'transcription',
@@ -27181,6 +27196,14 @@ class WechatObsidianInboxPlugin extends Plugin {
       if (isRetryableTranscriptionError(error)) {
         if (mediaDiagnosticTrace?.source === 'wechat-channels') error.diagnostic = channelsDiagnostic.sanitize(mediaDiagnosticTrace, this.settings);
         throw error;
+      }
+      if (mediaDiagnosticTrace?.source === 'x-video') {
+        mediaDiagnosticTrace.failure = {
+          code: /^[A-Z][A-Z0-9_]{2,64}$/.test(error.code || '') ? error.code : 'X_LOCAL_TRANSCRIPTION_FAILED',
+          stage: error.channelsStage === 'download' ? 'media-download' : 'transcription',
+          status: getTransportErrorDiagnostic(error).status,
+        };
+        error.mediaResolutionDiagnostic = getMediaResolutionDiagnostic('transcription-failed');
       }
       let finalError = error;
       // The direct and logged-in Douyin media candidates have all been
@@ -27903,24 +27926,46 @@ class WechatObsidianInboxPlugin extends Plugin {
   }
 
   async maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title, localError } = {}) {
+    const originalFailure = localError instanceof Error ? localError : null;
+    const localMessage = originalFailure ? originalFailure.message : localError;
+    if (originalFailure && !originalFailure.mediaResolutionDiagnostic) {
+      originalFailure.mediaResolutionDiagnostic = { source: 'x-video', mediaCandidateCount: 0, stages: [],
+        failure: { code: /^[A-Z][A-Z0-9_]{2,64}$/.test(originalFailure.code || '') ? originalFailure.code : 'X_POST_FETCH_FAILED', stage: 'media-url' } };
+    }
+    const preserveLocalDiagnostic = error => {
+      if (originalFailure?.mediaResolutionDiagnostic) error.mediaResolutionDiagnostic = originalFailure.mediaResolutionDiagnostic;
+      return error;
+    };
     if (!xArticle.isXUrl(url)) return null;
-    if (this.settings.cloudFallbackEnabled !== true) throw Object.assign(new Error('X 视频本地处理失败；请开启云端兜底。'), { code: 'CLOUD_FALLBACK_DISABLED' });
-    if (!binding?.token) throw Object.assign(new Error('X 视频云端兜底未提交：请先完成小程序绑定。'), { code: 'CLOUD_FALLBACK_BINDING_REQUIRED' });
+    if (this.settings.cloudFallbackEnabled !== true) throw preserveLocalDiagnostic(Object.assign(new Error('X 视频本地处理失败；请开启云端兜底。'), { code: 'CLOUD_FALLBACK_DISABLED' }));
+    if (!binding?.token) throw preserveLocalDiagnostic(Object.assign(new Error('X 视频云端兜底未提交：请先完成小程序绑定。'), { code: 'CLOUD_FALLBACK_BINDING_REQUIRED' }));
     const gate = await this.evaluateCloudFallbackUserGate({ binding, featureName: 'X 视频云端兜底' });
-    if (!gate.allowed) throw Object.assign(new Error(gate.message), { code: gate.code });
+    if (!gate.allowed) throw preserveLocalDiagnostic(Object.assign(new Error(gate.message), { code: gate.code }));
     let job;
     try {
       job = await this.submitCloudFallbackJob({ sourceType: 'x_url', sourceUrl: url, recordId: getRecordId(record),
-        retryCount: record.retryCount, title, localError, provider: this.settings.aiProvider || '', binding, signal });
+        retryCount: record.retryCount, title, localError: localMessage, provider: this.settings.aiProvider || '', binding, signal });
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) throw createAbortError();
-      if (isCloudFallbackSubmissionUncertain(error)) error.code = 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
-      throw attachFallbackSubmissionFailure(error, error);
+      if (originalFailure?.mediaResolutionDiagnostic) {
+        const trace = originalFailure.mediaResolutionDiagnostic;
+        // Keep the existing fallback decision enum stable, and retain the exact
+        // secondary rejection in the already-supported safe stage evidence.
+        trace.stages = [...(trace.stages || []), { stage: 'fallback-submission', attempted: true, ok: false,
+          error: { code: /^[A-Z][A-Z0-9_]{2,64}$/.test(error.code || '') ? error.code : 'CLOUD_FALLBACK_SUBMIT_FAILED',
+            status: getTransportErrorDiagnostic(error).status } }].slice(-12);
+      }
+      if (isCloudFallbackSubmissionUncertain(error)) {
+        error.code = 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
+        if (originalFailure?.mediaResolutionDiagnostic) error.mediaResolutionDiagnostic = originalFailure.mediaResolutionDiagnostic;
+        throw error;
+      }
+      throw attachFallbackSubmissionFailure(originalFailure || error, error);
     }
     if (['succeeded', 'no_speech'].includes(job.status) && job.content) {
       return this.buildCloudFallbackContentRecord(record, job, { url, platform: 'X' });
     }
-    throw createCloudFallbackPendingError(job, localError, 'X 视频已转交云端兜底，完成后自动同步');
+    throw createCloudFallbackPendingError(job, localMessage, 'X 视频已转交云端兜底，完成后自动同步');
   }
 
   async acquireOperatorXVideoContent(sourceUrl, { signal } = {}) {
@@ -27979,7 +28024,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         && !(this.xArticleFxEmbedBlockedUntil > Date.now())) this.xArticleFxEmbedBlockedUntil = Date.now() + 15 * 60 * 1000;
       if (binding?.token && this.settings.cloudFallbackEnabled === true) {
         return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title,
-          localError: error.code || 'X_POST_FETCH_FAILED' });
+          localError: error });
       }
       return { ...record, metadata: { ...metadata, platform: 'X', contentCategory: '图文',
         sourceMetadataComplete: true, transcriptOnly: false, webpageMediaType: 'article',
@@ -28019,6 +28064,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (post.hasVideo) {
       mediaUrls = videoUrls;
       const failures = [];
+      let firstLocalFailure = null;
       const attemptedUrls = new Set();
       const transcribeCandidates = async (urls, baseIndex = 0) => {
         for (const [index, videoUrl] of urls.entries()) {
@@ -28032,6 +28078,7 @@ class WechatObsidianInboxPlugin extends Plugin {
               binding, title: title || pageTitle, sourceTitle: pageTitle, signal,
               transcriptionLanguage: post.language === 'en' ? 'en' : '',
               maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES,
+              mediaResolutionDiagnostic: { source: 'x-video', mediaCandidateCount: 1, startedAt: new Date().toISOString(), stages: [] },
             });
             const resultMetadata = result && result.metadata || {};
             if (resultMetadata.transcriptionStatus === 'success' && String(resultMetadata.transcription || '').trim()) {
@@ -28048,11 +28095,16 @@ class WechatObsidianInboxPlugin extends Plugin {
             } else {
               failures.push(String(resultMetadata.transcriptionError || '视频转写未完成'));
               const code = String(resultMetadata.transcriptionErrorCode || resultMetadata.xVideoErrorCode || '');
+              firstLocalFailure = firstLocalFailure || Object.assign(new Error(resultMetadata.transcriptionError || 'X 视频本地转写未完成'), {
+                code: /^[A-Z][A-Z0-9_]{2,64}$/.test(code) ? code : 'X_LOCAL_TRANSCRIPTION_FAILED',
+                mediaResolutionDiagnostic: resultMetadata.mediaResolutionDiagnostic,
+              });
               if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
             }
           } catch (error) {
             if (isAbortError(error) || signal?.aborted) throw error;
             failures.push(String(error && error.message || '视频转写未完成'));
+            firstLocalFailure = firstLocalFailure || error;
             const code = String(error && error.code || '');
             if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
           }
@@ -28082,7 +28134,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         if ((!successful.length && !silent.length) || failures.length || (post.expectedVideoCount || 0) > videoUrls.length || (post.expectedVideoCount || 0) > 8) {
           if (binding?.token && this.settings.cloudFallbackEnabled === true) {
             return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title: pageTitle,
-              localError: failures[0] || 'X 视频媒体获取或转写未完成' });
+              localError: firstLocalFailure || Object.assign(new Error('X 视频媒体地址未完整取得'), { code: 'X_MEDIA_RESOLUTION_EMPTY', mediaResolutionDiagnostic: { source: 'x-video', mediaCandidateCount: videoUrls.length, failure: { code: 'X_MEDIA_RESOLUTION_EMPTY', stage: 'media-url' }, stages: [] } }) });
           }
           if (!failures.length) failures.push('X 视频媒体获取或转写未完成');
         }

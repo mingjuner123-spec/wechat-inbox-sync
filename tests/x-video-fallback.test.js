@@ -52,6 +52,44 @@ async function main(){
  node.requestXArticleJson=async()=>({...payload,mediaDetails:[...payload.mediaDetails,{type:'video',video_info:{variants:[]}}]});await assert.rejects(node.acquireOperatorXVideoContent(url),{code:'X_MEDIA_RESOLUTION_EMPTY'});
  node.requestXArticleJson=async()=>({...payload,quoted_tweet:{...payload,id_str:'654321',mediaDetails:[{type:'video',video_info:{variants:[{content_type:'video/mp4',url:media.replace('test','quote')}]}}]}});let count=0;node.runOperatorLocalTranscription=async()=>{count++;return {transcription:'引用视频文字'};};await node.acquireOperatorXVideoContent(url);assert.equal(count,2);
  node.requestXArticleJson=async()=>payload;node.runOperatorLocalTranscription=async()=>{throw Object.assign(Error('no speech'),{code:'TRANSCRIPTION_NO_SPEECH',noSpeechEvidence:'non-speech-markers'});};const allSilent=await node.acquireOperatorXVideoContent(url);assert.equal(allSilent.status,'no_speech');assert.equal(allSilent.transcription,'');assert.equal(allSilent.content.videoCount,1);assert.equal(allSilent.content.noSpeechVideoCount,1);
+ // Exercise the real local media route even when old provider preferences survive an upgrade.
+ for(const provider of ['off','local','doubao','aliyun','tencent']) {
+  const p=fixture();p.settings.aiProvider=provider;let local=0,remote=0;
+  p.resumePendingCloudFallbackSubmission=async()=>null;p.clearPendingDoubaoTask=async()=>{};
+  p.runLocalTranscription=async()=>{local++;return {transcription:'本地转写结果'};};
+  for(const method of ['runDoubaoTranscription','runAliyunTranscription','runTencentTranscription'])p[method]=async()=>{remote++;throw Error('legacy provider should not run for X');};
+  p.submitCloudFallbackJob=async()=>{throw Error('local success should not queue');};
+  const result=await p.hydrateXArticle(record,'','','',{token:'fixture'});
+  assert.equal(local,1,provider);assert.equal(remote,0,provider);assert.equal(result.metadata.transcriptionStatus,'success');
+ }
+ const {buildFailureTechnicalReport}=require('../obsidian-plugin/wechat-inbox-sync/src/failure-technical-report');
+ for(const submissionCode of ['INVALID_SOURCE','SOURCE_ATTEMPT_CONFLICT']) {
+  const p=fixture();p.resumePendingCloudFallbackSubmission=async()=>null;
+  p.runLocalTranscription=async(_url,options)=>{
+   options.onMediaDownloadDiagnostic({transport:'node-http-file',ok:false,code:'ECONNRESET',durationMs:12});
+   throw Object.assign(Error('X media download interrupted'),{code:'ECONNRESET',channelsStage:'download'});
+  };
+  p.submitCloudFallbackJob=async()=>{throw Object.assign(Error('cloud rejected'),{code:submissionCode,status:400});};
+  let failure;try{await p.hydrateXArticle(record,'','','',{token:'fixture'});}catch(e){failure=e;}
+  assert.equal(failure.code,'ECONNRESET');
+  assert.equal(failure.diagnostic.cloudFallback.code,submissionCode==='SOURCE_ATTEMPT_CONFLICT'?submissionCode:'CLOUD_FALLBACK_SUBMIT_FAILED');
+  const report=JSON.parse(buildFailureTechnicalReport({error:failure,recordId:record._id,attemptId:'fixture-attempt',stage:'sync'}).text);
+  const trace=report.failure.mediaResolutionDiagnostic;
+  assert.equal(trace.source,'x-video');assert.equal(trace.failure.code,'ECONNRESET');assert.equal(trace.failure.stage,'media-download');
+  assert.equal(trace.stages[0].error.code,'ECONNRESET');assert.equal(trace.stages[0].ok,false);
+  assert.equal(trace.stages.at(-1).stage,'fallback-submission');assert.equal(trace.stages.at(-1).error.code,submissionCode);assert.equal(trace.stages.at(-1).error.status,400);
+  assert.ok(!JSON.stringify(report).includes(media));assert.ok(!JSON.stringify(report).includes('fixture-secret'));
+ }
+ {
+  const p=fixture(),original=Object.assign(Error('local failure'),{code:'ECONNRESET',mediaResolutionDiagnostic:{source:'x-video',mediaCandidateCount:1,failure:{code:'ECONNRESET',stage:'media-download'},stages:[]}});
+  p.evaluateCloudFallbackUserGate=async()=>({allowed:false,code:'LOCAL_TRANSCRIPTION_MEMBERSHIP_REQUIRED',message:'membership required'});
+  await assert.rejects(p.maybeSubmitXVideoCloudFallback(record,{url,binding:{token:'fixture'},localError:original}),e=>e.code==='LOCAL_TRANSCRIPTION_MEMBERSHIP_REQUIRED'&&e.mediaResolutionDiagnostic.failure.code==='ECONNRESET');
+ }
+ for(const code of ['CLOUD_FALLBACK_SUBMISSION_UNCERTAIN','ABORT_ERR']) {
+  const p=fixture(),original=Object.assign(Error('local failure'),{code:'X_MEDIA_TIMEOUT',mediaResolutionDiagnostic:{source:'x-video',mediaCandidateCount:1,failure:{code:'X_MEDIA_TIMEOUT',stage:'media-download'}}});
+  p.submitCloudFallbackJob=async()=>{throw Object.assign(Error('submit interrupted'),{code,...(code==='ABORT_ERR'?{name:'AbortError'}:{})});};
+  await assert.rejects(p.maybeSubmitXVideoCloudFallback(record,{url,binding:{token:'fixture'},localError:original}),e=>code==='ABORT_ERR'?e.name==='AbortError':e.code===code);
+ }
  console.log('X bounded transport, whole-post handoff, pending propagation, complete result reuse and temp cleanup PASS');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});
