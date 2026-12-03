@@ -27,6 +27,7 @@ const expectedModules = [
   'bilibili-diagnostic-utils',
   'channels-asr-quality-recovery',
   'channels-vad-optional-assets',
+  'cloud-cost-poll-policy',
   'cloud-fallback-job-utils',
   'cloud-fallback-status-snapshot',
   'cloud-media-upload',
