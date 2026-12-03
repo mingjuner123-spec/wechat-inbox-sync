@@ -3,8 +3,8 @@
   "pluginId": "wechat-inbox-sync",
   "pluginVersion": "1.4.34",
   "sourceRoot": "obsidian-plugin/wechat-inbox-sync",
-  "candidateId": "1.4.34-ba547c61d61d336b",
-  "aggregateSha256": "ba547c61d61d336b66f04015d152492a480d6bee3127dcfd821e2fcca2f7d705",
+  "candidateId": "1.4.34-fbb59854fce03337",
+  "aggregateSha256": "fbb59854fce03337007444bcb666ca749a4d457d05e08a26f83383bd4ed34e32",
   "looseAssets": [
     "main.js",
     "manifest.json",
@@ -70,7 +70,7 @@
     {
       "path": "main.js",
       "bytes": 6976399,
-      "sha256": "6e811dcae74df2a116932b2d5951092738ebc10ff5c6565a9bd859d8bc7695d3"
+      "sha256": "8f97d5138fb9b7a62edbf8e286a2934f211c5b843191e97cdee952a8849ae26d"
     },
     {
       "path": "manifest.json",
