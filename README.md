@@ -1,5 +1,11 @@
 # WeChat Inbox Sync
 
+## 1.4.34 更新
+
+- 旧失败先核对本地保存凭据，避免已经保存成功还重复请求云端。
+- 后台空闲及旧失败状态不变时，检查间隔逐步放宽至最多 5 分钟；手动同步、新收件内容和已知处理中的任务及时检查。
+- 已结束且超过 24 小时的失败退出自动恢复查询；仍在处理和成功未交付的结果保留恢复能力，不删除用户原内容。
+
 Sync content collected from a WeChat mini program into your local Obsidian vault.
 
 This plugin is designed for a "send now, organize later" workflow: save text, links,

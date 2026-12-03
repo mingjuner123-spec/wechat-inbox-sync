@@ -1,4 +1,5 @@
 const xVideoDownload = require('./x-video-download');
+const { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation } = require('./cloud-cost-poll-policy');
 const { articleFailureKind, recoverMediaUpload } = require('./operator-recovery');
 const { runOperatorDoubaoTask, parseOperatorDoubaoState } = require('./operator-doubao-task');
 const operatorLinuxAsr = require('./operator-linux-asr');
@@ -19877,21 +19878,27 @@ class WechatObsidianInboxPlugin extends Plugin {
     return { acknowledged };
   }
 
-  async discoverCloudFallbackJobs(binding) {
+  async discoverCloudFallbackJobs(binding, { force = false } = {}) {
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(this.settings?.clientId || '').trim();
     if (!bindingFingerprint || !clientId) return { jobs: [], invalidatedJobIds: [] };
     this.cloudFallbackRecoveryCursors ||= new Map();
     const key = `${bindingFingerprint}:${clientId}`;
     let cursor = this.cloudFallbackRecoveryCursors.get(key) || '';
+    this.cloudCostPollGate ||= createCloudCostPollGate();
+    const pollKey = `recovery:${this.settings?.apiBase || ''}:${key}`;
+    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { force: force || this.backgroundSyncActive !== true })) {
+      return { jobs: [], invalidatedJobIds: [], statusSnapshots: new Map(), deferred: true };
+    }
     const jobs = [], invalidatedJobIds = [], statusSnapshots = new Map();
+    let complete = false;
     // Bound each poll; a large account resumes its scan on the next poll.
     for (let page = 0; page < 5; page += 1) {
       try {
         const receivedAt = Date.now(); // Includes request and pagination latency.
-        const response = await this.requestJson('/transcriptions/fallback/jobs/recover', 'POST', { cursor }, binding, { noCache: true });
+        const response = await this.requestJson('/transcriptions/fallback/jobs/recover', 'POST', { cursor, recoveryPolicy: 'active-v1' }, binding, { noCache: true });
         const data = response?.data || response;
-        if (!Array.isArray(data?.jobs)) break;
+        if (response?.success === false || !Array.isArray(data?.jobs)) break;
         if (Array.isArray(data.invalidatedJobIds)) invalidatedJobIds.push(...data.invalidatedJobIds.filter(id => typeof id === 'string'));
         for (const value of data.jobs) {
           const job = normalizeCloudFallbackJob({ ...value, bindingFingerprint, clientId });
@@ -19905,19 +19912,27 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (next && next <= cursor) break;
         cursor = next;
         this.cloudFallbackRecoveryCursors.set(key, cursor);
-        if (!cursor) break;
+        if (!cursor) { complete = true; break; }
       } catch (_) {
         // Old servers do not expose recovery. Preserve the existing GET path
         // and all local recovery evidence on unsupported routes/network errors.
         break;
       }
     }
+    this.cloudCostPollGate.settle(pollKey, { quiet: complete && !jobs.length && !invalidatedJobIds.length });
     return { jobs, invalidatedJobIds, statusSnapshots };
   }
 
   async pollCloudFallbackJobs(binding, records = []) {
     let allJobs = normalizeCloudFallbackJobs(this.settings && this.settings.cloudFallbackJobs);
-    const discovery = typeof this.discoverCloudFallbackJobs === 'function' ? await this.discoverCloudFallbackJobs(binding) : {};
+    const scope = getSyncLifecycleBindingFingerprint(binding && binding.token);
+    const client = String(this.settings?.clientId || '').trim();
+    const hasCurrentWork = allJobs.some(job => job.bindingFingerprint === scope && job.clientId === client
+      && (!isCloudFallbackJobTerminal(job) || ['succeeded', 'no_speech'].includes(job.status)));
+    const forceRecovery = records.length > 0 || hasCurrentWork
+      || Boolean(this.settings?.cloudFallbackSubmissions?.length);
+    const discovery = typeof this.discoverCloudFallbackJobs === 'function'
+      ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
     const discovered = discovery.jobs || [];
     const invalidated = new Set(discovery.invalidatedJobIds || []);
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);
@@ -19940,6 +19955,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     const currentJobs = allJobs.filter((job) => job.bindingFingerprint === bindingFingerprint
       && Boolean(clientId)
       && job.clientId === clientId
+      && job.status !== 'acknowledged' && !isDormantCloudFailure(job)
       && (() => {
         const currentRecord = recordsById.get(job.recordId) || job.recordSnapshot || null;
         // If the server lease temporarily hides the record and no local
@@ -32745,12 +32761,31 @@ class WechatObsidianInboxPlugin extends Plugin {
       const activeBindingTokens = new Set(bindings.map((binding) => normalizeBindCodeInput(binding && binding.token)));
       const remotelyResolvedFailureKeys = new Set();
       const unresolvedByBinding = new Map();
+      this.cloudCostPollGate ||= createCloudCostPollGate();
       for (const storedFailure of this.getRecentSyncFailures()) {
         const recordId = String(storedFailure && storedFailure.recordId || '').trim();
         const bindingToken = normalizeBindCodeInput(storedFailure && storedFailure.bindingToken);
         const failureKey = `${bindingToken}:${recordId}`;
         if (!recordId || !bindingToken || !activeBindingTokens.has(bindingToken)
           || currentFailureKeys.has(failureKey) || resolvedFailureKeys.has(failureKey)) continue;
+        const storedFailureBinding = bindings.find(candidate => normalizeBindCodeInput(candidate?.token) === bindingToken);
+        let locallyResolved = Boolean(storedFailureBinding && this.findCompletedSyncReceipt(storedFailureBinding, recordId));
+        if (!locallyResolved) {
+          try {
+            // Use the same durable local evidence as before, before paying for
+            // remote reconciliation. Failure to inspect a note is not success.
+            const existingFilePath = await this.findExistingRecordNotePath({ _id: recordId });
+            const sameIdFailures = this.getRecentSyncFailures().filter(item => item.recordId === recordId);
+            const recoveredFilePath = !existingFilePath && sameIdFailures.length === 1
+              ? await this.findRecoveredWechatArticleNotePath(recordId) : '';
+            locallyResolved = Boolean(existingFilePath || recoveredFilePath);
+          } catch (_) { /* Retain the failure and check the server. */ }
+        }
+        if (locallyResolved) {
+          recentResolvedEntries.push({ recordId, bindingToken });
+          resolvedFailureKeys.add(failureKey);
+          continue;
+        }
         if (!unresolvedByBinding.has(bindingToken)) unresolvedByBinding.set(bindingToken, []);
         unresolvedByBinding.get(bindingToken).push(recordId);
       }
@@ -32759,19 +32794,32 @@ class WechatObsidianInboxPlugin extends Plugin {
           normalizeBindCodeInput(candidate && candidate.token) === bindingToken
         ));
         if (!binding) continue;
+        const pollKey = `failures:${this.settings?.apiBase || ''}:${getSyncLifecycleBindingFingerprint(bindingToken)}:${this.settings?.clientId || ''}`;
+        const requestedIds = [...new Set(recordIds)].slice(0, 200);
+        const signature = JSON.stringify(requestedIds.slice().sort().map(id => [id,
+          this.getRecentSyncFailures().find(item => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)?.retryCount || 0]));
+        const forceCheck = this.backgroundSyncActive !== true || written.length > 0
+          || recentFailureEntries.some(item => normalizeBindCodeInput(item.bindingToken) === bindingToken);
+        if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: forceCheck })) continue;
+        const force = this.backgroundSyncActive !== true || written.length > 0
+          || recentFailureEntries.some(item => normalizeBindCodeInput(item.bindingToken) === bindingToken);
+        if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force })) continue;
         try {
           // The server scopes this read to the authenticated owner + clientId and
           // returns success only for a durable synced receipt. Incomplete, stale,
-          // or failed responses remain unresolved and fall through to local checks.
+          // or failed responses remain unresolved and are retried next cycle.
           // eslint-disable-next-line no-await-in-loop
           const response = await this.requestJson('/records/failure-states', 'POST', {
-            recordIds: [...new Set(recordIds)].slice(0, 200),
+            recordIds: requestedIds,
           }, binding);
-          getDurablyResolvedFailureRecordIds(recordIds, response).forEach((recordId) => {
+          getDurablyResolvedFailureRecordIds(requestedIds, response).forEach((recordId) => {
             remotelyResolvedFailureKeys.add(`${bindingToken}:${recordId}`);
           });
+          const observation = quietFailureObservation(requestedIds, response);
+          this.cloudCostPollGate.settle(pollKey, { signature, observation, quiet: observation !== null });
         } catch (error) {
           // A missing endpoint or network failure is not evidence of success.
+          this.cloudCostPollGate.reset(pollKey);
         }
       }
       for (const storedFailure of this.getRecentSyncFailures()) {
@@ -32784,29 +32832,6 @@ class WechatObsidianInboxPlugin extends Plugin {
           recentResolvedEntries.push({ recordId, bindingToken });
           resolvedFailureKeys.add(failureKey);
           continue;
-        }
-        const storedFailureBinding = bindings.find((binding) => (
-          normalizeBindCodeInput(binding && binding.token) === bindingToken
-        ));
-        if (storedFailureBinding && this.findCompletedSyncReceipt(storedFailureBinding, recordId)) {
-          recentResolvedEntries.push({ recordId, bindingToken });
-          resolvedFailureKeys.add(failureKey);
-          continue;
-        }
-        try {
-          // A deliverable note bearing this record id is stronger evidence than a
-          // stale local failure cache, even when the cloud no longer returns it.
-          // eslint-disable-next-line no-await-in-loop
-          const existingFilePath = await this.findExistingRecordNotePath({ _id: recordId });
-          const sameIdFailures = this.getRecentSyncFailures().filter(item => item.recordId === recordId);
-          const recoveredFilePath = !existingFilePath && sameIdFailures.length === 1
-            ? await this.findRecoveredWechatArticleNotePath(recordId) : '';
-          if (existingFilePath || recoveredFilePath) {
-            recentResolvedEntries.push({ recordId, bindingToken });
-            resolvedFailureKeys.add(failureKey);
-          }
-        } catch (error) {
-          // Reconciliation is best effort and must not change the sync outcome.
         }
       }
 

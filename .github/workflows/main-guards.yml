@@ -42,6 +42,7 @@ jobs:
           node tests/plugin-wechat-webpage-budget.test.js
           node tests/plugin-operator-capability-negotiation.test.js
           node tests/plugin-operator-shared-capacity.test.js
+          node tests/plugin-cloud-cost-polling.test.js
           node tests/plugin-build-foundation.test.js
           node tests/plugin-component-cloudbase.test.js
           node tests/plugin-architecture-integration.test.js

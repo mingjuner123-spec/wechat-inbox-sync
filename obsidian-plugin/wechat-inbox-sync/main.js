@@ -516,6 +516,57 @@ var require_x_video_download = __commonJS({
   }
 });
 
+// src/cloud-cost-poll-policy.js
+var require_cloud_cost_poll_policy = __commonJS({
+  "src/cloud-cost-poll-policy.js"(exports2, module2) {
+    "use strict";
+    var DAY_MS = 24 * 60 * 60 * 1e3;
+    var DELAYS = [6e4, 12e4, 3e5];
+    function createCloudCostPollGate2({ clock = Date.now } = {}) {
+      const entries = /* @__PURE__ */ new Map();
+      return {
+        shouldPoll(key, { force = false, signature = "" } = {}) {
+          const entry = entries.get(key), now = clock();
+          return force || !entry || entry.signature !== signature || now < entry.checkedAt || now >= entry.nextAt;
+        },
+        settle(key, { signature = "", quiet = false, observation = "" } = {}) {
+          if (!quiet) {
+            entries.delete(key);
+            return;
+          }
+          const previous = entries.get(key), now = clock();
+          const step = previous && previous.signature === signature && previous.observation === observation ? Math.min(previous.step + 1, DELAYS.length - 1) : 0;
+          if (entries.size >= 200 && !entries.has(key)) entries.delete(entries.keys().next().value);
+          entries.set(key, { signature, observation, step, checkedAt: now, nextAt: now + DELAYS[step] });
+        },
+        reset(key) {
+          entries.delete(key);
+        }
+      };
+    }
+    __name(createCloudCostPollGate2, "createCloudCostPollGate");
+    function isDormantCloudFailure2(job, now = Date.now()) {
+      if (!job || !["failed", "needs_action", "cancelled"].includes(job.status) || job.status === "failed" && job.retryable === true) return false;
+      const created = Date.parse(job.createdAt || "");
+      return Number.isFinite(created) && now - created > DAY_MS;
+    }
+    __name(isDormantCloudFailure2, "isDormantCloudFailure");
+    function quietFailureObservation2(recordIds, response) {
+      var _a;
+      if ((response == null ? void 0 : response.success) !== true || ((_a = response == null ? void 0 : response.data) == null ? void 0 : _a.schemaVersion) !== 1 || !Array.isArray(response.data.records)) return null;
+      const wanted = new Set(recordIds), rows = response.data.records, seen = /* @__PURE__ */ new Set();
+      if (rows.length !== wanted.size) return null;
+      for (const row of rows) {
+        if (!row || !wanted.has(row.recordId) || seen.has(row.recordId) || !["failed", "deleted", "absent"].includes(row.status)) return null;
+        seen.add(row.recordId);
+      }
+      return JSON.stringify(rows.map((row) => [row.recordId, row.status]).sort((a, b) => a[0].localeCompare(b[0])));
+    }
+    __name(quietFailureObservation2, "quietFailureObservation");
+    module2.exports = { createCloudCostPollGate: createCloudCostPollGate2, isDormantCloudFailure: isDormantCloudFailure2, quietFailureObservation: quietFailureObservation2 };
+  }
+});
+
 // src/operator-recovery.js
 var require_operator_recovery = __commonJS({
   "src/operator-recovery.js"(exports2, module2) {
@@ -24506,6 +24557,7 @@ var require_transcription_note_title_utils = __commonJS({
 
 // src/main.js
 var xVideoDownload = require_x_video_download();
+var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation } = require_cloud_cost_poll_policy();
 var { articleFailureKind, recoverMediaUpload } = require_operator_recovery();
 var { runOperatorDoubaoTask, parseOperatorDoubaoState } = require_operator_doubao_task();
 var operatorLinuxAsr = require_operator_linux_asr();
@@ -42001,21 +42053,27 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
     return { acknowledged };
   }
-  async discoverCloudFallbackJobs(binding) {
-    var _a;
+  async discoverCloudFallbackJobs(binding, { force = false } = {}) {
+    var _a, _b;
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(((_a = this.settings) == null ? void 0 : _a.clientId) || "").trim();
     if (!bindingFingerprint || !clientId) return { jobs: [], invalidatedJobIds: [] };
     this.cloudFallbackRecoveryCursors ||= /* @__PURE__ */ new Map();
     const key = `${bindingFingerprint}:${clientId}`;
     let cursor = this.cloudFallbackRecoveryCursors.get(key) || "";
+    this.cloudCostPollGate ||= createCloudCostPollGate();
+    const pollKey = `recovery:${((_b = this.settings) == null ? void 0 : _b.apiBase) || ""}:${key}`;
+    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { force: force || this.backgroundSyncActive !== true })) {
+      return { jobs: [], invalidatedJobIds: [], statusSnapshots: /* @__PURE__ */ new Map(), deferred: true };
+    }
     const jobs = [], invalidatedJobIds = [], statusSnapshots = /* @__PURE__ */ new Map();
+    let complete = false;
     for (let page = 0; page < 5; page += 1) {
       try {
         const receivedAt = Date.now();
-        const response = await this.requestJson("/transcriptions/fallback/jobs/recover", "POST", { cursor }, binding, { noCache: true });
+        const response = await this.requestJson("/transcriptions/fallback/jobs/recover", "POST", { cursor, recoveryPolicy: "active-v1" }, binding, { noCache: true });
         const data = (response == null ? void 0 : response.data) || response;
-        if (!Array.isArray(data == null ? void 0 : data.jobs)) break;
+        if ((response == null ? void 0 : response.success) === false || !Array.isArray(data == null ? void 0 : data.jobs)) break;
         if (Array.isArray(data.invalidatedJobIds)) invalidatedJobIds.push(...data.invalidatedJobIds.filter((id) => typeof id === "string"));
         for (const value of data.jobs) {
           const job = normalizeCloudFallbackJob({ ...value, bindingFingerprint, clientId });
@@ -42028,21 +42086,29 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         if (next && next <= cursor) break;
         cursor = next;
         this.cloudFallbackRecoveryCursors.set(key, cursor);
-        if (!cursor) break;
+        if (!cursor) {
+          complete = true;
+          break;
+        }
       } catch (_) {
         break;
       }
     }
+    this.cloudCostPollGate.settle(pollKey, { quiet: complete && !jobs.length && !invalidatedJobIds.length });
     return { jobs, invalidatedJobIds, statusSnapshots };
   }
   async pollCloudFallbackJobs(binding, records = []) {
-    var _a, _b;
+    var _a, _b, _c, _d, _e;
     let allJobs = normalizeCloudFallbackJobs(this.settings && this.settings.cloudFallbackJobs);
-    const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding) : {};
+    const scope = getSyncLifecycleBindingFingerprint(binding && binding.token);
+    const client = String(((_a = this.settings) == null ? void 0 : _a.clientId) || "").trim();
+    const hasCurrentWork = allJobs.some((job) => job.bindingFingerprint === scope && job.clientId === client && (!isCloudFallbackJobTerminal(job) || ["succeeded", "no_speech"].includes(job.status)));
+    const forceRecovery = records.length > 0 || hasCurrentWork || Boolean((_c = (_b = this.settings) == null ? void 0 : _b.cloudFallbackSubmissions) == null ? void 0 : _c.length);
+    const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
     const discovered = discovery.jobs || [];
     const invalidated = new Set(discovery.invalidatedJobIds || []);
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);
-    const discoveryClient = String(((_a = this.settings) == null ? void 0 : _a.clientId) || "").trim();
+    const discoveryClient = String(((_d = this.settings) == null ? void 0 : _d.clientId) || "").trim();
     allJobs = allJobs.filter((job) => !(job.bindingFingerprint === discoveryBinding && job.clientId === discoveryClient && invalidated.has(job.jobId)));
     if (discovered.length) {
       discovered.forEach((job, index) => {
@@ -42060,7 +42126,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(this.settings && this.settings.clientId || "").trim();
     const recordsById = new Map((Array.isArray(records) ? records : []).map((record) => [getRecordId(record), record]).filter(([recordId]) => Boolean(recordId)));
-    const currentJobs = allJobs.filter((job) => job.bindingFingerprint === bindingFingerprint && Boolean(clientId) && job.clientId === clientId && (() => {
+    const currentJobs = allJobs.filter((job) => job.bindingFingerprint === bindingFingerprint && Boolean(clientId) && job.clientId === clientId && job.status !== "acknowledged" && !isDormantCloudFailure(job) && (() => {
       const currentRecord = recordsById.get(job.recordId) || job.recordSnapshot || null;
       return !currentRecord || isCloudFallbackJobForRecord(job, currentRecord);
     })());
@@ -42072,7 +42138,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     let reusedStatusReads = 0;
     let changed = discovered.length > 0 || invalidated.size > 0;
     for (const current of currentJobs) {
-      if (canReuseCloudFallbackStatusSnapshot(current, (_b = discovery.statusSnapshots) == null ? void 0 : _b.get(current.jobId))) {
+      if (canReuseCloudFallbackStatusSnapshot(current, (_e = discovery.statusSnapshots) == null ? void 0 : _e.get(current.jobId))) {
         refreshedJobs.push(current);
         reusedStatusReads += 1;
         continue;
@@ -53806,6 +53872,7 @@ ${finalized.markdown}
     }
   }
   async runSyncInboxOnce(showNotice = true) {
+    var _a, _b;
     const errors = validateSettings(this.settings);
     if (errors.length) {
       if (showNotice) new Notice(errors[0]);
@@ -53900,25 +53967,58 @@ ${finalized.markdown}
       const activeBindingTokens = new Set(bindings.map((binding) => normalizeBindCodeInput(binding && binding.token)));
       const remotelyResolvedFailureKeys = /* @__PURE__ */ new Set();
       const unresolvedByBinding = /* @__PURE__ */ new Map();
+      this.cloudCostPollGate ||= createCloudCostPollGate();
       for (const storedFailure of this.getRecentSyncFailures()) {
         const recordId = String(storedFailure && storedFailure.recordId || "").trim();
         const bindingToken = normalizeBindCodeInput(storedFailure && storedFailure.bindingToken);
         const failureKey = `${bindingToken}:${recordId}`;
         if (!recordId || !bindingToken || !activeBindingTokens.has(bindingToken) || currentFailureKeys.has(failureKey) || resolvedFailureKeys.has(failureKey)) continue;
+        const storedFailureBinding = bindings.find((candidate) => normalizeBindCodeInput(candidate == null ? void 0 : candidate.token) === bindingToken);
+        let locallyResolved = Boolean(storedFailureBinding && this.findCompletedSyncReceipt(storedFailureBinding, recordId));
+        if (!locallyResolved) {
+          try {
+            const existingFilePath = await this.findExistingRecordNotePath({ _id: recordId });
+            const sameIdFailures = this.getRecentSyncFailures().filter((item) => item.recordId === recordId);
+            const recoveredFilePath = !existingFilePath && sameIdFailures.length === 1 ? await this.findRecoveredWechatArticleNotePath(recordId) : "";
+            locallyResolved = Boolean(existingFilePath || recoveredFilePath);
+          } catch (_) {
+          }
+        }
+        if (locallyResolved) {
+          recentResolvedEntries.push({ recordId, bindingToken });
+          resolvedFailureKeys.add(failureKey);
+          continue;
+        }
         if (!unresolvedByBinding.has(bindingToken)) unresolvedByBinding.set(bindingToken, []);
         unresolvedByBinding.get(bindingToken).push(recordId);
       }
       for (const [bindingToken, recordIds] of unresolvedByBinding) {
         const binding = bindings.find((candidate) => normalizeBindCodeInput(candidate && candidate.token) === bindingToken);
         if (!binding) continue;
+        const pollKey = `failures:${((_a = this.settings) == null ? void 0 : _a.apiBase) || ""}:${getSyncLifecycleBindingFingerprint(bindingToken)}:${((_b = this.settings) == null ? void 0 : _b.clientId) || ""}`;
+        const requestedIds = [...new Set(recordIds)].slice(0, 200);
+        const signature = JSON.stringify(requestedIds.slice().sort().map((id) => {
+          var _a2;
+          return [
+            id,
+            ((_a2 = this.getRecentSyncFailures().find((item) => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)) == null ? void 0 : _a2.retryCount) || 0
+          ];
+        }));
+        const forceCheck = this.backgroundSyncActive !== true || written.length > 0 || recentFailureEntries.some((item) => normalizeBindCodeInput(item.bindingToken) === bindingToken);
+        if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: forceCheck })) continue;
+        const force = this.backgroundSyncActive !== true || written.length > 0 || recentFailureEntries.some((item) => normalizeBindCodeInput(item.bindingToken) === bindingToken);
+        if (!this.cloudCostPollGate.shouldPoll(pollKey, { signature, force })) continue;
         try {
           const response = await this.requestJson("/records/failure-states", "POST", {
-            recordIds: [...new Set(recordIds)].slice(0, 200)
+            recordIds: requestedIds
           }, binding);
-          getDurablyResolvedFailureRecordIds(recordIds, response).forEach((recordId) => {
+          getDurablyResolvedFailureRecordIds(requestedIds, response).forEach((recordId) => {
             remotelyResolvedFailureKeys.add(`${bindingToken}:${recordId}`);
           });
+          const observation = quietFailureObservation(requestedIds, response);
+          this.cloudCostPollGate.settle(pollKey, { signature, observation, quiet: observation !== null });
         } catch (error) {
+          this.cloudCostPollGate.reset(pollKey);
         }
       }
       for (const storedFailure of this.getRecentSyncFailures()) {
@@ -53930,22 +54030,6 @@ ${finalized.markdown}
           recentResolvedEntries.push({ recordId, bindingToken });
           resolvedFailureKeys.add(failureKey);
           continue;
-        }
-        const storedFailureBinding = bindings.find((binding) => normalizeBindCodeInput(binding && binding.token) === bindingToken);
-        if (storedFailureBinding && this.findCompletedSyncReceipt(storedFailureBinding, recordId)) {
-          recentResolvedEntries.push({ recordId, bindingToken });
-          resolvedFailureKeys.add(failureKey);
-          continue;
-        }
-        try {
-          const existingFilePath = await this.findExistingRecordNotePath({ _id: recordId });
-          const sameIdFailures = this.getRecentSyncFailures().filter((item) => item.recordId === recordId);
-          const recoveredFilePath = !existingFilePath && sameIdFailures.length === 1 ? await this.findRecoveredWechatArticleNotePath(recordId) : "";
-          if (existingFilePath || recoveredFilePath) {
-            recentResolvedEntries.push({ recordId, bindingToken });
-            resolvedFailureKeys.add(failureKey);
-          }
-        } catch (error) {
         }
       }
       try {
