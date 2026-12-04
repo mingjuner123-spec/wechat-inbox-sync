@@ -66,3 +66,21 @@ const child=JSON.parse(nestedReport.text).failure.causes;
 assert.deepEqual(child,[{code:'ECONNRESET'}]);
 assert.ok(!nestedReport.text.includes('private child body'));
 assert.ok(!nestedReport.text.includes('secret.invalid'));
+
+// PDF extraction -> lifecycle -> event -> technical report preserves only fixed causes.
+const pdfLife=require('../obsidian-plugin/wechat-inbox-sync/src/sync-lifecycle-utils');
+for(const pdfCode of ["PDF_PASSWORD_REQUIRED","PDF_INVALID","PDFJS_OPEN_FAILED","PDFJS_LOAD_FAILED","PDFJS_NOT_READY","PDF_SCAN_OCR_REQUIRED"]) {
+  const pdfError=pdfLife.getSyncLifecycleOutcomeError({type:'file',fileName:'fixture.pdf',metadata:{fileName:'fixture.pdf',fileExt:'pdf',conversionStatus:'attachment_saved',pdfExtractionErrorCode:pdfCode,pdfExtractionDiagnostic:{pageCount:2,fastPathError:'PRIVATE-PDF-TEXT',arbitrary:'PRIVATE-PDF-TEXT'}}});
+  assert.ok(pdfError,'PDF lifecycle error');
+  assert.equal(pdfError.code,'EXTRACTION_FAILED');
+  assert.equal(selectFailureDetail(pdfError),pdfCode);
+  assert.equal(queue(pdfError).errorCode,pdfCode);
+  const pdfReport=technicalBuilder.buildFailureTechnicalReport({error:pdfError,stage:'parse',recordId:'pdf-record',attemptId:'pdf-attempt'});
+  assert.deepEqual(JSON.parse(pdfReport.text).failure.diagnostic,{kind:'pdf-extraction',errorCode:pdfCode});
+  assert.equal(reportedFailureDetail({outcome:'failed',errorCode:'EXTRACTION_FAILED',technicalReport:pdfReport}),pdfCode);
+  assert.ok(!pdfReport.text.includes('PRIVATE-PDF-TEXT'));
+}
+const unsafePdf=technicalBuilder.buildFailureTechnicalReport({error:{code:'EXTRACTION_FAILED',diagnostic:{kind:'pdf-extraction',errorCode:'PRIVATE-PDF-TEXT',fastPathError:'PRIVATE-PDF-TEXT'}},recordId:'pdf-record',attemptId:'pdf-attempt'});
+assert.equal(JSON.parse(unsafePdf.text).failure.diagnostic,undefined);
+assert.ok(!unsafePdf.text.includes('PRIVATE-PDF-TEXT'));
+console.log('PDF cause pipeline and privacy PASS');

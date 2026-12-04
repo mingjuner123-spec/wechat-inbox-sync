@@ -641,6 +641,12 @@ function safeError(error, settings = {}) {
     stackFrames: allFrames.slice(0, 16),
     stackFramesOmittedCount: Math.max(0, allFrames.length - 16),
   };
+  // Preserve only existing fixed PDF cause codes, never arbitrary PDF diagnostics.
+  const pdfCodes = new Set(["PDF_PASSWORD_REQUIRED","PDF_INVALID","PDFJS_OPEN_FAILED","PDFJS_LOAD_FAILED","PDFJS_NOT_READY","PDF_SCAN_OCR_REQUIRED"]);
+  if (source.diagnostic && source.diagnostic.kind === 'pdf-extraction'
+    && pdfCodes.has(source.diagnostic.errorCode)) {
+    value.diagnostic = { kind: 'pdf-extraction', errorCode: source.diagnostic.errorCode };
+  }
   const causes = safeErrorCauses(source);
   if (causes.length) value.causes = causes;
   const mediaResolutionDiagnostic = safeMediaResolutionDiagnostic(source, settings);
