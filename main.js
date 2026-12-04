@@ -520,22 +520,17 @@ var require_x_video_download = __commonJS({
 var require_cloud_cost_poll_policy = __commonJS({
   "src/cloud-cost-poll-policy.js"(exports2, module2) {
     "use strict";
-    var crypto2 = require("node:crypto");
     var DAY_MS = 24 * 60 * 60 * 1e3;
     var DELAYS = [6e4, 12e4, 3e5];
-    function getRecoveryInboxSignature2(records) {
-      if (!Array.isArray(records)) return null;
-      try {
-        const hashes = records.map((record) => {
-          if (!record || typeof record !== "object") throw new Error("invalid record");
-          return crypto2.createHash("sha256").update(JSON.stringify(record)).digest("hex");
-        }).sort();
-        return crypto2.createHash("sha256").update(JSON.stringify(hashes)).digest("hex");
-      } catch (_) {
-        return null;
-      }
+    function nextShanghaiMidnight(now) {
+      const offset = 8 * 60 * 60 * 1e3;
+      return (Math.floor((now + offset) / DAY_MS) + 1) * DAY_MS - offset;
     }
-    __name(getRecoveryInboxSignature2, "getRecoveryInboxSignature");
+    __name(nextShanghaiMidnight, "nextShanghaiMidnight");
+    function isQuiescentCloudFailure2(job) {
+      return Boolean(job && ["failed", "needs_action", "cancelled"].includes(job.status) && !(job.status === "failed" && job.retryable === true));
+    }
+    __name(isQuiescentCloudFailure2, "isQuiescentCloudFailure");
     function createCloudCostPollGate2({ clock = Date.now } = {}) {
       const entries = /* @__PURE__ */ new Map();
       return {
@@ -543,7 +538,7 @@ var require_cloud_cost_poll_policy = __commonJS({
           const entry = entries.get(key), now = clock();
           return force || !entry || entry.signature !== signature || now < entry.checkedAt || now >= entry.nextAt;
         },
-        settle(key, { signature = "", quiet = false, observation = "" } = {}) {
+        settle(key, { signature = "", quiet = false, observation = "", cadence = "backoff" } = {}) {
           if (!quiet) {
             entries.delete(key);
             return;
@@ -551,7 +546,8 @@ var require_cloud_cost_poll_policy = __commonJS({
           const previous = entries.get(key), now = clock();
           const step = previous && previous.signature === signature && previous.observation === observation ? Math.min(previous.step + 1, DELAYS.length - 1) : 0;
           if (entries.size >= 1e3 && !entries.has(key)) entries.delete(entries.keys().next().value);
-          entries.set(key, { signature, observation, step, checkedAt: now, nextAt: now + DELAYS[step] });
+          const nextAt = cadence === "daily" ? nextShanghaiMidnight(now) : now + DELAYS[step];
+          entries.set(key, { signature, observation, step, checkedAt: now, nextAt });
         },
         reset(key) {
           entries.delete(key);
@@ -560,7 +556,7 @@ var require_cloud_cost_poll_policy = __commonJS({
     }
     __name(createCloudCostPollGate2, "createCloudCostPollGate");
     function isDormantCloudFailure2(job, now = Date.now()) {
-      if (!job || !["failed", "needs_action", "cancelled"].includes(job.status) || job.status === "failed" && job.retryable === true) return false;
+      if (!isQuiescentCloudFailure2(job)) return false;
       const created = Date.parse(job.createdAt || "");
       return Number.isFinite(created) && now - created > DAY_MS;
     }
@@ -578,7 +574,7 @@ var require_cloud_cost_poll_policy = __commonJS({
       return JSON.stringify(rows.map((row) => [row.recordId, row.status]).sort((a, b) => a[0].localeCompare(b[0])));
     }
     __name(quietFailureObservation2, "quietFailureObservation");
-    module2.exports = { createCloudCostPollGate: createCloudCostPollGate2, isDormantCloudFailure: isDormantCloudFailure2, quietFailureObservation: quietFailureObservation2, getRecoveryInboxSignature: getRecoveryInboxSignature2 };
+    module2.exports = { createCloudCostPollGate: createCloudCostPollGate2, isDormantCloudFailure: isDormantCloudFailure2, quietFailureObservation: quietFailureObservation2, isQuiescentCloudFailure: isQuiescentCloudFailure2, nextShanghaiMidnight };
   }
 });
 
@@ -24720,7 +24716,7 @@ var require_xiaohongshu_operator_redirect = __commonJS({
 
 // src/main.js
 var xVideoDownload = require_x_video_download();
-var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, getRecoveryInboxSignature } = require_cloud_cost_poll_policy();
+var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require_cloud_cost_poll_policy();
 var { articleFailureKind, recoverMediaUpload } = require_operator_recovery();
 var { runOperatorDoubaoTask, parseOperatorDoubaoState } = require_operator_doubao_task();
 var operatorLinuxAsr = require_operator_linux_asr();
@@ -25119,7 +25115,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.40";
+var PLUGIN_RUNTIME_VERSION = "1.4.41";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -42236,7 +42232,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       return { jobs: [], invalidatedJobIds: [], statusSnapshots: /* @__PURE__ */ new Map(), deferred: true };
     }
     const jobs = [], invalidatedJobIds = [], statusSnapshots = /* @__PURE__ */ new Map();
-    let complete = false;
+    let complete = false, validRecoveryRows = true;
     for (let page = 0; page < 5; page += 1) {
       try {
         const receivedAt = Date.now();
@@ -42249,7 +42245,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
           if ((job == null ? void 0 : job.deliveryKey) && (!job.recordSnapshot || isCloudFallbackJobForRecord(job, job.recordSnapshot))) {
             jobs.push(job);
             if (value.statusPollReusable === true) statusSnapshots.set(job.jobId, { job, receivedAt });
-          }
+          } else validRecoveryRows = false;
         }
         const next = String(data.nextCursor || "");
         if (next && next <= cursor) break;
@@ -42265,8 +42261,12 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
     this.cloudCostPollGate.settle(pollKey, {
       signature,
-      quiet: complete && !jobs.length,
-      observation: JSON.stringify([...new Set(invalidatedJobIds)].sort())
+      cadence: "daily",
+      quiet: complete && validRecoveryRows && jobs.every(isQuiescentCloudFailure),
+      observation: JSON.stringify([
+        [...new Set(invalidatedJobIds)].sort(),
+        jobs.map((job) => [job.jobId, job.status, job.retryable]).sort((a, b) => a[0].localeCompare(b[0]))
+      ])
     });
     return { jobs, invalidatedJobIds, statusSnapshots };
   }
@@ -42276,9 +42276,8 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const scope = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const client = String(((_a = this.settings) == null ? void 0 : _a.clientId) || "").trim();
     const hasCurrentWork = allJobs.some((job) => job.bindingFingerprint === scope && job.clientId === client && (!isCloudFallbackJobTerminal(job) || ["succeeded", "no_speech"].includes(job.status)));
-    const recoverySignature = getRecoveryInboxSignature(records);
-    const forceRecovery = recoverySignature === null || hasCurrentWork || Boolean((_c = (_b = this.settings) == null ? void 0 : _b.cloudFallbackSubmissions) == null ? void 0 : _c.length);
-    const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery, signature: recoverySignature || "" }) : {};
+    const forceRecovery = hasCurrentWork || Boolean((_c = (_b = this.settings) == null ? void 0 : _b.cloudFallbackSubmissions) == null ? void 0 : _c.length);
+    const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
     const discovered = discovery.jobs || [];
     const invalidated = new Set(discovery.invalidatedJobIds || []);
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);
@@ -54185,12 +54184,13 @@ ${finalized.markdown}
           return job.bindingFingerprint === getSyncLifecycleBindingFingerprint(bindingToken) && job.clientId === ((_a2 = this.settings) == null ? void 0 : _a2.clientId) && (!isCloudFallbackJobTerminal(job) || ["succeeded", "no_speech"].includes(job.status));
         }).map((job) => job.recordId));
         const signatures = new Map(candidateIds.map((id) => {
-          var _a2;
+          var _a2, _b2;
           return [id, JSON.stringify([
-            ((_a2 = this.getRecentSyncFailures().find((item) => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)) == null ? void 0 : _a2.retryCount) || 0
+            ((_a2 = this.getRecentSyncFailures().find((item) => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)) == null ? void 0 : _a2.retryCount) || 0,
+            ((_b2 = this.getRecentSyncFailures().find((item) => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)) == null ? void 0 : _b2.failedAt) || ""
           ])];
         }));
-        const forceCheck = this.backgroundSyncActive !== true || written.length > 0 || recentFailureEntries.some((item) => normalizeBindCodeInput(item.bindingToken) === bindingToken);
+        const forceCheck = this.backgroundSyncActive !== true;
         const requestedIds = candidateIds.filter((id) => this.cloudCostPollGate.shouldPoll(`${pollKey}:${id}`, {
           signature: signatures.get(id),
           force: forceCheck || activeFailureIds.has(id)
@@ -54214,7 +54214,8 @@ ${finalized.markdown}
             this.cloudCostPollGate.settle(`${pollKey}:${id}`, {
               signature: signatures.get(id),
               observation,
-              quiet: observation !== null
+              quiet: observation !== null,
+              cadence: activeFailureIds.has(id) ? "backoff" : "daily"
             });
           }
         } catch (error) {
