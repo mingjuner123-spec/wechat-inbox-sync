@@ -3,6 +3,12 @@
 // Only existing machine codes are promoted. Never index raw messages, paths,
 // URLs or arbitrary nested data. Categories and business decisions stay intact.
 const FAILURE_DETAILS = Object.freeze({
+  PDF_PASSWORD_REQUIRED: ["PDF 已加密或需要密码，未能读取文本。","请使用无需密码的 PDF 后再试；原始附件保持不变。"],
+  PDF_INVALID: ["PDF 格式不完整或损坏，未能读取文本。","请确认原文件可正常打开，必要时重新导出；无需因此重装转写组件。"],
+  PDFJS_OPEN_FAILED: ["PDF 解析器未能打开这份文件。","请保留任务编号排查解析原因；不能仅据此认定文件损坏。"],
+  PDFJS_LOAD_FAILED: ["PDF 解析器加载失败。","请更新插件并正常重启 Obsidian；仍失败时保留任务编号。"],
+  PDFJS_NOT_READY: ["PDF 解析器尚未就绪。","请正常重启 Obsidian 后再试；仍失败时保留任务编号。"],
+  PDF_SCAN_OCR_REQUIRED: ["PDF 未取得可用文本层，OCR 也未产出可保存的文本。","请在插件设置中检查 OCR 组件状态；组件可用时继续排查识别，不能据此认定未安装。"],
   PLUGIN_UPDATE_REQUIRED: ['当前处理需要更新插件。', '请更新插件后使用正常新任务验证，保留原有绑定与设置。'],
   PLUGIN_VERSION_MISMATCH: ['插件安装版本与正在运行的代码不一致。', '请保存内容并正常重启 Obsidian，再核对插件版本。'],
   PLUGIN_VERSION_UNSUPPORTED: ['当前插件版本不支持本次处理。', '请更新插件后使用正常新任务验证。'],

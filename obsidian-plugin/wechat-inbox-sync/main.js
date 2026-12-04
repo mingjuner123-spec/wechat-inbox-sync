@@ -3526,6 +3526,12 @@ var require_failure_reason_utils = __commonJS({
   "src/failure-reason-utils.js"(exports2, module2) {
     "use strict";
     var FAILURE_DETAILS = Object.freeze({
+      PDF_PASSWORD_REQUIRED: ["PDF 已加密或需要密码，未能读取文本。", "请使用无需密码的 PDF 后再试；原始附件保持不变。"],
+      PDF_INVALID: ["PDF 格式不完整或损坏，未能读取文本。", "请确认原文件可正常打开，必要时重新导出；无需因此重装转写组件。"],
+      PDFJS_OPEN_FAILED: ["PDF 解析器未能打开这份文件。", "请保留任务编号排查解析原因；不能仅据此认定文件损坏。"],
+      PDFJS_LOAD_FAILED: ["PDF 解析器加载失败。", "请更新插件并正常重启 Obsidian；仍失败时保留任务编号。"],
+      PDFJS_NOT_READY: ["PDF 解析器尚未就绪。", "请正常重启 Obsidian 后再试；仍失败时保留任务编号。"],
+      PDF_SCAN_OCR_REQUIRED: ["PDF 未取得可用文本层，OCR 也未产出可保存的文本。", "请在插件设置中检查 OCR 组件状态；组件可用时继续排查识别，不能据此认定未安装。"],
       PLUGIN_UPDATE_REQUIRED: ["当前处理需要更新插件。", "请更新插件后使用正常新任务验证，保留原有绑定与设置。"],
       PLUGIN_VERSION_MISMATCH: ["插件安装版本与正在运行的代码不一致。", "请保存内容并正常重启 Obsidian，再核对插件版本。"],
       PLUGIN_VERSION_UNSUPPORTED: ["当前插件版本不支持本次处理。", "请更新插件后使用正常新任务验证。"],
@@ -5957,6 +5963,10 @@ var require_failure_technical_report = __commonJS({
         stackFrames: allFrames.slice(0, 16),
         stackFramesOmittedCount: Math.max(0, allFrames.length - 16)
       };
+      const pdfCodes = /* @__PURE__ */ new Set(["PDF_PASSWORD_REQUIRED", "PDF_INVALID", "PDFJS_OPEN_FAILED", "PDFJS_LOAD_FAILED", "PDFJS_NOT_READY", "PDF_SCAN_OCR_REQUIRED"]);
+      if (source.diagnostic && source.diagnostic.kind === "pdf-extraction" && pdfCodes.has(source.diagnostic.errorCode)) {
+        value.diagnostic = { kind: "pdf-extraction", errorCode: source.diagnostic.errorCode };
+      }
       const causes = safeErrorCauses(source);
       if (causes.length) value.causes = causes;
       const mediaResolutionDiagnostic = safeMediaResolutionDiagnostic(source, settings);
@@ -25046,7 +25056,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.36";
+var PLUGIN_RUNTIME_VERSION = "1.4.37";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
