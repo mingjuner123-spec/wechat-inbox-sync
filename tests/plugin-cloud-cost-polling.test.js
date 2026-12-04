@@ -20,6 +20,28 @@ test('new retry generation and client identity bypass the previous wait',async()
 test('failed or malformed failure lookup never starts a quiet interval',async()=>{const f=setup();let calls=0;f.p.requestJson=async()=>{calls++;return {success:true,data:{schemaVersion:1,records:[]}}};await f.p.runSyncInboxOnce(false);await f.p.runSyncInboxOnce(false);assert.equal(calls,2);assert.equal(f.p.getRecentSyncFailures().length,1);f.p.requestJson=async()=>{calls++;throw Error('offline')};await f.p.runSyncInboxOnce(false);await f.p.runSyncInboxOnce(false);assert.equal(calls,4)});
 test('pending/unknown remote status is not cached as settled failure',()=>{for(const status of ['processing','pending','synced','unknown'])assert.equal(quietFailureObservation(['r'],{success:true,data:{schemaVersion:1,records:[{recordId:'r',status}]}}),null);assert.equal(quietFailureObservation(['r'],{success:true,data:{schemaVersion:1,records:[{recordId:'foreign',status:'failed'}]}}),null)});
 test('new inbox content bypasses empty recovery backoff',async()=>{const f=setup();await f.p.pollCloudFallbackJobs(binding,[]);await f.p.pollCloudFallbackJobs(binding,[]);assert.equal(f.calls(),1);await f.p.pollCloudFallbackJobs(binding,[{_id:'new-record',type:'text'}]);assert.equal(f.calls(),2)});
+test('unchanged pending content does not force an empty fallback search every minute',async()=>{
+ const f=setup(),records=[{_id:'old-pending',type:'text',content:'synthetic',retryCount:0}];
+ for(let i=0;i<60;i++){f.clock.now=i*60000;const result=await f.p.pollCloudFallbackJobs(binding,records);assert.deepEqual(result.records,records)}
+ assert.equal(f.calls(),14);f.p.backgroundSyncActive=false;await f.p.pollCloudFallbackJobs(binding,records);assert.equal(f.calls(),15);
+});
+test('new generation, changed content and changed metadata wake empty fallback discovery',async()=>{
+ const f=setup(),record={_id:'old-pending',type:'text',content:'synthetic',retryCount:0};
+ await f.p.pollCloudFallbackJobs(binding,[record]);await f.p.pollCloudFallbackJobs(binding,[{...record}]);assert.equal(f.calls(),1);
+ record.retryCount++;await f.p.pollCloudFallbackJobs(binding,[record]);assert.equal(f.calls(),2);
+ record.content='changed synthetic';await f.p.pollCloudFallbackJobs(binding,[record]);assert.equal(f.calls(),3);
+ record.metadata={cloudFallbackJobId:'cfb_new'};await f.p.pollCloudFallbackJobs(binding,[record]);assert.equal(f.calls(),4);
+});
+test('reordering unchanged inbox records does not wake empty recovery',async()=>{
+ const f=setup(),a={_id:'a',type:'text'},b={_id:'b',type:'text'};
+ await f.p.pollCloudFallbackJobs(binding,[a,b]);await f.p.pollCloudFallbackJobs(binding,[b,a]);assert.equal(f.calls(),1);
+ await f.p.pollCloudFallbackJobs(binding,[a]);assert.equal(f.calls(),2,'removal changes the observation');
+});
+test('pending submission still bypasses recovery backoff with unchanged content',async()=>{
+ const f=setup(),records=[{_id:'a',type:'text'}];
+ await f.p.pollCloudFallbackJobs(binding,records);f.p.settings.cloudFallbackSubmissions=[{submissionId:'synthetic'}];
+ await f.p.pollCloudFallbackJobs(binding,records);assert.equal(f.calls(),2);
+});
 test('active cached work still polls recovery and details during an idle interval',async()=>{const f=setup();await f.p.discoverCloudFallbackJobs(binding);let calls=[];const job={jobId:'job-active',recordId:'r',sourceType:'douyin_url',sourceUrl:'https://v.douyin.com/fixture/',status:'queued',bindingFingerprint:getSyncLifecycleBindingFingerprint(binding.token),clientId:f.p.settings.clientId};f.p.settings.cloudFallbackJobs=[job];f.p.persistCloudFallbackJobs=async jobs=>{f.p.settings.cloudFallbackJobs=jobs};f.p.requestJson=async route=>{calls.push(route);return route.endsWith('/recover')?{success:true,data:{jobs:[],nextCursor:''}}:{success:true,data:job}};await f.p.pollCloudFallbackJobs(binding,[]);assert.equal(calls.length,2);assert.ok(calls[0].endsWith('/recover'));assert.ok(calls[1].endsWith('/job-active'))});
 test('incomplete pagination and failed recovery cannot suppress next query',async()=>{const f=setup();let calls=0;f.p.requestJson=async()=>{calls++;return {success:true,data:{jobs:[],nextCursor:'cfb_'+String(calls).padStart(4,'0')}}};await f.p.discoverCloudFallbackJobs(binding);assert.equal(calls,5);await f.p.discoverCloudFallbackJobs(binding);assert.equal(calls,10);f.p.requestJson=async()=>{calls++;throw Error('offline')};await f.p.discoverCloudFallbackJobs(binding);await f.p.discoverCloudFallbackJobs(binding);assert.equal(calls,12)});
 test('24h dormant rule never discards successful undelivered or active task',()=>{const now=Date.now(),createdAt=new Date(now-48*3600000).toISOString();assert.equal(isDormantCloudFailure({status:'failed',createdAt},now),true);for(const status of ['succeeded','no_speech','queued','transcribing','submission_unknown'])assert.equal(isDormantCloudFailure({status,createdAt},now),false);assert.equal(isDormantCloudFailure({status:'failed',retryable:true,createdAt},now),false);assert.equal(isDormantCloudFailure({status:'failed',createdAt:''},now),false)});

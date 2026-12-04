@@ -1,6 +1,20 @@
 'use strict';
+const crypto = require('node:crypto');
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DELAYS = [60000, 120000, 300000];
+
+// Only detects whether an already fetched inbox changed; never authorizes a
+// request or substitutes for delivery evidence. Keep a digest, not content.
+function getRecoveryInboxSignature(records) {
+  if (!Array.isArray(records)) return null;
+  try {
+    const hashes = records.map(record => {
+      if (!record || typeof record !== 'object') throw new Error('invalid record');
+      return crypto.createHash('sha256').update(JSON.stringify(record)).digest('hex');
+    }).sort();
+    return crypto.createHash('sha256').update(JSON.stringify(hashes)).digest('hex');
+  } catch (_) { return null; } // Unknown observations must remain checkable.
+}
 
 // Memory only. Restart, manual sync, new work, scope changes and failed reads
 // all bypass/reset this gate. It never stores or authorizes a success result.
@@ -43,4 +57,4 @@ function quietFailureObservation(recordIds, response, { reconciliationOnly = fal
   }
   return JSON.stringify(rows.map(row => [row.recordId, row.status]).sort((a,b) => a[0].localeCompare(b[0])));
 }
-module.exports = { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation };
+module.exports = { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, getRecoveryInboxSignature };

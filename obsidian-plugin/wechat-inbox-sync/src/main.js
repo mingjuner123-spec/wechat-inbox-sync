@@ -1,5 +1,5 @@
 const xVideoDownload = require('./x-video-download');
-const { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation } = require('./cloud-cost-poll-policy');
+const { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, getRecoveryInboxSignature } = require('./cloud-cost-poll-policy');
 const { articleFailureKind, recoverMediaUpload } = require('./operator-recovery');
 const { runOperatorDoubaoTask, parseOperatorDoubaoState } = require('./operator-doubao-task');
 const operatorLinuxAsr = require('./operator-linux-asr');
@@ -411,7 +411,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.39';
+const PLUGIN_RUNTIME_VERSION = '1.4.40';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -19885,7 +19885,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     return { acknowledged };
   }
 
-  async discoverCloudFallbackJobs(binding, { force = false } = {}) {
+  async discoverCloudFallbackJobs(binding, { force = false, signature = '' } = {}) {
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(this.settings?.clientId || '').trim();
     if (!bindingFingerprint || !clientId) return { jobs: [], invalidatedJobIds: [] };
@@ -19894,7 +19894,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     let cursor = this.cloudFallbackRecoveryCursors.get(key) || '';
     this.cloudCostPollGate ||= createCloudCostPollGate();
     const pollKey = `recovery:${this.settings?.apiBase || ''}:${key}`;
-    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { force: force || this.backgroundSyncActive !== true })) {
+    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: force || this.backgroundSyncActive !== true })) {
       return { jobs: [], invalidatedJobIds: [], statusSnapshots: new Map(), deferred: true };
     }
     const jobs = [], invalidatedJobIds = [], statusSnapshots = new Map();
@@ -19931,6 +19931,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     // backoff. Active jobs, new content, manual sync and incomplete pages still
     // bypass this gate; a changed invalidation set resets the quiet interval.
     this.cloudCostPollGate.settle(pollKey, {
+      signature,
       quiet: complete && !jobs.length,
       observation: JSON.stringify([...new Set(invalidatedJobIds)].sort()),
     });
@@ -19943,10 +19944,13 @@ class WechatObsidianInboxPlugin extends Plugin {
     const client = String(this.settings?.clientId || '').trim();
     const hasCurrentWork = allJobs.some(job => job.bindingFingerprint === scope && job.clientId === client
       && (!isCloudFallbackJobTerminal(job) || ['succeeded', 'no_speech'].includes(job.status)));
-    const forceRecovery = records.length > 0 || hasCurrentWork
+    // Pending rows can be the same old content on every cycle. Only a changed
+    // inbox bypasses a confirmed-empty recovery wait; normal sync still runs.
+    const recoverySignature = getRecoveryInboxSignature(records);
+    const forceRecovery = recoverySignature === null || hasCurrentWork
       || Boolean(this.settings?.cloudFallbackSubmissions?.length);
     const discovery = typeof this.discoverCloudFallbackJobs === 'function'
-      ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
+      ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery, signature: recoverySignature || '' }) : {};
     const discovered = discovery.jobs || [];
     const invalidated = new Set(discovery.invalidatedJobIds || []);
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);

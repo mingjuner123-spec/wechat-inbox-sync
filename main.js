@@ -520,8 +520,22 @@ var require_x_video_download = __commonJS({
 var require_cloud_cost_poll_policy = __commonJS({
   "src/cloud-cost-poll-policy.js"(exports2, module2) {
     "use strict";
+    var crypto2 = require("node:crypto");
     var DAY_MS = 24 * 60 * 60 * 1e3;
     var DELAYS = [6e4, 12e4, 3e5];
+    function getRecoveryInboxSignature2(records) {
+      if (!Array.isArray(records)) return null;
+      try {
+        const hashes = records.map((record) => {
+          if (!record || typeof record !== "object") throw new Error("invalid record");
+          return crypto2.createHash("sha256").update(JSON.stringify(record)).digest("hex");
+        }).sort();
+        return crypto2.createHash("sha256").update(JSON.stringify(hashes)).digest("hex");
+      } catch (_) {
+        return null;
+      }
+    }
+    __name(getRecoveryInboxSignature2, "getRecoveryInboxSignature");
     function createCloudCostPollGate2({ clock = Date.now } = {}) {
       const entries = /* @__PURE__ */ new Map();
       return {
@@ -564,7 +578,7 @@ var require_cloud_cost_poll_policy = __commonJS({
       return JSON.stringify(rows.map((row) => [row.recordId, row.status]).sort((a, b) => a[0].localeCompare(b[0])));
     }
     __name(quietFailureObservation2, "quietFailureObservation");
-    module2.exports = { createCloudCostPollGate: createCloudCostPollGate2, isDormantCloudFailure: isDormantCloudFailure2, quietFailureObservation: quietFailureObservation2 };
+    module2.exports = { createCloudCostPollGate: createCloudCostPollGate2, isDormantCloudFailure: isDormantCloudFailure2, quietFailureObservation: quietFailureObservation2, getRecoveryInboxSignature: getRecoveryInboxSignature2 };
   }
 });
 
@@ -24706,7 +24720,7 @@ var require_xiaohongshu_operator_redirect = __commonJS({
 
 // src/main.js
 var xVideoDownload = require_x_video_download();
-var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation } = require_cloud_cost_poll_policy();
+var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, getRecoveryInboxSignature } = require_cloud_cost_poll_policy();
 var { articleFailureKind, recoverMediaUpload } = require_operator_recovery();
 var { runOperatorDoubaoTask, parseOperatorDoubaoState } = require_operator_doubao_task();
 var operatorLinuxAsr = require_operator_linux_asr();
@@ -25105,7 +25119,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.39";
+var PLUGIN_RUNTIME_VERSION = "1.4.40";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -42208,7 +42222,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
     return { acknowledged };
   }
-  async discoverCloudFallbackJobs(binding, { force = false } = {}) {
+  async discoverCloudFallbackJobs(binding, { force = false, signature = "" } = {}) {
     var _a, _b;
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(((_a = this.settings) == null ? void 0 : _a.clientId) || "").trim();
@@ -42218,7 +42232,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     let cursor = this.cloudFallbackRecoveryCursors.get(key) || "";
     this.cloudCostPollGate ||= createCloudCostPollGate();
     const pollKey = `recovery:${((_b = this.settings) == null ? void 0 : _b.apiBase) || ""}:${key}`;
-    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { force: force || this.backgroundSyncActive !== true })) {
+    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: force || this.backgroundSyncActive !== true })) {
       return { jobs: [], invalidatedJobIds: [], statusSnapshots: /* @__PURE__ */ new Map(), deferred: true };
     }
     const jobs = [], invalidatedJobIds = [], statusSnapshots = /* @__PURE__ */ new Map();
@@ -42250,6 +42264,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       }
     }
     this.cloudCostPollGate.settle(pollKey, {
+      signature,
       quiet: complete && !jobs.length,
       observation: JSON.stringify([...new Set(invalidatedJobIds)].sort())
     });
@@ -42261,8 +42276,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const scope = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const client = String(((_a = this.settings) == null ? void 0 : _a.clientId) || "").trim();
     const hasCurrentWork = allJobs.some((job) => job.bindingFingerprint === scope && job.clientId === client && (!isCloudFallbackJobTerminal(job) || ["succeeded", "no_speech"].includes(job.status)));
-    const forceRecovery = records.length > 0 || hasCurrentWork || Boolean((_c = (_b = this.settings) == null ? void 0 : _b.cloudFallbackSubmissions) == null ? void 0 : _c.length);
-    const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
+    const recoverySignature = getRecoveryInboxSignature(records);
+    const forceRecovery = recoverySignature === null || hasCurrentWork || Boolean((_c = (_b = this.settings) == null ? void 0 : _b.cloudFallbackSubmissions) == null ? void 0 : _c.length);
+    const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery, signature: recoverySignature || "" }) : {};
     const discovered = discovery.jobs || [];
     const invalidated = new Set(discovery.invalidatedJobIds || []);
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);
