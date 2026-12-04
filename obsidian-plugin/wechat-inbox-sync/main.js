@@ -24670,14 +24670,16 @@ var require_xiaohongshu_operator_redirect = __commonJS({
       }
     }
     __name(noteUrl, "noteUrl");
-    function createOperatorNoteRedirectPolicy(source, { trustedTransport, trustedCookie }) {
+    function createOperatorNoteRedirectPolicy(source, { trustedTransport, trustedCookie, noteId }) {
       let identity = trustedCookie(source) ? noteUrl(source) : null;
       const regional = /* @__PURE__ */ new Set();
       function allow(next, previous) {
         const from = noteUrl(previous), to = noteUrl(next);
         if (!identity && from && trustedCookie(previous)) identity = from;
         if (trustedTransport(next)) {
-          if (to && identity && to.id !== identity.id) return false;
+          const officialId = trustedCookie(next) ? String(noteId(next) || "").toLowerCase() : "";
+          if (identity && officialId && officialId !== identity.id) return false;
+          if (regional.size && (!to || !trustedCookie(next) || to.id !== identity.id)) return false;
           if (to && trustedCookie(next) && !identity) identity = to;
           return true;
         }
@@ -24690,10 +24692,10 @@ var require_xiaohongshu_operator_redirect = __commonJS({
       function identityUrl(value) {
         const parsed = noteUrl(value);
         if (parsed && regional.has(parsed.url.href) && identity && parsed.id === identity.id) return identity.url.href;
-        return trustedTransport(value) ? value : "";
+        return trustedTransport(value) ? identity ? identity.url.href : value : "";
       }
       __name(identityUrl, "identityUrl");
-      return { allow, identityUrl, isRegional: /* @__PURE__ */ __name((value) => regional.has(String(value)), "isRegional") };
+      return { allow, identityUrl, isRegional: /* @__PURE__ */ __name((value) => regional.has(String(value)), "isRegional"), regionalSeen: /* @__PURE__ */ __name(() => regional.size > 0, "regionalSeen") };
     }
     __name(createOperatorNoteRedirectPolicy, "createOperatorNoteRedirectPolicy");
     module2.exports = { createOperatorNoteRedirectPolicy };
@@ -46175,7 +46177,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     throwIfAborted(signal);
     const policy = require_xiaohongshu_operator_redirect().createOperatorNoteRedirectPolicy(pageUrl, {
       trustedTransport: isTrustedXiaohongshuTransportUrl,
-      trustedCookie: isTrustedXiaohongshuCookieUrl
+      trustedCookie: isTrustedXiaohongshuCookieUrl,
+      noteId: getXiaohongshuTargetNoteId
     });
     let html = "";
     let finalUrl = pageUrl;
@@ -46188,7 +46191,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       finalUrl = String(response && response.url || pageUrl).trim();
     } catch (error) {
       if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
-      if (error && error.code === "WEBPAGE_REDIRECT_BLOCKED") throw error;
+      if (policy.regionalSeen() || error && error.code === "WEBPAGE_REDIRECT_BLOCKED") throw error;
       html = "";
     }
     const identityUrl = policy.identityUrl(finalUrl);
@@ -46204,7 +46207,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error;
     }
     let extracted = html && isTrustedXiaohongshuCookieUrl(identityUrl) ? extractXiaohongshuMarkdownFromHtml(html, identityUrl, "", { includeComments: false }) : null;
-    if ((!extracted || extracted.xiaohongshuPrimaryNoteMatched !== true) && !policy.isRegional(finalUrl) && typeof this.renderXiaohongshuPage === "function") {
+    if ((!extracted || extracted.xiaohongshuPrimaryNoteMatched !== true) && !policy.regionalSeen() && typeof this.renderXiaohongshuPage === "function") {
       throwIfAborted(signal);
       try {
         const page = await this.renderXiaohongshuPage(finalUrl, {

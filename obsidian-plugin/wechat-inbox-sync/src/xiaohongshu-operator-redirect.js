@@ -11,14 +11,18 @@ function noteUrl(value) {
   } catch (_) { return null; }
 }
 
-function createOperatorNoteRedirectPolicy(source, { trustedTransport, trustedCookie }) {
+function createOperatorNoteRedirectPolicy(source, { trustedTransport, trustedCookie, noteId }) {
   let identity = trustedCookie(source) ? noteUrl(source) : null;
   const regional = new Set();
   function allow(next, previous) {
     const from = noteUrl(previous), to = noteUrl(next);
     if (!identity && from && trustedCookie(previous)) identity = from;
     if (trustedTransport(next)) {
-      if (to && identity && to.id !== identity.id) return false;
+      const officialId = trustedCookie(next) ? String(noteId(next) || '').toLowerCase() : '';
+      if (identity && officialId && officialId !== identity.id) return false;
+      // Once the region surface was entered, do not restart identity discovery
+      // through a shortlink, login page, query alias or another note.
+      if (regional.size && (!to || !trustedCookie(next) || to.id !== identity.id)) return false;
       if (to && trustedCookie(next) && !identity) identity = to;
       return true;
     }
@@ -30,8 +34,8 @@ function createOperatorNoteRedirectPolicy(source, { trustedTransport, trustedCoo
   function identityUrl(value) {
     const parsed = noteUrl(value);
     if (parsed && regional.has(parsed.url.href) && identity && parsed.id === identity.id) return identity.url.href;
-    return trustedTransport(value) ? value : '';
+    return trustedTransport(value) ? (identity ? identity.url.href : value) : '';
   }
-  return { allow, identityUrl, isRegional: value => regional.has(String(value)) };
+  return { allow, identityUrl, isRegional: value => regional.has(String(value)), regionalSeen: () => regional.size > 0 };
 }
 module.exports = { createOperatorNoteRedirectPolicy };

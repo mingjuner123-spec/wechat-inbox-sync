@@ -24088,6 +24088,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     const policy = require('./xiaohongshu-operator-redirect').createOperatorNoteRedirectPolicy(pageUrl, {
       trustedTransport: isTrustedXiaohongshuTransportUrl,
       trustedCookie: isTrustedXiaohongshuCookieUrl,
+      noteId: getXiaohongshuTargetNoteId,
     });
     let html = '';
     let finalUrl = pageUrl;
@@ -24102,7 +24103,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       if (isAbortError(error) || signal?.aborted) throw createAbortError();
       // A logged-in hidden browser on this node is the next best attempt; a
       // node without one reports the transport failure below.
-      if (error && error.code === 'WEBPAGE_REDIRECT_BLOCKED') throw error;
+      if (policy.regionalSeen() || error && error.code === 'WEBPAGE_REDIRECT_BLOCKED') throw error;
       html = '';
     }
     const identityUrl = policy.identityUrl(finalUrl);
@@ -24121,7 +24122,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       ? extractXiaohongshuMarkdownFromHtml(html, identityUrl, '', { includeComments: false })
       : null;
     if ((!extracted || extracted.xiaohongshuPrimaryNoteMatched !== true)
-      && !policy.isRegional(finalUrl)
+      && !policy.regionalSeen()
       && typeof this.renderXiaohongshuPage === 'function') {
       throwIfAborted(signal);
       try {
