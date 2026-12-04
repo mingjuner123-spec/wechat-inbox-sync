@@ -90,6 +90,7 @@ const expectedModules = [
   'xiaohongshu-diagnostic-utils',
   'xiaohongshu-markdown-utils',
   'xiaohongshu-runtime-snapshot',
+  'xiaohongshu-operator-redirect',
 ].sort();
 
 const source = fs.readFileSync(sourcePath, 'utf8');

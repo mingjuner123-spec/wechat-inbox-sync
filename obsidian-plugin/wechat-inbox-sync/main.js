@@ -24655,6 +24655,53 @@ var require_transcription_note_title_utils = __commonJS({
   }
 });
 
+// src/xiaohongshu-operator-redirect.js
+var require_xiaohongshu_operator_redirect = __commonJS({
+  "src/xiaohongshu-operator-redirect.js"(exports2, module2) {
+    "use strict";
+    function noteUrl(value) {
+      try {
+        const u = new URL(value);
+        if (u.protocol !== "https:" || u.username || u.password || u.port && u.port !== "443") return null;
+        const match = u.pathname.match(/^\/(?:explore|discovery\/item)\/([a-f0-9]{24})\/?$/i);
+        return match ? { url: u, id: match[1].toLowerCase() } : null;
+      } catch (_) {
+        return null;
+      }
+    }
+    __name(noteUrl, "noteUrl");
+    function createOperatorNoteRedirectPolicy(source, { trustedTransport, trustedCookie, noteId }) {
+      let identity = trustedCookie(source) ? noteUrl(source) : null;
+      const regional = /* @__PURE__ */ new Set();
+      function allow(next, previous) {
+        const from = noteUrl(previous), to = noteUrl(next);
+        if (!identity && from && trustedCookie(previous)) identity = from;
+        if (trustedTransport(next)) {
+          const officialId = trustedCookie(next) ? String(noteId(next) || "").toLowerCase() : "";
+          if (identity && officialId && officialId !== identity.id) return false;
+          if (regional.size && (!to || !trustedCookie(next) || to.id !== identity.id)) return false;
+          if (to && trustedCookie(next) && !identity) identity = to;
+          return true;
+        }
+        if (!to || to.url.hostname !== "www.rednote.com" || !identity || to.id !== identity.id) return false;
+        if (!from || from.id !== identity.id || !(trustedCookie(previous) || regional.has(from.url.href))) return false;
+        regional.add(to.url.href);
+        return true;
+      }
+      __name(allow, "allow");
+      function identityUrl(value) {
+        const parsed = noteUrl(value);
+        if (parsed && regional.has(parsed.url.href) && identity && parsed.id === identity.id) return identity.url.href;
+        return trustedTransport(value) ? identity ? identity.url.href : value : "";
+      }
+      __name(identityUrl, "identityUrl");
+      return { allow, identityUrl, isRegional: /* @__PURE__ */ __name((value) => regional.has(String(value)), "isRegional"), regionalSeen: /* @__PURE__ */ __name(() => regional.size > 0, "regionalSeen") };
+    }
+    __name(createOperatorNoteRedirectPolicy, "createOperatorNoteRedirectPolicy");
+    module2.exports = { createOperatorNoteRedirectPolicy };
+  }
+});
+
 // src/main.js
 var xVideoDownload = require_x_video_download();
 var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation } = require_cloud_cost_poll_policy();
@@ -25056,7 +25103,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.37";
+var PLUGIN_RUNTIME_VERSION = "1.4.38";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -46128,21 +46175,27 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error;
     }
     throwIfAborted(signal);
+    const policy = require_xiaohongshu_operator_redirect().createOperatorNoteRedirectPolicy(pageUrl, {
+      trustedTransport: isTrustedXiaohongshuTransportUrl,
+      trustedCookie: isTrustedXiaohongshuCookieUrl,
+      noteId: getXiaohongshuTargetNoteId
+    });
     let html = "";
     let finalUrl = pageUrl;
     try {
       const response = await requestPublicWebpageText(pageUrl, {
         headers: getXiaohongshuDocumentRequestHeaders(pageUrl),
-        allowedRedirectUrl: /* @__PURE__ */ __name((redirectUrl) => isTrustedXiaohongshuTransportUrl(redirectUrl), "allowedRedirectUrl")
+        allowedRedirectUrl: policy.allow
       });
       html = String(response && response.text || "");
       finalUrl = String(response && response.url || pageUrl).trim();
     } catch (error) {
       if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
-      if (error && error.code === "WEBPAGE_REDIRECT_BLOCKED") throw error;
+      if (policy.regionalSeen() || error && error.code === "WEBPAGE_REDIRECT_BLOCKED") throw error;
       html = "";
     }
-    if (!isTrustedXiaohongshuTransportUrl(finalUrl)) {
+    const identityUrl = policy.identityUrl(finalUrl);
+    if (!identityUrl) {
       const error = new Error("小红书抓取的最终地址无法确认为官方 HTTPS 内容页");
       error.code = "OPERATOR_XIAOHONGSHU_SOURCE_INVALID";
       throw error;
@@ -46153,8 +46206,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       error.linkExpired = true;
       throw error;
     }
-    let extracted = html && isTrustedXiaohongshuCookieUrl(finalUrl) ? extractXiaohongshuMarkdownFromHtml(html, finalUrl, "", { includeComments: false }) : null;
-    if ((!extracted || extracted.xiaohongshuPrimaryNoteMatched !== true) && typeof this.renderXiaohongshuPage === "function") {
+    let extracted = html && isTrustedXiaohongshuCookieUrl(identityUrl) ? extractXiaohongshuMarkdownFromHtml(html, identityUrl, "", { includeComments: false }) : null;
+    if ((!extracted || extracted.xiaohongshuPrimaryNoteMatched !== true) && !policy.regionalSeen() && typeof this.renderXiaohongshuPage === "function") {
       throwIfAborted(signal);
       try {
         const page = await this.renderXiaohongshuPage(finalUrl, {
