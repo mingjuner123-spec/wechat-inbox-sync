@@ -421,7 +421,37 @@ async function testTimeoutAndEmptyResponses() {
   assert.ok(!/VPN|代理|规则模式/.test(api412Hint));
 }
 
+
+async function testHtmlJsonGetterAndOperatorDiagnostic() {
+  const plugin = createPlugin();
+  let nodeCalls = 0;
+  plugin.requestBilibiliResourceViaNode = async () => { nodeCalls++; throw Error('must not repeat a successful HTML response'); };
+  requestUrlMock = async () => ({ status: 200, text: '<html>ordinary page</html>', get json() { throw new SyntaxError('HTML is not JSON'); } });
+  const trace = { platform: 'bilibili', stages: [] };
+  const response = await plugin.requestBilibiliResource('https://www.bilibili.com/video/BV1234567890', 'page-fetch', trace);
+  assert.strictEqual(response.status, 200);
+  assert.strictEqual(trace.stages[0].ok, true);
+  assert.strictEqual(nodeCalls, 0);
+  await assert.rejects(plugin.requestBilibiliResource('https://api.bilibili.com/x/web-interface/view?bvid=BV1234567890', 'view-api', trace), e => e.name === 'SyntaxError');
+  assert.strictEqual(trace.stages.at(-1).ok,false);
+  requestUrlMock = async () => ({ status: 403, text: '<html>denied</html>', get json() { throw new SyntaxError('not JSON'); } });
+  await assert.rejects(plugin.requestBilibiliResource('https://www.bilibili.com/video/BV1234567890', 'page-fetch', trace), e => e.status === 403);
+  plugin.hydrateBilibiliTranscript = async () => ({ mediaUrls: ['https://media.invalid/test'], mediaResolutionDiagnostic: { platform: 'bilibili', stages: [{ stage: 'view-api', transport: 'node-http', ok: false, error: { status: 412 } }], mediaCandidateCount: 1 } });
+  plugin.downloadMediaToTempFile = async () => { throw Object.assign(Error('secret URL or credential must not survive'), { status: 403 }); };
+  let failure;
+  try { await plugin.acquireOperatorNativePlatformContent('bilibili','https://www.bilibili.com/video/BV1234567890'); } catch(e) { failure=e; }
+  assert.ok(failure);
+  const safe = require('../obsidian-plugin/wechat-inbox-sync/src/operator-media-node').redactError(failure);
+  assert.strictEqual(safe.mediaResolutionDiagnostic.platform,'bilibili');
+  assert.strictEqual(safe.mediaResolutionDiagnostic.stages.at(-1).error.status,403);
+  assert.ok(!JSON.stringify(safe).includes('secret'));
+  assert.ok(!JSON.stringify(safe).includes('media.invalid'));
+  plugin.downloadMediaToTempFile = async () => { throw Object.assign(Error('cancelled'), {name:'AbortError'}); };
+  await assert.rejects(plugin.acquireOperatorNativePlatformContent('bilibili','https://www.bilibili.com/video/BV1234567890'),e=>e.name==='AbortError');
+}
+
 async function run() {
+  await testHtmlJsonGetterAndOperatorDiagnostic();
   testBilibiliHelpers();
   await testPage412FallsThroughAndRefreshesExpiredMedia();
   await testFailedPlayerSubtitleFallsBackToPageSubtitleOnce();

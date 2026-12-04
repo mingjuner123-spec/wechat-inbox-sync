@@ -35,6 +35,7 @@ const FAILURE_DETAILS = Object.freeze({
   DOUYIN_LOGIN_REQUIRED: ['抖音登录校验未通过。', '请在插件设置中确认抖音登录状态后重试；已登录仍失败时，保留任务编号排查登录校验连接。'],
   OPERATOR_WECHAT_ARTICLE_EMPTY: ['云端节点未取得公众号正文。', '请确认原文可打开，保留任务编号；无需重装本地组件。'],
   OPERATOR_WECHAT_ARTICLE_CAPTCHA: ['公众号要求云端节点完成访问验证。', '我们需要处理节点访问验证，请保留任务编号；无需调整你的本地组件。'],
+  CHANNELS_RESOLVE_NO_MEDIA: ['视频号解析服务未提供可用的视频地址，尚未开始转写。', '请保留任务编号，由我们排查视频号解析；无需重装本地组件或重复付费。'],
   OPERATOR_MEDIA_ACQUIRE_EMPTY: ['云端节点未提取到可用音频。', '请确认原内容可打开，保留任务编号排查云端提取。'],
   OPERATOR_MEDIA_RESOLUTION_EMPTY: ['云端节点未取得可下载的媒体。', '请保留任务编号排查云端提取，无需重装本地组件。'],
   CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED: ['云端节点上传音频未在有效时间内完成。', '请保留任务编号排查节点上传连接，无需重装本地组件。'],
@@ -62,7 +63,7 @@ const FAILURE_DETAILS = Object.freeze({
   CLOUD_FALLBACK_DISPATCH_RETIRED: ['这条云端任务由旧版本创建，已无法继续处理。', '请重新提交这条内容。'],
 });
 const DETAIL_CODES = new Set(Object.keys(FAILURE_DETAILS));
-const TERMINAL_FALLBACK_CODES = new Set(['CLOUD_FALLBACK_EXPIRED', 'CLOUD_FALLBACK_DISPATCH_RETIRED']);
+const TERMINAL_FALLBACK_CODES = new Set(['CHANNELS_RESOLVE_NO_MEDIA', 'CLOUD_FALLBACK_EXPIRED', 'CLOUD_FALLBACK_DISPATCH_RETIRED']);
 const VERSION_CODES = new Set(['PLUGIN_UPDATE_REQUIRED', 'PLUGIN_VERSION_MISMATCH', 'PLUGIN_VERSION_UNSUPPORTED']);
 const codeOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};

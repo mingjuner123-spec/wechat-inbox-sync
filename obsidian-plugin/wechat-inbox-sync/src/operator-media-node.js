@@ -1,6 +1,7 @@
 const xArticle = require('./x-article');
 'use strict';
 const { reconcileOperatorDoubaoTasks } = require('./operator-doubao-task');
+const bilibiliDiagnostic = require('./bilibili-diagnostic-utils');
 const { sanitizeArticleTransportDiagnostic } = require('./article-transport-diagnostic');
 
 const fs = require('fs');
@@ -92,7 +93,7 @@ function redactError(error) {
           mediaCount: safeInteger(item.mediaCount) === null ? 0 : Math.min(safeInteger(item.mediaCount), 20),
         })),
     }
-    : null;
+    : bilibiliDiagnostic.sanitize(sourceDiagnostic);
   return {
     code,
     ...(['body_empty', 'captcha', 'unavailable', 'timeout', 'request_failed'].includes(error && error.nodeFailure) ? { nodeFailure: error.nodeFailure } : {}),

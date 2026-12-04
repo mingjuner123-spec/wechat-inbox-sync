@@ -3558,6 +3558,7 @@ var require_failure_reason_utils = __commonJS({
       DOUYIN_LOGIN_REQUIRED: ["抖音登录校验未通过。", "请在插件设置中确认抖音登录状态后重试；已登录仍失败时，保留任务编号排查登录校验连接。"],
       OPERATOR_WECHAT_ARTICLE_EMPTY: ["云端节点未取得公众号正文。", "请确认原文可打开，保留任务编号；无需重装本地组件。"],
       OPERATOR_WECHAT_ARTICLE_CAPTCHA: ["公众号要求云端节点完成访问验证。", "我们需要处理节点访问验证，请保留任务编号；无需调整你的本地组件。"],
+      CHANNELS_RESOLVE_NO_MEDIA: ["视频号解析服务未提供可用的视频地址，尚未开始转写。", "请保留任务编号，由我们排查视频号解析；无需重装本地组件或重复付费。"],
       OPERATOR_MEDIA_ACQUIRE_EMPTY: ["云端节点未提取到可用音频。", "请确认原内容可打开，保留任务编号排查云端提取。"],
       OPERATOR_MEDIA_RESOLUTION_EMPTY: ["云端节点未取得可下载的媒体。", "请保留任务编号排查云端提取，无需重装本地组件。"],
       CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED: ["云端节点上传音频未在有效时间内完成。", "请保留任务编号排查节点上传连接，无需重装本地组件。"],
@@ -3585,7 +3586,7 @@ var require_failure_reason_utils = __commonJS({
       CLOUD_FALLBACK_DISPATCH_RETIRED: ["这条云端任务由旧版本创建，已无法继续处理。", "请重新提交这条内容。"]
     });
     var DETAIL_CODES = new Set(Object.keys(FAILURE_DETAILS));
-    var TERMINAL_FALLBACK_CODES = /* @__PURE__ */ new Set(["CLOUD_FALLBACK_EXPIRED", "CLOUD_FALLBACK_DISPATCH_RETIRED"]);
+    var TERMINAL_FALLBACK_CODES = /* @__PURE__ */ new Set(["CHANNELS_RESOLVE_NO_MEDIA", "CLOUD_FALLBACK_EXPIRED", "CLOUD_FALLBACK_DISPATCH_RETIRED"]);
     var VERSION_CODES = /* @__PURE__ */ new Set(["PLUGIN_UPDATE_REQUIRED", "PLUGIN_VERSION_MISMATCH", "PLUGIN_VERSION_UNSUPPORTED"]);
     var codeOf = /* @__PURE__ */ __name((value) => typeof value === "string" ? value.trim().toUpperCase() : "", "codeOf");
     var object = /* @__PURE__ */ __name((value) => value && typeof value === "object" && !Array.isArray(value) ? value : {}, "object");
@@ -5265,7 +5266,7 @@ var require_fallback_decision = __commonJS({
     ]);
     var GATE_STAGES = /* @__PURE__ */ new Set(["eligibility", "source", "compatibility", "submission"]);
     function sanitizeFallbackDecision2(value) {
-      const terminalCodes = /* @__PURE__ */ new Set(["OPERATOR_WECHAT_ARTICLE_EMPTY", "OPERATOR_WECHAT_ARTICLE_CAPTCHA", "OPERATOR_MEDIA_ACQUIRE_EMPTY", "OPERATOR_MEDIA_RESOLUTION_EMPTY", "CLOUD_MEDIA_UPLOAD_TIMEOUT", "CLOUD_MEDIA_UPLOAD_FAILED", "CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED", "OPERATOR_DOUBAO_ACCESS_DENIED", "OPERATOR_ASR_EMPTY", "OPERATOR_NODE_FAILED", "CLOUD_FALLBACK_EXPIRED", "CLOUD_FALLBACK_DISPATCH_RETIRED"]);
+      const terminalCodes = /* @__PURE__ */ new Set(["CHANNELS_RESOLVE_NO_MEDIA", "OPERATOR_WECHAT_ARTICLE_EMPTY", "OPERATOR_WECHAT_ARTICLE_CAPTCHA", "OPERATOR_MEDIA_ACQUIRE_EMPTY", "OPERATOR_MEDIA_RESOLUTION_EMPTY", "CLOUD_MEDIA_UPLOAD_TIMEOUT", "CLOUD_MEDIA_UPLOAD_FAILED", "CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED", "OPERATOR_DOUBAO_ACCESS_DENIED", "OPERATOR_ASR_EMPTY", "OPERATOR_NODE_FAILED", "CLOUD_FALLBACK_EXPIRED", "CLOUD_FALLBACK_DISPATCH_RETIRED"]);
       if (value && value.status === "failed" && terminalCodes.has(value.code)) {
         return { status: "failed", code: value.code, stage: ["acquiring", "upload", "transcribing"].includes(value.stage) ? value.stage : "unknown" };
       }
@@ -16757,6 +16758,7 @@ var require_operator_media_node = __commonJS({
   "src/operator-media-node.js"(exports2, module2) {
     var xArticle2 = require_x_article();
     var { reconcileOperatorDoubaoTasks } = require_operator_doubao_task();
+    var bilibiliDiagnostic2 = require_bilibili_diagnostic_utils();
     var { sanitizeArticleTransportDiagnostic } = require_article_transport_diagnostic();
     var fs2 = require("fs");
     var http2 = require("http");
@@ -16829,7 +16831,7 @@ var require_operator_media_node = __commonJS({
           ok: item.ok === true,
           mediaCount: safeInteger(item.mediaCount) === null ? 0 : Math.min(safeInteger(item.mediaCount), 20)
         }))
-      } : null;
+      } : bilibiliDiagnostic2.sanitize(sourceDiagnostic);
       return {
         code,
         ...["body_empty", "captcha", "unavailable", "timeout", "request_failed"].includes(error && error.nodeFailure) ? { nodeFailure: error.nodeFailure } : {},
@@ -25103,7 +25105,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.38";
+var PLUGIN_RUNTIME_VERSION = "1.4.39";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -32037,7 +32039,13 @@ function createBilibiliHttpError(stage, response = {}, apiCode = 0) {
 __name(createBilibiliHttpError, "createBilibiliHttpError");
 function getBilibiliResponseFailure(response = {}, stage = "") {
   const status = Number(response && response.status) || 0;
-  const payload = response && (response.json || tryParseJson(response.text || ""));
+  let payload = null;
+  try {
+    payload = response && response.json;
+  } catch (error) {
+    if (!(status && (status < 200 || status >= 300)) && (stage !== "page-fetch" || (error == null ? void 0 : error.name) !== "SyntaxError")) throw error;
+  }
+  if (!payload) payload = tryParseJson(response && response.text || "");
   const apiCode = Number(payload && payload.code);
   if (status && (status < 200 || status >= 300)) {
     return createBilibiliHttpError(stage, response, apiCode);
@@ -46309,17 +46317,20 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     extractor.buildTranscriptRecordFromMedia = async (_record, media2) => media2;
     const media = await extractor[method]({ _id: "", type: "webpage", content: sourceUrl, metadata: { url: sourceUrl } }, sourceUrl, null, "", { signal });
     if (String(media.subtitleText || "").trim()) return { transcription: media.subtitleText };
+    const diagnostic = platform === "bilibili" ? bilibiliDiagnostic.sanitize(media.mediaResolutionDiagnostic) : null;
     const urls = [...new Set([media.mediaUrl, ...media.mediaUrls || []].filter(Boolean))].slice(0, 5);
     for (const url of urls) {
       throwIfAborted(signal);
       try {
         return { tempPath: await this.downloadMediaToTempFile(url, { signal, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES, referer: sourceUrl }) };
       } catch (error2) {
-        if ((error2 == null ? void 0 : error2.name) === "AbortError") throw error2;
+        if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
+        if (diagnostic) appendBilibiliDiagnosticStage(diagnostic, { stage: "media-download", transport: "node-http", url, ok: false, error: error2 });
       }
     }
-    const error = new Error("运营节点原生提取未取得可用音频");
+    const error = new Error(platform === "bilibili" ? bilibiliDiagnostic.summary(diagnostic) : "运营节点原生提取未取得可用音频");
     error.code = "OPERATOR_MEDIA_ACQUIRE_EMPTY";
+    if (diagnostic) error.mediaResolutionDiagnostic = bilibiliDiagnostic.sanitize(diagnostic);
     throw error;
   }
   async uploadWorkerMediaForJob(inputPath, job, {
