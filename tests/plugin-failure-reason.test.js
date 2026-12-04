@@ -51,6 +51,12 @@ assert.equal(reportedFailureDetail({ technicalReport: { ...report, text: '{broke
 assert.equal(reportedFailureDetail({ outcome: 'succeeded', technicalReport: report }), '');
 assert.equal(reportedFailureDetail({ technicalReport: { ...report, text: ' '.repeat(128*1024+1) } }), '');
 assert.equal(reportedFailureDetail({ technicalReport: { ...report, text: JSON.stringify({ schemaVersion: 1, kind: 'sync_failure', previous: { failure: { code: 'PRO_REQUIRED' } } }) } }), '');
+
+const channels = { code: 'CLOUD_FALLBACK_FAILED', diagnostic: { cloudFallback: { status: 'failed', code: 'CHANNELS_RESOLVE_NO_MEDIA', stage:'acquiring' } } };
+assert.equal(selectFailureDetail(channels), 'CHANNELS_RESOLVE_NO_MEDIA');
+assert.match(failureMessage(channels), /尚未开始转写/);
+assert.equal(require('../obsidian-plugin/wechat-inbox-sync/src/fallback-decision').sanitizeFallbackDecision(channels.diagnostic.cloudFallback).code,'CHANNELS_RESOLVE_NO_MEDIA');
+assert.equal(queue(channels).errorCode,'CHANNELS_RESOLVE_NO_MEDIA');
 console.log('failure reason: nested code, built bundle hook, reporter, privacy, cloud/local separation and legacy report passed');
 
 // Observed transport and legacy static messages stay specific without inferring a root cause.

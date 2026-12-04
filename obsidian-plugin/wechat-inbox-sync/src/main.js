@@ -8688,7 +8688,14 @@ function createBilibiliHttpError(stage, response = {}, apiCode = 0) {
 
 function getBilibiliResponseFailure(response = {}, stage = '') {
   const status = Number(response && response.status) || 0;
-  const payload = response && (response.json || tryParseJson(response.text || ''));
+  // Obsidian exposes json as a getter. Reading it for a successful HTML
+  // page throws SyntaxError before the independent page fallback can run.
+  let payload = null;
+  try { payload = response && response.json; } catch (error) {
+    if (!(status && (status < 200 || status >= 300))
+      && (stage !== 'page-fetch' || error?.name !== 'SyntaxError')) throw error;
+  }
+  if (!payload) payload = tryParseJson(response && response.text || '');
   const apiCode = Number(payload && payload.code);
   if (status && (status < 200 || status >= 300)) {
     return createBilibiliHttpError(stage, response, apiCode);
@@ -24237,12 +24244,19 @@ class WechatObsidianInboxPlugin extends Plugin {
     extractor.buildTranscriptRecordFromMedia = async (_record, media) => media;
     const media = await extractor[method]({ _id: '', type: 'webpage', content: sourceUrl, metadata: { url: sourceUrl } }, sourceUrl, null, '', { signal });
     if (String(media.subtitleText || '').trim()) return { transcription: media.subtitleText };
+    const diagnostic = platform === 'bilibili' ? bilibiliDiagnostic.sanitize(media.mediaResolutionDiagnostic) : null;
     const urls = [...new Set([media.mediaUrl, ...(media.mediaUrls || [])].filter(Boolean))].slice(0, 5);
     for (const url of urls) {
       throwIfAborted(signal);
-      try { return { tempPath: await this.downloadMediaToTempFile(url, { signal, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES, referer: sourceUrl }) }; } catch (error) { if (error?.name === 'AbortError') throw error; }
+      try { return { tempPath: await this.downloadMediaToTempFile(url, { signal, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES, referer: sourceUrl }) };  } catch (error) {
+        if (isAbortError(error) || signal && signal.aborted) throw createAbortError();
+        if (diagnostic) appendBilibiliDiagnosticStage(diagnostic, { stage: 'media-download', transport: 'node-http', url, ok: false, error });
+      }
     }
-    const error = new Error('运营节点原生提取未取得可用音频'); error.code = 'OPERATOR_MEDIA_ACQUIRE_EMPTY'; throw error;
+    const error = new Error(platform === 'bilibili' ? bilibiliDiagnostic.summary(diagnostic) : '运营节点原生提取未取得可用音频');
+    error.code = 'OPERATOR_MEDIA_ACQUIRE_EMPTY';
+    if (diagnostic) error.mediaResolutionDiagnostic = bilibiliDiagnostic.sanitize(diagnostic);
+    throw error;
   }
 
   async uploadWorkerMediaForJob(inputPath, job, {
