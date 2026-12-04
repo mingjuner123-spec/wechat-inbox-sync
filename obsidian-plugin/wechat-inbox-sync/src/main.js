@@ -1,5 +1,5 @@
 const xVideoDownload = require('./x-video-download');
-const { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, getRecoveryInboxSignature } = require('./cloud-cost-poll-policy');
+const { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require('./cloud-cost-poll-policy');
 const { articleFailureKind, recoverMediaUpload } = require('./operator-recovery');
 const { runOperatorDoubaoTask, parseOperatorDoubaoState } = require('./operator-doubao-task');
 const operatorLinuxAsr = require('./operator-linux-asr');
@@ -411,7 +411,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.40';
+const PLUGIN_RUNTIME_VERSION = '1.4.41';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -19898,7 +19898,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       return { jobs: [], invalidatedJobIds: [], statusSnapshots: new Map(), deferred: true };
     }
     const jobs = [], invalidatedJobIds = [], statusSnapshots = new Map();
-    let complete = false;
+    let complete = false, validRecoveryRows = true;
     // Bound each poll; a large account resumes its scan on the next poll.
     for (let page = 0; page < 5; page += 1) {
       try {
@@ -19913,7 +19913,7 @@ class WechatObsidianInboxPlugin extends Plugin {
             jobs.push(job);
             // Only the server can grant reuse without skipping stale-job retirement.
             if (value.statusPollReusable === true) statusSnapshots.set(job.jobId, { job, receivedAt });
-          }
+          } else validRecoveryRows = false;
         }
         const next = String(data.nextCursor || '');
         if (next && next <= cursor) break;
@@ -19926,14 +19926,16 @@ class WechatObsidianInboxPlugin extends Plugin {
         break;
       }
     }
-    // An invalidation was already applied to local recovery state. Repeatedly
-    // seeing the same obsolete IDs is not new work and must not defeat idle
-    // backoff. Active jobs, new content, manual sync and incomplete pages still
-    // bypass this gate; a changed invalidation set resets the quiet interval.
+    // The initial check also recovers jobs lost across a crash/restart. Once a
+    // complete response contains only finished failures (or nothing), reconcile
+    // again on the first normal sync after Shanghai midnight. Active/uncertain
+    // work, manual sync, incomplete pages and errors must remain immediate.
     this.cloudCostPollGate.settle(pollKey, {
       signature,
-      quiet: complete && !jobs.length,
-      observation: JSON.stringify([...new Set(invalidatedJobIds)].sort()),
+      cadence: 'daily',
+      quiet: complete && validRecoveryRows && jobs.every(isQuiescentCloudFailure),
+      observation: JSON.stringify([[...new Set(invalidatedJobIds)].sort(),
+        jobs.map(job => [job.jobId, job.status, job.retryable]).sort((a,b) => a[0].localeCompare(b[0]))]),
     });
     return { jobs, invalidatedJobIds, statusSnapshots };
   }
@@ -19944,13 +19946,13 @@ class WechatObsidianInboxPlugin extends Plugin {
     const client = String(this.settings?.clientId || '').trim();
     const hasCurrentWork = allJobs.some(job => job.bindingFingerprint === scope && job.clientId === client
       && (!isCloudFallbackJobTerminal(job) || ['succeeded', 'no_speech'].includes(job.status)));
-    // Pending rows can be the same old content on every cycle. Only a changed
-    // inbox bypasses a confirmed-empty recovery wait; normal sync still runs.
-    const recoverySignature = getRecoveryInboxSignature(records);
-    const forceRecovery = recoverySignature === null || hasCurrentWork
+    // Ordinary inbox changes do not create a fallback job. Submission intent
+    // is saved before POST; known jobs and uncertain submissions wake recovery.
+    // Keep the startup/manual/daily audit for remote work missing local state.
+    const forceRecovery = hasCurrentWork
       || Boolean(this.settings?.cloudFallbackSubmissions?.length);
     const discovery = typeof this.discoverCloudFallbackJobs === 'function'
-      ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery, signature: recoverySignature || '' }) : {};
+      ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
     const discovered = discovery.jobs || [];
     const invalidated = new Set(discovery.invalidatedJobIds || []);
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);
@@ -32835,9 +32837,9 @@ class WechatObsidianInboxPlugin extends Plugin {
           .map(job => job.recordId));
         const signatures = new Map(candidateIds.map(id => [id, JSON.stringify([
           this.getRecentSyncFailures().find(item => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)?.retryCount || 0,
+          this.getRecentSyncFailures().find(item => item.recordId === id && normalizeBindCodeInput(item.bindingToken) === bindingToken)?.failedAt || '',
         ])]));
-        const forceCheck = this.backgroundSyncActive !== true || written.length > 0
-          || recentFailureEntries.some(item => normalizeBindCodeInput(item.bindingToken) === bindingToken);
+        const forceCheck = this.backgroundSyncActive !== true;
         // This lookup reconciles historical error notices; delivery, active
         // job polling, receipt ACKs and current content processing already ran
         // above. One unknown/active row must not wake every old failure.
@@ -32868,6 +32870,7 @@ class WechatObsidianInboxPlugin extends Plugin {
             }, { reconciliationOnly: !activeFailureIds.has(id) }) : null;
             this.cloudCostPollGate.settle(`${pollKey}:${id}`, {
               signature: signatures.get(id), observation, quiet: observation !== null,
+              cadence: activeFailureIds.has(id) ? 'backoff' : 'daily',
             });
           }
         } catch (error) {

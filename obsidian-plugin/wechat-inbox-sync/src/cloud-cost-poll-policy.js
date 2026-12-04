@@ -1,19 +1,15 @@
 'use strict';
-const crypto = require('node:crypto');
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DELAYS = [60000, 120000, 300000];
 
-// Only detects whether an already fetched inbox changed; never authorizes a
-// request or substitutes for delivery evidence. Keep a digest, not content.
-function getRecoveryInboxSignature(records) {
-  if (!Array.isArray(records)) return null;
-  try {
-    const hashes = records.map(record => {
-      if (!record || typeof record !== 'object') throw new Error('invalid record');
-      return crypto.createHash('sha256').update(JSON.stringify(record)).digest('hex');
-    }).sort();
-    return crypto.createHash('sha256').update(JSON.stringify(hashes)).digest('hex');
-  } catch (_) { return null; } // Unknown observations must remain checkable.
+function nextShanghaiMidnight(now) {
+  const offset = 8 * 60 * 60 * 1000;
+  return (Math.floor((now + offset) / DAY_MS) + 1) * DAY_MS - offset;
+}
+
+function isQuiescentCloudFailure(job) {
+  return Boolean(job && ['failed', 'needs_action', 'cancelled'].includes(job.status)
+    && !(job.status === 'failed' && job.retryable === true));
 }
 
 // Memory only. Restart, manual sync, new work, scope changes and failed reads
@@ -25,21 +21,21 @@ function createCloudCostPollGate({ clock = Date.now } = {}) {
       const entry = entries.get(key), now = clock();
       return force || !entry || entry.signature !== signature || now < entry.checkedAt || now >= entry.nextAt;
     },
-    settle(key, { signature = '', quiet = false, observation = '' } = {}) {
+    settle(key, { signature = '', quiet = false, observation = '', cadence = 'backoff' } = {}) {
       if (!quiet) { entries.delete(key); return; }
       const previous = entries.get(key), now = clock();
       const step = previous && previous.signature === signature && previous.observation === observation
         ? Math.min(previous.step + 1, DELAYS.length - 1) : 0;
       if (entries.size >= 1000 && !entries.has(key)) entries.delete(entries.keys().next().value);
-      entries.set(key, { signature, observation, step, checkedAt: now, nextAt: now + DELAYS[step] });
+      const nextAt = cadence === 'daily' ? nextShanghaiMidnight(now) : now + DELAYS[step];
+      entries.set(key, { signature, observation, step, checkedAt: now, nextAt });
     },
     reset(key) { entries.delete(key); },
   };
 }
 
 function isDormantCloudFailure(job, now = Date.now()) {
-  if (!job || !['failed', 'needs_action', 'cancelled'].includes(job.status)
-    || (job.status === 'failed' && job.retryable === true)) return false;
+  if (!isQuiescentCloudFailure(job)) return false;
   const created = Date.parse(job.createdAt || '');
   return Number.isFinite(created) && now - created > DAY_MS;
 }
@@ -57,4 +53,4 @@ function quietFailureObservation(recordIds, response, { reconciliationOnly = fal
   }
   return JSON.stringify(rows.map(row => [row.recordId, row.status]).sort((a,b) => a[0].localeCompare(b[0])));
 }
-module.exports = { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, getRecoveryInboxSignature };
+module.exports = { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure, nextShanghaiMidnight };
