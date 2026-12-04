@@ -8983,6 +8983,42 @@ async function runAsyncHydrationTests() {
     assert.ok(captured.content.markdown);
     assert.strictEqual(operatorFetches[0],'https://xhslink.cn/o/external-redirect');
     assert.ok(operatorFetches.every(url=>helpers.isTrustedXiaohongshuTransportUrl(url)));
+    // Official overseas document redirect is allowed only for the same note.
+    // It must never expand the cookie/browser origin or accept a rednote input.
+    const targetId='6a4ccf88000000001101d144';
+    const {createOperatorNoteRedirectPolicy}=require('../obsidian-plugin/wechat-inbox-sync/src/xiaohongshu-operator-redirect');
+    const official='https://www.xiaohongshu.com/explore/'+targetId;
+    const policyFactory=()=>createOperatorNoteRedirectPolicy(official,{trustedTransport:helpers.isTrustedXiaohongshuTransportUrl,trustedCookie:helpers.isTrustedXiaohongshuCookieUrl});
+    for(const bad of ['http://www.rednote.com/explore/','https://u:p@www.rednote.com/explore/','https://www.rednote.com:444/explore/','https://www.rednote.com.attacker.invalid/explore/','https://evil.rednote.com/explore/'])assert.strictEqual(policyFactory().allow(bad+targetId,official),false);
+    assert.strictEqual(policyFactory().allow('https://www.rednote.com/login',official),false);
+    const unanchored=createOperatorNoteRedirectPolicy('https://xhslink.cn/o/fixture',{trustedTransport:helpers.isTrustedXiaohongshuTransportUrl,trustedCookie:helpers.isTrustedXiaohongshuCookieUrl});
+    assert.strictEqual(unanchored.allow('https://www.rednote.com/explore/'+targetId,'https://xhslink.cn/o/fixture'),false);
+    assert.strictEqual(policyFactory().identityUrl('https://www.rednote.com/explore/'+targetId),'');
+    const regionalRequests=[];
+    let mismatch=false, pageBody=canonicalTargetHtml;
+    https.request=(parsed,opts,callback)=>{
+      regionalRequests.push({url:parsed.href,headers:opts.headers});
+      const req=new EventEmitter();req.setTimeout=()=>req;req.destroy=()=>{};
+      req.end=()=>{
+        const res=new EventEmitter();res.resume=()=>{};
+        res.statusCode=parsed.hostname==='www.rednote.com'?200:302;
+        res.headers=parsed.hostname==='xhslink.cn'?{location:'https://www.xiaohongshu.com/explore/'+targetId}
+          :parsed.hostname==='www.xiaohongshu.com'?{location:'https://www.rednote.com/explore/'+(mismatch?'aaaaaaaaaaaaaaaaaaaaaaaa':targetId)}:{};
+        callback(res);if(res.statusCode===200){res.emit('data',Buffer.from(pageBody));res.emit('end');}
+      };return req;
+    };
+    const regional=await operatorPlugin.acquireOperatorXiaohongshuContent(submissions[0].sourceUrl);
+    assert.strictEqual(regional.kind,'content');
+    assert.ok(regional.content.markdown);
+    assert.strictEqual(regionalRequests.length,3);
+    assert.ok(!Object.keys(regionalRequests[2].headers).some(k=>/cookie|authorization|referer/i.test(k)));
+    assert.strictEqual(helpers.isTrustedXiaohongshuCookieUrl('https://www.rednote.com/explore/'+targetId),false);
+    mismatch=true;
+    await assert.rejects(operatorPlugin.acquireOperatorXiaohongshuContent(submissions[0].sourceUrl),e=>e.code==='WEBPAGE_REDIRECT_BLOCKED');
+    mismatch=false;pageBody='<html>login required</html>';
+    await assert.rejects(operatorPlugin.acquireOperatorXiaohongshuContent(submissions[0].sourceUrl),e=>e.code==='OPERATOR_XIAOHONGSHU_CONTENT_MISSING');
+    await assert.rejects(operatorPlugin.acquireOperatorXiaohongshuContent('https://www.rednote.com/explore/'+targetId),e=>e.code==='OPERATOR_XIAOHONGSHU_SOURCE_INVALID');
+
     for(const invalid of ['http://attacker.example/note','http://u:p@xhslink.cn/o/a','http://xhslink.cn:8080/o/a']){
       await assert.rejects(operatorPlugin.acquireOperatorXiaohongshuContent(invalid),error=>error.code==='OPERATOR_XIAOHONGSHU_SOURCE_INVALID');
     }
