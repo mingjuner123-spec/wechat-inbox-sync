@@ -23,7 +23,7 @@ function inferPlatformFromUrl(value) {
   if (/xiaohongshu\.com|xhslink\.cn|xhslink\.com/.test(url)) return '小红书';
   if (/douyin\.com|iesdouyin\.com/.test(url)) return '抖音';
   if (/channels\.weixin\.qq\.com|finder\.video\.qq\.com/.test(url)) return '视频号';
-  if (/bilibili\.com|b23\.tv/.test(url)) return 'B站';
+  if (/bilibili\.com|b23\.tv|bili2233\.cn/.test(url)) return 'B站';
   if (/xiaoyuzhoufm\.com|xiaoeknow\.com/.test(url)) return '小宇宙';
   return '';
 }
