@@ -14418,6 +14418,30 @@ async function runPodcastDownloadHeaderTests() {
   }
 }
 
+async function runDouyinNoteImageDedupeTest() {
+  const variants = (base) => [
+    `https://p3-pc-sign.douyinpic.com${base}~tplv-dy-aweme-images:q75.webp?x-expires=1`,
+    `https://p6-pc-sign.douyinpic.com${base}~tplv-dy-aweme-images:q75.webp?x-expires=2`,
+    `https://p9-pc-sign.douyinpic.com${base}~tplv-dy-aweme-images:q75.webp?x-expires=3`,
+  ];
+  const detail = {
+    images: [
+      {
+        display_image: { url_list: variants('/tos-cn-i-0813/aaa') },
+        origin_image: { url_list: ['https://p3-sign.douyinpic.com/tos-cn-i-0813/aaa~tplv-dy-aweme-images:q75.webp?x-expires=4'] },
+      },
+      { display_image: { url_list: variants('/tos-cn-i-0813/bbb') } },
+    ],
+    image_post_info: {
+      images: [{ display_image: { url_list: variants('/tos-cn-i-0813/aaa') } }],
+    },
+  };
+  const urls = helpers.collectDouyinNoteImageUrls(detail);
+  assert.strictEqual(urls.length, 2, 'same Douyin asset across hosts/transforms must be one image');
+  assert.ok(urls[0].includes('p3-sign.douyinpic.com'), 'origin_image should replace the display variant');
+  assert.ok(urls[1].includes('/bbb'));
+}
+
 async function runLocalAsrRepairDecisionTests() {
   const commandRootPlugin = new PluginClass();
   commandRootPlugin.settings = helpers.mergeSettings({
@@ -17004,6 +17028,7 @@ async function main() {
   await runPdfNoOcrFallbackTests();
   await runPodcastDownloadHeaderTests();
   await runLocalAsrRepairDecisionTests();
+  await runDouyinNoteImageDedupeTest();
   await runLocalAsrInstallerRecoveryTests();
   await runDiagnosticFailureLogFilteringTests();
 }

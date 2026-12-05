@@ -411,7 +411,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.43';
+const PLUGIN_RUNTIME_VERSION = '1.4.44';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -5196,22 +5196,48 @@ function deriveDouyinTitleFromDescription(description = '') {
 // share page usually carries the description and image list. Read whatever the
 // page provides and save it as content; when the page yields nothing, the note
 // is still saved with its link instead of failing.
+function getDouyinImageIdentity(value) {
+  const url = normalizeExtractedUrl(value);
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (!/(?:^|\.)(?:douyinpic|douyincdn|byteimg|pstatp|snssdk|douyin)\.com$/.test(host)) return '';
+    // Douyin serves the same asset from several CDN hosts and appends
+    // resizing/format transforms after "~". Those are the same image.
+    const basePath = parsed.pathname.replace(/~[^/]*$/i, '').replace(/\/+$/, '');
+    return basePath ? `douyin:${basePath}` : '';
+  } catch (_) {
+    return '';
+  }
+}
+
 function collectDouyinNoteImageUrls(detail) {
   const urls = [];
-  const push = (value) => {
+  const seen = new Map();
+  const push = (value, preferred = false) => {
     if (!value || urls.length >= 30) return;
     if (typeof value === 'string') {
-      if (/^https?:\/\//i.test(value) && !urls.includes(value)) urls.push(value);
+      if (!/^https?:\/\//i.test(value)) return;
+      const identity = getDouyinImageIdentity(value) || `url:${value}`;
+      const existing = seen.get(identity);
+      if (!existing) {
+        seen.set(identity, value);
+        urls.push(value);
+      } else if (preferred && existing !== value) {
+        const index = urls.indexOf(existing);
+        if (index >= 0) urls[index] = value;
+        seen.set(identity, value);
+      }
       return;
     }
     if (Array.isArray(value)) {
-      value.forEach(push);
+      value.forEach((item) => push(item, preferred));
       return;
     }
     if (typeof value === 'object') {
-      push(value.url_list || value.urlList || value.url || value.src);
-      if (value.display_image) push(value.display_image);
-      if (value.origin_image) push(value.origin_image);
+      push(value.url_list || value.urlList || value.url || value.src, preferred);
+      if (value.display_image) push(value.display_image, preferred);
+      if (value.origin_image) push(value.origin_image, true);
     }
   };
   push(detail && detail.images);
@@ -6886,6 +6912,13 @@ function installHiddenBrowserChildWindowGuards(webContents, options = {}) {
 
 function installHiddenBrowserWindowGuards(browserWindow, options = {}) {
   if (!browserWindow) return () => {};
+  // Extraction windows are invisible; a page that autoplays media must not
+  // leak sound from the background.
+  try {
+    if (browserWindow.webContents && typeof browserWindow.webContents.setAudioMuted === 'function') {
+      browserWindow.webContents.setAudioMuted(true);
+    }
+  } catch (error) {}
   const cleanupChildWindows = installHiddenBrowserChildWindowGuards(
     browserWindow.webContents,
     options,
@@ -13809,6 +13842,9 @@ async function renderPlatformArticleWithElectron(url, { operatorSession = false 
     webPreferences: getPlatformArticleBrowserPreferences(platform, { operatorSession }),
   });
   try {
+    if (win.webContents && typeof win.webContents.setAudioMuted === 'function') {
+      win.webContents.setAudioMuted(true);
+    }
     installPlatformArticleNavigationGuards(win.webContents, platform, url);
     const loaded = waitForWebContents(win.webContents);
     // Toutiao keeps an ad/tracker request open on some networks, so did-finish-load
@@ -13988,6 +14024,9 @@ async function renderFeishuUrlToSimpleMarkdownWithElectron(url) {
   });
 
   try {
+    if (win.webContents && typeof win.webContents.setAudioMuted === 'function') {
+      win.webContents.setAudioMuted(true);
+    }
     installFeishuDocumentNavigationGuards(win.webContents, url);
     const loaded = waitForWebContents(win.webContents);
     await win.loadURL(url);
@@ -26759,20 +26798,24 @@ class WechatObsidianInboxPlugin extends Plugin {
 
     const imagePathByAssetKey = new Map();
     const replacementByUrl = new Map();
-    const seenWechatAssetHashes = new Set();
+    // WeChat and the platform-article renderer expose the same picture
+    // through several URLs; compare downloaded bytes so one picture is
+    // written once.
+    const dedupeByContentHash = isWechatArticleSource || isPlatformArticleSource;
+    const seenAssetHashes = new Set();
     for (const asset of downloadedByUrl.values()) {
       if (isWechatArticleSource && isWechatExplicitDecorativeImageAsset(asset)) {
         replacementByUrl.set(asset.imageUrl, '');
         continue;
       }
-      if (isWechatArticleSource && seenWechatAssetHashes.has(asset.hash)) {
+      if (dedupeByContentHash && seenAssetHashes.has(asset.hash)) {
         replacementByUrl.set(asset.imageUrl, '');
         continue;
       }
-      if (isWechatArticleSource) {
-        seenWechatAssetHashes.add(asset.hash);
+      if (dedupeByContentHash) {
+        seenAssetHashes.add(asset.hash);
       }
-      const assetKey = isWechatArticleSource ? asset.hash : asset.imageUrl;
+      const assetKey = dedupeByContentHash ? asset.hash : asset.imageUrl;
       let imagePath = imagePathByAssetKey.get(assetKey) || '';
       if (!imagePath) {
         imagePath = `${imageDayDir}/${safeTitle}-image-${String(index).padStart(2, '0')}.${asset.ext}`;
@@ -34054,6 +34097,7 @@ WechatObsidianInboxPlugin.__test = {
   isTransientLocalAsrScriptError,
   normalizeLocalAsrFailure,
   extractDouyinNoteContent,
+  collectDouyinNoteImageUrls,
   normalizeNoteSourceIdentity,
   readNoteSourceIdentity,
 };
