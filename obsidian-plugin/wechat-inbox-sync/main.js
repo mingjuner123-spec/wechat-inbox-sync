@@ -5275,10 +5275,36 @@ var require_fallback_decision = __commonJS({
       "XIAOHONGSHU_RESPONSE_NOT_RETRIABLE"
     ]);
     var GATE_STAGES = /* @__PURE__ */ new Set(["eligibility", "source", "compatibility", "submission"]);
+    var TERMINAL_CODES = /* @__PURE__ */ new Set([
+      "CHANNELS_RESOLVE_NO_MEDIA",
+      "OPERATOR_WECHAT_ARTICLE_EMPTY",
+      "OPERATOR_WECHAT_ARTICLE_CAPTCHA",
+      "OPERATOR_MEDIA_ACQUIRE_EMPTY",
+      "OPERATOR_MEDIA_RESOLUTION_EMPTY",
+      "CLOUD_MEDIA_UPLOAD_TIMEOUT",
+      "CLOUD_MEDIA_UPLOAD_FAILED",
+      "CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED",
+      "OPERATOR_DOUBAO_ACCESS_DENIED",
+      "OPERATOR_ASR_EMPTY",
+      "OPERATOR_NODE_FAILED",
+      "CLOUD_FALLBACK_EXPIRED",
+      "CLOUD_FALLBACK_DISPATCH_RETIRED",
+      "OPERATOR_TOUTIAO_LOGIN_REQUIRED",
+      "OPERATOR_TOUTIAO_FETCH_FAILED",
+      "OPERATOR_CHANNELS_MEDIA_EMPTY",
+      "EXCEED_MAX_PAYLOAD_SIZE"
+    ]);
     function sanitizeFallbackDecision2(value) {
-      const terminalCodes = /* @__PURE__ */ new Set(["CHANNELS_RESOLVE_NO_MEDIA", "OPERATOR_WECHAT_ARTICLE_EMPTY", "OPERATOR_WECHAT_ARTICLE_CAPTCHA", "OPERATOR_MEDIA_ACQUIRE_EMPTY", "OPERATOR_MEDIA_RESOLUTION_EMPTY", "CLOUD_MEDIA_UPLOAD_TIMEOUT", "CLOUD_MEDIA_UPLOAD_FAILED", "CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED", "OPERATOR_DOUBAO_ACCESS_DENIED", "OPERATOR_ASR_EMPTY", "OPERATOR_NODE_FAILED", "CLOUD_FALLBACK_EXPIRED", "CLOUD_FALLBACK_DISPATCH_RETIRED"]);
-      if (value && value.status === "failed" && terminalCodes.has(value.code)) {
-        return { status: "failed", code: value.code, stage: ["acquiring", "upload", "transcribing"].includes(value.stage) ? value.stage : "unknown" };
+      if ((value == null ? void 0 : value.status) === "failed") {
+        const jobId = typeof value.jobId === "string" && /^cfb_[a-f0-9]{32}$/.test(value.jobId) ? value.jobId : "";
+        if (!jobId && !TERMINAL_CODES.has(value.code)) return null;
+        return {
+          status: "failed",
+          code: TERMINAL_CODES.has(value.code) ? value.code : "OPERATOR_NODE_FAILED",
+          stage: ["acquiring", "upload", "transcribing"].includes(value.stage) ? value.stage : "unknown",
+          ...jobId ? { jobId } : {},
+          ...jobId && Number.isSafeInteger(value.recordRetryCount) && value.recordRetryCount >= 0 ? { recordRetryCount: value.recordRetryCount } : {}
+        };
       }
       if (!value || value.status !== "not_submitted") return null;
       const code = GATE_CODES.has(value.code) ? value.code : "CLOUD_FALLBACK_SUBMIT_FAILED";
@@ -25115,7 +25141,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.41";
+var PLUGIN_RUNTIME_VERSION = "1.4.42";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -25242,7 +25268,8 @@ var SOCIAL_ARTICLE_IMAGE_STORAGE_MODES = {
   local: "下载并保存到本地",
   remote: "仅保留原始图片链接"
 };
-var normalizeSocialArticleImageStorageMode = /* @__PURE__ */ __name((value) => Object.prototype.hasOwnProperty.call(SOCIAL_ARTICLE_IMAGE_STORAGE_MODES, value) ? value : "remote", "normalizeSocialArticleImageStorageMode");
+var DEFAULT_SOCIAL_ARTICLE_IMAGE_STORAGE_MODE = "local";
+var normalizeSocialArticleImageStorageMode = /* @__PURE__ */ __name((value) => Object.prototype.hasOwnProperty.call(SOCIAL_ARTICLE_IMAGE_STORAGE_MODES, value) ? value : DEFAULT_SOCIAL_ARTICLE_IMAGE_STORAGE_MODE, "normalizeSocialArticleImageStorageMode");
 var normalizeNotePropertyFields = /* @__PURE__ */ __name((value) => normalizeNotePropertyFieldsWithKeys(
   value,
   NOTE_PROPERTY_FIELD_KEYS
@@ -25308,7 +25335,7 @@ var DEFAULT_SETTINGS = {
   xiaohongshuImageOcrEnabled: false,
   xiaohongshuImageOcrConsentVersion: 0,
   saveOriginalMediaEnabled: false,
-  socialArticleImageStorageMode: "remote",
+  socialArticleImageStorageMode: DEFAULT_SOCIAL_ARTICLE_IMAGE_STORAGE_MODE,
   socialArticleImageStorageModeConfigured: false,
   wechatChannelsExperimentUrl: "",
   feishuOAuthStatus: null,
@@ -27773,7 +27800,7 @@ function mergeSettings(savedSettings, platform = os.platform()) {
   const hasExplicitSocialImageStoragePreference = sourceSettings.socialArticleImageStorageModeConfigured === true;
   merged.socialArticleImageStorageMode = hasExplicitSocialImageStoragePreference || hasLegacyImageStoragePreference ? normalizeSocialArticleImageStorageMode(
     hasExplicitSocialImageStoragePreference ? sourceSettings.socialArticleImageStorageMode : sourceSettings.wechatArticleImageStorageMode
-  ) : "remote";
+  ) : DEFAULT_SOCIAL_ARTICLE_IMAGE_STORAGE_MODE;
   merged.socialArticleImageStorageModeConfigured = hasExplicitSocialImageStoragePreference || hasLegacyImageStoragePreference;
   delete merged.wechatArticleImageStorageMode;
   merged.wechatChannelsExperimentUrl = String(merged.wechatChannelsExperimentUrl || "").trim();
@@ -30598,7 +30625,7 @@ function installXiaohongshuNavigationGuards(webContents, options = {}) {
   if (!webContents) return;
   const preventUntrustedNavigation = /* @__PURE__ */ __name((event, navigationUrl) => {
     const targetUrl = typeof navigationUrl === "string" ? navigationUrl : navigationUrl && navigationUrl.url || event && event.url;
-    if (!isAllowedXiaohongshuBrowserNavigationUrl(targetUrl) && event && typeof event.preventDefault === "function") {
+    if (!isAllowedXiaohongshuBrowserNavigationUrl(targetUrl) && !(options.allowRedNoteLogin === true && isRedNoteWebUrl(targetUrl)) && event && typeof event.preventDefault === "function") {
       event.preventDefault();
       appendXiaohongshuBrowserDiagnostic(options, {
         type: "external_navigation_blocked",
@@ -30733,6 +30760,7 @@ __name(getSocialLoginWindowDomains, "getSocialLoginWindowDomains");
 function isAllowedSocialLoginWindowUrl(value, platform) {
   const source = String(value || "").trim();
   if (source === "about:blank") return true;
+  if (platform === "xiaohongshu" && isRedNoteWebUrl(source)) return true;
   try {
     const parsed = new URL(source);
     if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port && parsed.port !== "443") {
@@ -30813,6 +30841,9 @@ function installSocialLoginWindowGuards(webContents, platform) {
 }
 __name(installSocialLoginWindowGuards, "installSocialLoginWindowGuards");
 function installXiaohongshuLoginWindowGuards(webContents) {
+  if (webContents && typeof webContents.removeAllListeners === "function") {
+    for (const name of ["will-navigate", "will-frame-navigate", "will-redirect"]) webContents.removeAllListeners(name);
+  }
   installSocialLoginWindowGuards(webContents, "xiaohongshu");
 }
 __name(installXiaohongshuLoginWindowGuards, "installXiaohongshuLoginWindowGuards");
@@ -35524,6 +35555,24 @@ function hasXiaohongshuLoginCookies(cookies = []) {
   });
 }
 __name(hasXiaohongshuLoginCookies, "hasXiaohongshuLoginCookies");
+function isRedNoteWebUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password && (!url.port || url.port === "443") && ["www.rednote.com", "rednote.com"].includes(url.hostname);
+  } catch (_) {
+    return false;
+  }
+}
+__name(isRedNoteWebUrl, "isRedNoteWebUrl");
+async function checkRedNoteLoginCookie(session, url = "https://www.rednote.com/") {
+  if (!session || !isRedNoteWebUrl(url)) return false;
+  try {
+    return hasXiaohongshuLoginCookies(await session.cookies.get({ url, name: "web_session" }));
+  } catch (_) {
+    return false;
+  }
+}
+__name(checkRedNoteLoginCookie, "checkRedNoteLoginCookie");
 async function checkXiaohongshuLoginStatus() {
   const cookies = await getXiaohongshuCookies();
   return hasXiaohongshuLoginCookies(cookies);
@@ -35541,8 +35590,12 @@ function getXiaohongshuAccessWallScript() {
 }
 __name(getXiaohongshuAccessWallScript, "getXiaohongshuAccessWallScript");
 async function probeXiaohongshuLoginStatus(targetUrl = "", options = {}) {
+  var _a, _b, _c, _d;
   throwIfAborted(options.signal);
-  const hasLoginCookie = await checkXiaohongshuLoginStatus();
+  const session = getXiaohongshuSession();
+  const hasDomesticCookie = !isRedNoteWebUrl(targetUrl) && await checkXiaohongshuLoginStatus();
+  const url = targetUrl || (hasDomesticCookie ? "https://www.xiaohongshu.com/" : "https://www.rednote.com/");
+  const hasLoginCookie = isRedNoteWebUrl(url) ? await checkRedNoteLoginCookie(session, url) : hasDomesticCookie;
   appendXiaohongshuBrowserDiagnostic(options, {
     type: "login_cookie_checked",
     stage: "login_check",
@@ -35571,7 +35624,6 @@ async function probeXiaohongshuLoginStatus(targetUrl = "", options = {}) {
     });
     return true;
   }
-  const session = getXiaohongshuSession();
   if (!session) return false;
   const win = new BrowserWindow({
     width: 980,
@@ -35588,7 +35640,7 @@ async function probeXiaohongshuLoginStatus(targetUrl = "", options = {}) {
   trackXiaohongshuBrowserWindow(win);
   const hiddenWindowOptions = { ...options, diagnosticStage: "login_check" };
   const cleanupHiddenWindowGuards = installHiddenBrowserWindowGuards(win, hiddenWindowOptions);
-  installXiaohongshuNavigationGuards(win.webContents, hiddenWindowOptions);
+  installXiaohongshuNavigationGuards(win.webContents, { ...hiddenWindowOptions, allowRedNoteLogin: true });
   const cleanupAbort = bindBrowserWindowToAbortSignal(win, options.signal);
   try {
     appendXiaohongshuBrowserDiagnostic(options, {
@@ -35597,7 +35649,6 @@ async function probeXiaohongshuLoginStatus(targetUrl = "", options = {}) {
       outcome: "page_probe_started"
     });
     throwIfAborted(options.signal);
-    const url = targetUrl || "https://www.xiaohongshu.com/";
     const loaded = waitForWebContents(win.webContents, 15e3);
     if (!beginBestEffortBrowserLoad(win, url)) {
       const loadError = new Error("小红书登录探测窗口未能开始加载");
@@ -35608,12 +35659,17 @@ async function probeXiaohongshuLoginStatus(targetUrl = "", options = {}) {
     throwIfAborted(options.signal);
     await new Promise((resolve) => setTimeout(resolve, 1200));
     throwIfAborted(options.signal);
+    const activeUrl = ((_b = (_a = win.webContents).getURL) == null ? void 0 : _b.call(_a)) || url;
+    const redNote = isRedNoteWebUrl(activeUrl);
+    if (!redNote && !isTrustedXiaohongshuCookieUrl(activeUrl)) return false;
     const state = await runBrowserTaskWithTimeout(
       win.webContents.executeJavaScript(`
       (async () => {
         const text = String(document.body && (document.body.innerText || document.body.textContent) || '').replace(/\\s+/g, ' ').trim();
-        const hasLoginWall = ${getXiaohongshuAccessWallScript()};
-        const hasUserSignal = Boolean(document.querySelector('[href*="/user/profile"], [class*="avatar"], [class*="user-info"], [class*="userInfo"]'));
+        const hasLoginWall = ${getXiaohongshuAccessWallScript()}
+          || (${redNote} && Boolean(document.querySelector('input[placeholder*="登录探索"]')));
+        const hasUserSignal = Boolean(document.querySelector(${JSON.stringify(redNote ? 'nav a[href*="/user/profile/"], aside a[href*="/user/profile/"]' : '[href*="/user/profile"], [class*="avatar"], [class*="user-info"], [class*="userInfo"]')}));
+        if (${redNote}) return { hasLoginWall, hasUserSignal, accountResult: 'regional_page', text: text.slice(0, 500) };
         let hasAccountApiSignal = false;
         let accountStatus = 0;
         let accountResult = 'unknown';
@@ -35649,7 +35705,9 @@ async function probeXiaohongshuLoginStatus(targetUrl = "", options = {}) {
     recordXiaohongshuSecurityRestriction(options, state && state.text, "login_check", { markBatch: false });
     appendXiaohongshuBrowserDiagnostic(options, { type: "stage", stage: "account_probe", outcome: state && state.accountResult || "unknown", status: state && state.accountStatus || 0 });
     if (state && (state.hasLoginWall || state.accountRejected)) return false;
-    const hasCookieAfterProbe = await checkXiaohongshuLoginStatus();
+    const finalUrl = ((_d = (_c = win.webContents).getURL) == null ? void 0 : _d.call(_c)) || activeUrl;
+    if (finalUrl !== activeUrl) return false;
+    const hasCookieAfterProbe = redNote ? await checkRedNoteLoginCookie(session, finalUrl) : await checkXiaohongshuLoginStatus();
     const loggedIn = Boolean(hasCookieAfterProbe && state && (state.hasAccountApiSignal || state.hasUserSignal));
     appendXiaohongshuBrowserDiagnostic(options, {
       type: "comment_access",
@@ -35803,7 +35861,8 @@ async function loginFeishuWeb(targetUrl) {
 }
 __name(loginFeishuWeb, "loginFeishuWeb");
 function buildXiaohongshuLoginPageConfig(targetUrl = "") {
-  const loginUrl = String(targetUrl || "https://www.xiaohongshu.com/").trim();
+  const requestedUrl = String(targetUrl || "").trim();
+  const loginUrl = isAllowedSocialLoginWindowUrl(requestedUrl, "xiaohongshu") && requestedUrl !== "about:blank" ? requestedUrl : "https://www.xiaohongshu.com/";
   const userAgent = String(getSocialRequestHeaders(loginUrl)["User-Agent"] || "").trim();
   return { loginUrl, userAgent };
 }
@@ -35837,6 +35896,7 @@ async function loginXiaohongshuWeb(targetUrl) {
   const { loginUrl, userAgent } = buildXiaohongshuLoginPageConfig(targetUrl);
   const loginPromise = new Promise((resolve, reject) => {
     let settled = false;
+    let visitedUrl = loginUrl;
     const win = new BrowserWindow({
       width: 1040,
       height: 860,
@@ -35865,13 +35925,20 @@ async function loginXiaohongshuWeb(targetUrl) {
         reject(error);
         return;
       }
-      resolve(await probeXiaohongshuLoginStatus(loginUrl));
+      try {
+        resolve(await probeXiaohongshuLoginStatus(visitedUrl));
+      } catch (probeError) {
+        reject(probeError);
+      }
     }, "finish");
     if (win.webContents && typeof win.webContents.setUserAgent === "function" && userAgent) {
       win.webContents.setUserAgent(userAgent);
     }
     win.on("closed", async () => {
       finish();
+    });
+    win.webContents.on("did-navigate", (_event, url) => {
+      if (isRedNoteWebUrl(url) || isTrustedXiaohongshuCookieUrl(url)) visitedUrl = url;
     });
     win.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
       if (isMainFrame === false || isAbortedBrowserNavigationError({ code: errorCode, message: errorDescription })) return;
@@ -40900,7 +40967,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     try {
       const loggedIn = await loginXiaohongshuWeb(targetUrl || null);
       if (loggedIn) {
-        new Notice("小红书登录已保存，后续同步小红书图文会复用该登录状态提取评论区。");
+        new Notice("小红书网页登录已确认。");
       } else {
         new Notice("小红书登录未确认，请在打开的窗口中完成登录后再同步。");
       }
@@ -53824,7 +53891,13 @@ ${finalized.markdown}
           throw Object.assign(new Error(record.metadata.transcriptionError || messages[status] || messages.failed), {
             code: `CLOUD_FALLBACK_${status.toUpperCase()}`,
             fallbackStatus: status,
-            diagnostic: { cloudFallback: { status, code: ((_d = record.metadata.cloudFallbackError) == null ? void 0 : _d.code) || "", stage: ((_e = record.metadata.cloudFallbackError) == null ? void 0 : _e.stage) || "" } }
+            diagnostic: { cloudFallback: {
+              status,
+              code: ((_d = record.metadata.cloudFallbackError) == null ? void 0 : _d.code) || "",
+              stage: ((_e = record.metadata.cloudFallbackError) == null ? void 0 : _e.stage) || "",
+              jobId: record.metadata.cloudFallbackJobId,
+              recordRetryCount: record.metadata.cloudFallbackRecordRetryCount
+            } }
           });
         }
         const item = await this.writeRecord(record, syncedAt, binding, processingProgress);
@@ -54514,7 +54587,7 @@ var _WechatInboxSettingTab = class _WechatInboxSettingTab extends PluginSettingT
         this.display();
       });
     });
-    new Setting(containerEl).setName("图文图片保存方式").setDesc("适用于公众号、飞书和小红书图文。默认仅保留原始图片链接，不下载图片；选择下载到本地时，图片会放入与对应笔记同名的文件夹内的“文章图片”目录。").addDropdown((dropdown) => {
+    new Setting(containerEl).setName("图文图片保存方式").setDesc("默认下载图片到本地，保存在对应笔记的「文章图片」目录。").addDropdown((dropdown) => {
       Object.entries(SOCIAL_ARTICLE_IMAGE_STORAGE_MODES).forEach(([value, label]) => {
         dropdown.addOption(value, label);
       });
@@ -54713,7 +54786,7 @@ var _WechatInboxSettingTab = class _WechatInboxSettingTab extends PluginSettingT
       xiaohongshuLoginBtn.setDesc("正在检测小红书登录状态...");
       const loggedIn = await this.plugin.checkXiaohongshuLogin();
       if (loggedIn) {
-        xiaohongshuLoginBtn.setDesc("小红书登录状态正常；同步小红书图文时会复用该状态提取评论区。");
+        xiaohongshuLoginBtn.setDesc("小红书网页登录状态正常。");
         new Notice("小红书登录状态正常");
       } else {
         xiaohongshuLoginBtn.setDesc("未检测到小红书登录状态，或登录状态已过期；如需提取评论区，请重新登录小红书。");
@@ -54722,7 +54795,7 @@ var _WechatInboxSettingTab = class _WechatInboxSettingTab extends PluginSettingT
     }));
     this.plugin.checkXiaohongshuLogin().then((loggedIn) => {
       if (loggedIn) {
-        xiaohongshuLoginBtn.setDesc("已保存小红书登录状态；同步小红书图文时会复用该状态提取评论区。");
+        xiaohongshuLoginBtn.setDesc("小红书网页登录状态正常。");
       }
     });
     const status = containerEl.createDiv({ cls: "wechat-inbox-sync-status" });

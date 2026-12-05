@@ -547,6 +547,15 @@ try {
   assert.equal(oversizedMediaDiagnostic.resolverVersion, '2026.10.06');
   assert.equal(oversizedMediaDiagnostic.stages.at(-1).error.exitCode, undefined);
   assert.ok(!oversizedMediaReport.text.includes('fixture-secret'));
+  const fallbackJobId = 'cfb_0123456789abcdef0123456789abcdef';
+  for (const code of ['OPERATOR_TOUTIAO_LOGIN_REQUIRED', 'OPERATOR_TOUTIAO_FETCH_FAILED', 'OPERATOR_CHANNELS_MEDIA_EMPTY', 'EXCEED_MAX_PAYLOAD_SIZE', 'OPERATOR_NODE_FAILED']) {
+    const cloudFallback = { status: 'failed', code, stage: 'acquiring', jobId: fallbackJobId, recordRetryCount: 0 };
+    const result = report.buildFailureTechnicalReport({
+      error: Object.assign(new Error('fixture'), { code: 'CLOUD_FALLBACK_FAILED', diagnostic: { cloudFallback } }),
+      recordId: 'fixture-fallback', attemptId: 'fixture-observation-attempt', now,
+    });
+    assert.deepStrictEqual(JSON.parse(result.text).failure.cloudFallback, cloudFallback);
+  }
   console.log('PASS: attempt-bound technical reports, stop attribution, redaction, stale exclusion, UTF-8 cap, durable outbox, explicit ACK, and main wiring');
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });

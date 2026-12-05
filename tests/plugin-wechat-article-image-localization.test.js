@@ -96,8 +96,14 @@ function createArticleHtml(imageTags) {
 }
 
 async function run() {
+  const { mergeSettings } = PluginClass.__test;
   const successCase = createPlugin();
-  successCase.plugin.settings = { socialArticleImageStorageMode: 'local' };
+  successCase.plugin.settings = mergeSettings({});
+  assert.strictEqual(successCase.plugin.settings.socialArticleImageStorageMode, 'local');
+  assert.strictEqual(successCase.plugin.settings.socialArticleImageStorageModeConfigured, false);
+  const legacyRemote = mergeSettings({ wechatArticleImageStorageMode: 'remote' });
+  assert.strictEqual(legacyRemote.socialArticleImageStorageMode, 'remote');
+  assert.strictEqual(legacyRemote.socialArticleImageStorageModeConfigured, true);
   const localized = await hydrate(successCase.plugin);
   assert.strictEqual(localized.metadata.conversionStatus, 'success');
   assert.ok(successCase.plugin._lastWechatStaticRequestOptions.headers['User-Agent']);
@@ -113,15 +119,15 @@ async function run() {
   assert.strictEqual(localized.metadata.markdown.includes(imageUrl), false);
   assert.strictEqual(localized.metadata.imageLocalizationFailedCount, 0);
 
-  const defaultRemoteCase = createPlugin();
-  defaultRemoteCase.plugin.settings = {};
-  const defaultRemote = await hydrate(defaultRemoteCase.plugin);
-  assert.strictEqual(defaultRemoteCase.downloads.length, 0);
-  assert.strictEqual(defaultRemoteCase.writes.length, 0);
-  assert.ok(defaultRemote.metadata.markdown.includes(imageUrl));
+  const missingModeCase = createPlugin();
+  missingModeCase.plugin.settings = {};
+  const missingMode = await hydrate(missingModeCase.plugin);
+  assert.strictEqual(missingModeCase.downloads.length, 1);
+  assert.strictEqual(missingModeCase.writes.length, 1);
+  assert.ok(missingMode.metadata.markdown.includes(`![[${missingModeCase.writes[0].filePath}]]`));
 
   const xiaohongshuCase = createPlugin();
-  xiaohongshuCase.plugin.settings = { socialArticleImageStorageMode: 'local' };
+  xiaohongshuCase.plugin.settings = mergeSettings({});
   const xiaohongshuImageUrl = 'https://sns-webpic-qc.xhscdn.com/xiaohongshu-local-image-test.jpg';
   const xiaohongshuMarkdown = await xiaohongshuCase.plugin.saveMarkdownRemoteImageAssets(
     `![配图](${xiaohongshuImageUrl})`,
@@ -167,19 +173,22 @@ async function run() {
     for (const mode of [undefined, 'remote', 'local']) {
       for (const configured of [false, true]) {
         const fixture = createPlugin();
-        fixture.plugin.settings = { socialArticleImageStorageMode: mode, socialArticleImageStorageModeConfigured: configured };
+        fixture.plugin.settings = mergeSettings({
+          socialArticleImageStorageMode: mode,
+          socialArticleImageStorageModeConfigured: configured,
+        });
         const originalMarkdown = `![正文图片](${xImageUrl})`;
         const output = await fixture.plugin.saveMarkdownRemoteImageAssets(
           originalMarkdown, '临时收集', '2026-08-11', '共享图片测试', { sourceUrl },
         );
-        if (mode === 'local') {
+        if (mode !== 'remote' || !configured) {
           assert.strictEqual(fixture.downloads.length, 1, `${sourceUrl}: local downloads the original image`);
           assert.strictEqual(fixture.writes.length, 1);
           assert.ok(fixture.writes[0].filePath.includes('/文章图片/'));
           assert.ok(output.includes(`![[${fixture.writes[0].filePath}]]`));
           if (sourceUrl.includes('x.com')) assert.ok(fixture.writes[0].filePath.startsWith('临时收集/2026-08-11/X-共享图片测试/文章图片/'));
         } else {
-          assert.strictEqual(fixture.downloads.length, 0, `${sourceUrl}: remote/default must not download regardless of the configured marker`);
+          assert.strictEqual(fixture.downloads.length, 0, `${sourceUrl}: an explicit remote preference must not download`);
           assert.strictEqual(fixture.writes.length, 0);
           assert.strictEqual(output, originalMarkdown);
         }

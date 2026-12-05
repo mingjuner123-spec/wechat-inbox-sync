@@ -2022,6 +2022,10 @@ assert.strictEqual(
   xiaohongshuLoginWindowOpenHandler({ url: 'https://www.xiaohongshu.com/login' }).action,
   'allow',
 );
+assert.strictEqual(xiaohongshuLoginWindowOpenHandler({ url: 'https://www.rednote.com/zh' }).action, 'allow');
+for (const url of ['https://www.rednote.com.attacker.example/', 'https://unknown.rednote.com/', 'http://www.rednote.com/']) {
+  assert.deepStrictEqual(xiaohongshuLoginWindowOpenHandler({ url }), { action: 'deny' });
+}
 assert.deepStrictEqual(
   xiaohongshuLoginWindowOpenHandler({ url: 'https://attacker.example/login' }),
   { action: 'deny' },
@@ -2989,14 +2993,14 @@ assert.ok(pluginMainSource.includes('onBeforeSendHeaders'));
 assert.ok(pluginMainSource.includes('const XIAOHONGSHU_SESSION_PARTITION'));
 assert.ok(pluginMainSource.includes('function getXiaohongshuSession'));
 assert.ok(pluginMainSource.includes('async function probeXiaohongshuLoginStatus'));
-assert.ok(pluginMainSource.includes('resolve(await probeXiaohongshuLoginStatus(loginUrl));'));
+assert.ok(pluginMainSource.includes('resolve(await probeXiaohongshuLoginStatus(visitedUrl));'));
 assert.ok(pluginMainSource.includes("return await probeXiaohongshuLoginStatus('', options);"));
 const xiaohongshuLoginProbeSource = pluginMainSource.slice(
   pluginMainSource.indexOf('async function probeXiaohongshuLoginStatus'),
   pluginMainSource.indexOf('async function getXiaohongshuCookieHeader'),
 );
 assert.ok(
-  xiaohongshuLoginProbeSource.indexOf('const hasLoginCookie = await checkXiaohongshuLoginStatus()')
+  xiaohongshuLoginProbeSource.indexOf('const hasLoginCookie =')
     < xiaohongshuLoginProbeSource.indexOf('const BrowserWindow = getElectronBrowserWindow()'),
   '小红书登录探测必须先检查 web_session，再决定是否创建隐藏浏览器',
 );
@@ -14971,8 +14975,8 @@ async function runClipboardTextWebpagePromotionTests() {
   assert.strictEqual(hydrated[0].type, 'webpage');
   assert.strictEqual(hydrated[0].metadata.url, 'http://xhslink.cn/o/3twEehTqivC');
   assert.strictEqual(hydrated[0].metadata.shareText, originalText);
-  assert.strictEqual(result.filePath, 'raw/wechatmd/自动网页提取.md');
-  assert.strictEqual(writes[0].filePath, 'raw/wechatmd/自动网页提取.md');
+  assert.strictEqual(result.filePath, 'raw/wechatmd/自动网页提取/自动网页提取.md');
+  assert.strictEqual(writes[0].filePath, result.filePath);
   assert.ok(writes[0].markdown.includes('## 原始剪切板内容'));
   assert.ok(writes[0].markdown.includes(originalText));
 
