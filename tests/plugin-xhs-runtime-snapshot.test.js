@@ -20,14 +20,29 @@ let samples = 0;
 let destroyed = 0;
 let scenario = () => currentState;
 const handlers = {};
-const session = { cookies: { get: async () => [] }, webRequest: { onBeforeRequest: (_filter, listener) => { handlers.before = listener; } } };
+let regionalLogin = null;
+const session = { cookies: { get: async ({ url: target, name }) => (
+  regionalLogin?.cookie && target === 'https://www.rednote.com/zh' && name === 'web_session'
+    ? [{ name, value: 'synthetic-login-session' }] : []
+) }, webRequest: { onBeforeRequest: (_filter, listener) => { handlers.before = listener; } } };
 class BrowserWindow extends EventEmitter {
-  constructor() {
+  constructor(options) {
     super();
+    this.visible = options.show;
     this.webContents = new EventEmitter();
     Object.assign(this.webContents, {
-      session, getURL: () => url, setWindowOpenHandler() {}, isDestroyed: () => false,
+      session, getURL: () => regionalLogin ? 'https://www.rednote.com/zh' : url,
+      setWindowOpenHandler() {}, isDestroyed: () => false,
       executeJavaScript: async script => {
+        if (regionalLogin) {
+          return vm.runInNewContext(script, {
+            document: {
+              body: { innerText: '' },
+              querySelectorAll: () => [],
+              querySelector: selector => selector.startsWith('nav ') && regionalLogin.accountUi ? {} : null,
+            },
+          }, { timeout: 1000 });
+        }
         samples++;
         return vm.runInNewContext(script, {
           URL, location: { href: url }, window: { __INITIAL_STATE__: scenario(samples) },
@@ -36,14 +51,30 @@ class BrowserWindow extends EventEmitter {
       },
     });
   }
-  loadURL() { setImmediate(() => this.webContents.emit('did-finish-load')); return Promise.resolve(); }
+  loadURL() {
+    setImmediate(() => {
+      if (regionalLogin && this.visible) {
+        const destination = 'https://www.rednote.com/zh';
+        let prevented = false;
+        this.webContents.emit('will-redirect', { preventDefault() { prevented = true; } }, destination);
+        assert.equal(prevented, false);
+        this.webContents.emit('did-navigate', {}, destination);
+        this.emit('closed');
+      } else {
+        this.webContents.emit('did-finish-load');
+      }
+    });
+    return Promise.resolve();
+  }
   isDestroyed() { return false; }
   hide() {}
   destroy() { destroyed++; }
 }
 const originalLoad = Module._load;
 Module._load = function(name, parent, isMain) {
-  if (name === 'obsidian') return { Plugin: class {}, PluginSettingTab: class {}, Modal: class {}, Notice: class {}, Setting: class {} };
+  if (name === 'obsidian') return { Plugin: class {}, PluginSettingTab: class {}, Modal: class {}, Notice: class {
+    constructor(message) { if (regionalLogin) regionalLogin.notice = message; }
+  }, Setting: class {} };
   if (name === 'electron') return { remote: { BrowserWindow, session: { fromPartition: () => session } }, session: { fromPartition: () => session } };
   return originalLoad.call(this, name, parent, isMain);
 };
@@ -142,6 +173,13 @@ async function run() {
   assert.equal(result.metadata.transcription, '这是本条视频的口播文字');
   assert.equal(result.metadata.transcriptionStatus, 'success');
   assert.equal(result.metadata.mediaResolutionDiagnostic.transcriptionStarted, true);
+  regionalLogin = { cookie: true, accountUi: true };
+  await plugin.loginXiaohongshu();
+  assert.equal(regionalLogin.notice, '小红书网页登录已确认。');
+  regionalLogin = { cookie: false, accountUi: true };
+  await plugin.loginXiaohongshu();
+  assert.match(regionalLogin.notice, /未确认/);
+  regionalLogin = null;
   console.log('xhs runtime snapshot regression passed (renderer + delayed hydration + ASR path + negative boundaries)');
 }
 run().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => { Module._load = originalLoad; });

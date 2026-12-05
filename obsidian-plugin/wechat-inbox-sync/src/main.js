@@ -539,10 +539,11 @@ const SOCIAL_ARTICLE_IMAGE_STORAGE_MODES = {
   local: '下载并保存到本地',
   remote: '仅保留原始图片链接',
 };
+const DEFAULT_SOCIAL_ARTICLE_IMAGE_STORAGE_MODE = 'local';
 const normalizeSocialArticleImageStorageMode = (value) => (
   Object.prototype.hasOwnProperty.call(SOCIAL_ARTICLE_IMAGE_STORAGE_MODES, value)
     ? value
-    : 'remote'
+    : DEFAULT_SOCIAL_ARTICLE_IMAGE_STORAGE_MODE
 );
 const normalizeNotePropertyFields = (value) => normalizeNotePropertyFieldsWithKeys(
   value,
@@ -610,7 +611,7 @@ const DEFAULT_SETTINGS = {
   xiaohongshuImageOcrEnabled: false,
   xiaohongshuImageOcrConsentVersion: 0,
   saveOriginalMediaEnabled: false,
-  socialArticleImageStorageMode: 'remote',
+  socialArticleImageStorageMode: DEFAULT_SOCIAL_ARTICLE_IMAGE_STORAGE_MODE,
   socialArticleImageStorageModeConfigured: false,
   wechatChannelsExperimentUrl: '',
   feishuOAuthStatus: null,
@@ -3731,7 +3732,7 @@ function mergeSettings(savedSettings, platform = os.platform()) {
         ? sourceSettings.socialArticleImageStorageMode
         : sourceSettings.wechatArticleImageStorageMode,
     )
-    : 'remote';
+    : DEFAULT_SOCIAL_ARTICLE_IMAGE_STORAGE_MODE;
   merged.socialArticleImageStorageModeConfigured = hasExplicitSocialImageStoragePreference || hasLegacyImageStoragePreference;
   delete merged.wechatArticleImageStorageMode;
   merged.wechatChannelsExperimentUrl = String(merged.wechatChannelsExperimentUrl || '').trim();
@@ -6983,6 +6984,7 @@ function installXiaohongshuNavigationGuards(webContents, options = {}) {
       ? navigationUrl
       : (navigationUrl && navigationUrl.url) || (event && event.url);
     if (!isAllowedXiaohongshuBrowserNavigationUrl(targetUrl)
+      && !(options.allowRedNoteLogin === true && isRedNoteWebUrl(targetUrl))
       && event
       && typeof event.preventDefault === 'function') {
       event.preventDefault();
@@ -7135,6 +7137,7 @@ function getSocialLoginWindowDomains(platform) {
 function isAllowedSocialLoginWindowUrl(value, platform) {
   const source = String(value || '').trim();
   if (source === 'about:blank') return true;
+  if (platform === 'xiaohongshu' && isRedNoteWebUrl(source)) return true;
   try {
     const parsed = new URL(source);
     if (parsed.protocol !== 'https:'
@@ -7228,6 +7231,10 @@ function installSocialLoginWindowGuards(webContents, platform) {
 }
 
 function installXiaohongshuLoginWindowGuards(webContents) {
+  // Keep official redirects inside this plugin-owned session instead of the OS browser.
+  if (webContents && typeof webContents.removeAllListeners === 'function') {
+    for (const name of ['will-navigate', 'will-frame-navigate', 'will-redirect']) webContents.removeAllListeners(name);
+  }
   installSocialLoginWindowGuards(webContents, 'xiaohongshu');
 }
 
@@ -12612,6 +12619,25 @@ function hasXiaohongshuLoginCookies(cookies = []) {
   });
 }
 
+function isRedNoteWebUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && (!url.port || url.port === '443')
+      && ['www.rednote.com', 'rednote.com'].includes(url.hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function checkRedNoteLoginCookie(session, url = 'https://www.rednote.com/') {
+  if (!session || !isRedNoteWebUrl(url)) return false;
+  try {
+    return hasXiaohongshuLoginCookies(await session.cookies.get({ url, name: 'web_session' }));
+  } catch (_) {
+    return false;
+  }
+}
+
 async function checkXiaohongshuLoginStatus() {
   const cookies = await getXiaohongshuCookies();
   return hasXiaohongshuLoginCookies(cookies);
@@ -12630,7 +12656,10 @@ function getXiaohongshuAccessWallScript() {
 
 async function probeXiaohongshuLoginStatus(targetUrl = '', options = {}) {
   throwIfAborted(options.signal);
-  const hasLoginCookie = await checkXiaohongshuLoginStatus();
+  const session = getXiaohongshuSession();
+  const hasDomesticCookie = !isRedNoteWebUrl(targetUrl) && await checkXiaohongshuLoginStatus();
+  const url = targetUrl || (hasDomesticCookie ? 'https://www.xiaohongshu.com/' : 'https://www.rednote.com/');
+  const hasLoginCookie = isRedNoteWebUrl(url) ? await checkRedNoteLoginCookie(session, url) : hasDomesticCookie;
   appendXiaohongshuBrowserDiagnostic(options, {
     type: 'login_cookie_checked',
     stage: 'login_check',
@@ -12659,7 +12688,6 @@ async function probeXiaohongshuLoginStatus(targetUrl = '', options = {}) {
     });
     return true;
   }
-  const session = getXiaohongshuSession();
   if (!session) return false;
   const win = new BrowserWindow({
     width: 980,
@@ -12676,7 +12704,7 @@ async function probeXiaohongshuLoginStatus(targetUrl = '', options = {}) {
   trackXiaohongshuBrowserWindow(win);
   const hiddenWindowOptions = { ...options, diagnosticStage: 'login_check' };
   const cleanupHiddenWindowGuards = installHiddenBrowserWindowGuards(win, hiddenWindowOptions);
-  installXiaohongshuNavigationGuards(win.webContents, hiddenWindowOptions);
+  installXiaohongshuNavigationGuards(win.webContents, { ...hiddenWindowOptions, allowRedNoteLogin: true });
   const cleanupAbort = bindBrowserWindowToAbortSignal(win, options.signal);
   try {
     appendXiaohongshuBrowserDiagnostic(options, {
@@ -12685,7 +12713,6 @@ async function probeXiaohongshuLoginStatus(targetUrl = '', options = {}) {
       outcome: 'page_probe_started',
     });
     throwIfAborted(options.signal);
-    const url = targetUrl || 'https://www.xiaohongshu.com/';
     const loaded = waitForWebContents(win.webContents, 15000);
     if (!beginBestEffortBrowserLoad(win, url)) {
       const loadError = new Error('小红书登录探测窗口未能开始加载');
@@ -12696,12 +12723,19 @@ async function probeXiaohongshuLoginStatus(targetUrl = '', options = {}) {
     throwIfAborted(options.signal);
     await new Promise((resolve) => setTimeout(resolve, 1200));
     throwIfAborted(options.signal);
+    const activeUrl = win.webContents.getURL?.() || url;
+    const redNote = isRedNoteWebUrl(activeUrl);
+    if (!redNote && !isTrustedXiaohongshuCookieUrl(activeUrl)) return false;
     const state = await runBrowserTaskWithTimeout(
       win.webContents.executeJavaScript(`
       (async () => {
         const text = String(document.body && (document.body.innerText || document.body.textContent) || '').replace(/\\s+/g, ' ').trim();
-        const hasLoginWall = ${getXiaohongshuAccessWallScript()};
-        const hasUserSignal = Boolean(document.querySelector('[href*="/user/profile"], [class*="avatar"], [class*="user-info"], [class*="userInfo"]'));
+        const hasLoginWall = ${getXiaohongshuAccessWallScript()}
+          || (${redNote} && Boolean(document.querySelector('input[placeholder*="登录探索"]')));
+        const hasUserSignal = Boolean(document.querySelector(${JSON.stringify(redNote
+          ? 'nav a[href*="/user/profile/"], aside a[href*="/user/profile/"]'
+          : '[href*="/user/profile"], [class*="avatar"], [class*="user-info"], [class*="userInfo"]')}));
+        if (${redNote}) return { hasLoginWall, hasUserSignal, accountResult: 'regional_page', text: text.slice(0, 500) };
         let hasAccountApiSignal = false;
         let accountStatus = 0;
         let accountResult = 'unknown';
@@ -12740,7 +12774,9 @@ async function probeXiaohongshuLoginStatus(targetUrl = '', options = {}) {
     recordXiaohongshuSecurityRestriction(options, state && state.text, 'login_check', { markBatch: false });
     appendXiaohongshuBrowserDiagnostic(options, { type: 'stage', stage: 'account_probe', outcome: state && state.accountResult || 'unknown', status: state && state.accountStatus || 0 });
     if (state && (state.hasLoginWall || state.accountRejected)) return false;
-    const hasCookieAfterProbe = await checkXiaohongshuLoginStatus();
+    const finalUrl = win.webContents.getURL?.() || activeUrl;
+    if (finalUrl !== activeUrl) return false;
+    const hasCookieAfterProbe = redNote ? await checkRedNoteLoginCookie(session, finalUrl) : await checkXiaohongshuLoginStatus();
     const loggedIn = Boolean(hasCookieAfterProbe && state && (state.hasAccountApiSignal || state.hasUserSignal));
     appendXiaohongshuBrowserDiagnostic(options, {
       type: 'comment_access',
@@ -12914,7 +12950,9 @@ async function loginFeishuWeb(targetUrl) {
 }
 
 function buildXiaohongshuLoginPageConfig(targetUrl = '') {
-  const loginUrl = String(targetUrl || 'https://www.xiaohongshu.com/').trim();
+  const requestedUrl = String(targetUrl || '').trim();
+  const loginUrl = isAllowedSocialLoginWindowUrl(requestedUrl, 'xiaohongshu') && requestedUrl !== 'about:blank'
+    ? requestedUrl : 'https://www.xiaohongshu.com/';
   const userAgent = String(getSocialRequestHeaders(loginUrl)['User-Agent'] || '').trim();
   return { loginUrl, userAgent };
 }
@@ -12951,6 +12989,7 @@ async function loginXiaohongshuWeb(targetUrl) {
 
   const loginPromise = new Promise((resolve, reject) => {
     let settled = false;
+    let visitedUrl = loginUrl;
     const win = new BrowserWindow({
       width: 1040,
       height: 860,
@@ -12979,7 +13018,11 @@ async function loginXiaohongshuWeb(targetUrl) {
         reject(error);
         return;
       }
-      resolve(await probeXiaohongshuLoginStatus(loginUrl));
+      try {
+        resolve(await probeXiaohongshuLoginStatus(visitedUrl));
+      } catch (probeError) {
+        reject(probeError);
+      }
     };
 
     if (win.webContents && typeof win.webContents.setUserAgent === 'function' && userAgent) {
@@ -12987,6 +13030,9 @@ async function loginXiaohongshuWeb(targetUrl) {
     }
     win.on('closed', async () => {
       finish();
+    });
+    win.webContents.on('did-navigate', (_event, url) => {
+      if (isRedNoteWebUrl(url) || isTrustedXiaohongshuCookieUrl(url)) visitedUrl = url;
     });
     win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
       if (isMainFrame === false || isAbortedBrowserNavigationError({ code: errorCode, message: errorDescription })) return;
@@ -18356,7 +18402,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     try {
       const loggedIn = await loginXiaohongshuWeb(targetUrl || null);
       if (loggedIn) {
-        new Notice('小红书登录已保存，后续同步小红书图文会复用该登录状态提取评论区。');
+        new Notice('小红书网页登录已确认。');
       } else {
         new Notice('小红书登录未确认，请在打开的窗口中完成登录后再同步。');
       }
@@ -32447,7 +32493,11 @@ class WechatObsidianInboxPlugin extends Plugin {
           const messages = { no_speech: '云端未检测到语音', cancelled: '云端兜底已取消', needs_action: '云端兜底需要处理', failed: '云端兜底处理失败' };
           throw Object.assign(new Error(record.metadata.transcriptionError || messages[status] || messages.failed), {
             code: `CLOUD_FALLBACK_${status.toUpperCase()}`, fallbackStatus: status,
-            diagnostic: { cloudFallback: { status, code: record.metadata.cloudFallbackError?.code || '', stage: record.metadata.cloudFallbackError?.stage || '' } },
+            diagnostic: { cloudFallback: {
+              status, code: record.metadata.cloudFallbackError?.code || '', stage: record.metadata.cloudFallbackError?.stage || '',
+              jobId: record.metadata.cloudFallbackJobId,
+              recordRetryCount: record.metadata.cloudFallbackRecordRetryCount,
+            } },
           });
         }
         const item = await this.writeRecord(record, syncedAt, binding, processingProgress);
@@ -33319,7 +33369,7 @@ class WechatInboxSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('图文图片保存方式')
-      .setDesc('适用于公众号、飞书和小红书图文。默认仅保留原始图片链接，不下载图片；选择下载到本地时，图片会放入与对应笔记同名的文件夹内的“文章图片”目录。')
+      .setDesc('默认下载图片到本地，保存在对应笔记的「文章图片」目录。')
       .addDropdown((dropdown) => {
         Object.entries(SOCIAL_ARTICLE_IMAGE_STORAGE_MODES).forEach(([value, label]) => {
           dropdown.addOption(value, label);
@@ -33598,7 +33648,7 @@ class WechatInboxSettingTab extends PluginSettingTab {
           xiaohongshuLoginBtn.setDesc('正在检测小红书登录状态...');
           const loggedIn = await this.plugin.checkXiaohongshuLogin();
           if (loggedIn) {
-            xiaohongshuLoginBtn.setDesc('小红书登录状态正常；同步小红书图文时会复用该状态提取评论区。');
+            xiaohongshuLoginBtn.setDesc('小红书网页登录状态正常。');
             new Notice('小红书登录状态正常');
           } else {
             xiaohongshuLoginBtn.setDesc('未检测到小红书登录状态，或登录状态已过期；如需提取评论区，请重新登录小红书。');
@@ -33608,7 +33658,7 @@ class WechatInboxSettingTab extends PluginSettingTab {
 
     this.plugin.checkXiaohongshuLogin().then((loggedIn) => {
       if (loggedIn) {
-        xiaohongshuLoginBtn.setDesc('已保存小红书登录状态；同步小红书图文时会复用该状态提取评论区。');
+        xiaohongshuLoginBtn.setDesc('小红书网页登录状态正常。');
       }
     });
 

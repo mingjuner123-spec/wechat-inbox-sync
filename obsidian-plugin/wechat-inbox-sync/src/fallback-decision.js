@@ -7,10 +7,26 @@ const GATE_CODES = new Set([...SUBMISSION_CODES, 'CLOUD_FALLBACK_DISABLED', 'CLO
   'XIAOHONGSHU_LINK_UNAVAILABLE', 'XIAOHONGSHU_LEGACY_HANDOFF_UNSUPPORTED',
   'XIAOHONGSHU_RESPONSE_NOT_RETRIABLE']);
 const GATE_STAGES = new Set(['eligibility', 'source', 'compatibility', 'submission']);
+const TERMINAL_CODES = new Set([
+  'CHANNELS_RESOLVE_NO_MEDIA', 'OPERATOR_WECHAT_ARTICLE_EMPTY', 'OPERATOR_WECHAT_ARTICLE_CAPTCHA',
+  'OPERATOR_MEDIA_ACQUIRE_EMPTY', 'OPERATOR_MEDIA_RESOLUTION_EMPTY', 'CLOUD_MEDIA_UPLOAD_TIMEOUT',
+  'CLOUD_MEDIA_UPLOAD_FAILED', 'CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED', 'OPERATOR_DOUBAO_ACCESS_DENIED',
+  'OPERATOR_ASR_EMPTY', 'OPERATOR_NODE_FAILED', 'CLOUD_FALLBACK_EXPIRED', 'CLOUD_FALLBACK_DISPATCH_RETIRED',
+  'OPERATOR_TOUTIAO_LOGIN_REQUIRED', 'OPERATOR_TOUTIAO_FETCH_FAILED', 'OPERATOR_CHANNELS_MEDIA_EMPTY',
+  'EXCEED_MAX_PAYLOAD_SIZE',
+]);
 function sanitizeFallbackDecision(value) {
-  const terminalCodes = new Set(['CHANNELS_RESOLVE_NO_MEDIA', 'OPERATOR_WECHAT_ARTICLE_EMPTY', 'OPERATOR_WECHAT_ARTICLE_CAPTCHA', 'OPERATOR_MEDIA_ACQUIRE_EMPTY', 'OPERATOR_MEDIA_RESOLUTION_EMPTY', 'CLOUD_MEDIA_UPLOAD_TIMEOUT', 'CLOUD_MEDIA_UPLOAD_FAILED', 'CLOUD_MEDIA_UPLOAD_WINDOW_EXPIRED', 'OPERATOR_DOUBAO_ACCESS_DENIED', 'OPERATOR_ASR_EMPTY', 'OPERATOR_NODE_FAILED', 'CLOUD_FALLBACK_EXPIRED', 'CLOUD_FALLBACK_DISPATCH_RETIRED']);
-  if (value && value.status === 'failed' && terminalCodes.has(value.code)) {
-    return { status: 'failed', code: value.code, stage: ['acquiring', 'upload', 'transcribing'].includes(value.stage) ? value.stage : 'unknown' };
+  if (value?.status === 'failed') {
+    const jobId = typeof value.jobId === 'string' && /^cfb_[a-f0-9]{32}$/.test(value.jobId) ? value.jobId : '';
+    if (!jobId && !TERMINAL_CODES.has(value.code)) return null;
+    return {
+      status: 'failed',
+      code: TERMINAL_CODES.has(value.code) ? value.code : 'OPERATOR_NODE_FAILED',
+      stage: ['acquiring', 'upload', 'transcribing'].includes(value.stage) ? value.stage : 'unknown',
+      ...(jobId ? { jobId } : {}),
+      ...(jobId && Number.isSafeInteger(value.recordRetryCount) && value.recordRetryCount >= 0
+        ? { recordRetryCount: value.recordRetryCount } : {}),
+    };
   }
   if (!value || value.status !== 'not_submitted') return null;
   const code = GATE_CODES.has(value.code) ? value.code : 'CLOUD_FALLBACK_SUBMIT_FAILED';
