@@ -25141,7 +25141,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.43";
+var PLUGIN_RUNTIME_VERSION = "1.4.44";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -29074,22 +29074,46 @@ function deriveDouyinTitleFromDescription(description = "") {
   return `${candidate.slice(0, 77).trim()}...`;
 }
 __name(deriveDouyinTitleFromDescription, "deriveDouyinTitleFromDescription");
+function getDouyinImageIdentity(value) {
+  const url = normalizeExtractedUrl(value);
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (!/(?:^|\.)(?:douyinpic|douyincdn|byteimg|pstatp|snssdk|douyin)\.com$/.test(host)) return "";
+    const basePath = parsed.pathname.replace(/~[^/]*$/i, "").replace(/\/+$/, "");
+    return basePath ? `douyin:${basePath}` : "";
+  } catch (_) {
+    return "";
+  }
+}
+__name(getDouyinImageIdentity, "getDouyinImageIdentity");
 function collectDouyinNoteImageUrls(detail) {
   const urls = [];
-  const push = /* @__PURE__ */ __name((value) => {
+  const seen = /* @__PURE__ */ new Map();
+  const push = /* @__PURE__ */ __name((value, preferred = false) => {
     if (!value || urls.length >= 30) return;
     if (typeof value === "string") {
-      if (/^https?:\/\//i.test(value) && !urls.includes(value)) urls.push(value);
+      if (!/^https?:\/\//i.test(value)) return;
+      const identity = getDouyinImageIdentity(value) || `url:${value}`;
+      const existing = seen.get(identity);
+      if (!existing) {
+        seen.set(identity, value);
+        urls.push(value);
+      } else if (preferred && existing !== value) {
+        const index = urls.indexOf(existing);
+        if (index >= 0) urls[index] = value;
+        seen.set(identity, value);
+      }
       return;
     }
     if (Array.isArray(value)) {
-      value.forEach(push);
+      value.forEach((item) => push(item, preferred));
       return;
     }
     if (typeof value === "object") {
-      push(value.url_list || value.urlList || value.url || value.src);
-      if (value.display_image) push(value.display_image);
-      if (value.origin_image) push(value.origin_image);
+      push(value.url_list || value.urlList || value.url || value.src, preferred);
+      if (value.display_image) push(value.display_image, preferred);
+      if (value.origin_image) push(value.origin_image, true);
     }
   }, "push");
   push(detail && detail.images);
@@ -30543,6 +30567,12 @@ __name(installHiddenBrowserChildWindowGuards, "installHiddenBrowserChildWindowGu
 function installHiddenBrowserWindowGuards(browserWindow, options = {}) {
   if (!browserWindow) return () => {
   };
+  try {
+    if (browserWindow.webContents && typeof browserWindow.webContents.setAudioMuted === "function") {
+      browserWindow.webContents.setAudioMuted(true);
+    }
+  } catch (error) {
+  }
   const cleanupChildWindows = installHiddenBrowserChildWindowGuards(
     browserWindow.webContents,
     options
@@ -36651,6 +36681,9 @@ async function renderPlatformArticleWithElectron(url, { operatorSession = false 
     webPreferences: getPlatformArticleBrowserPreferences(platform, { operatorSession })
   });
   try {
+    if (win.webContents && typeof win.webContents.setAudioMuted === "function") {
+      win.webContents.setAudioMuted(true);
+    }
     installPlatformArticleNavigationGuards(win.webContents, platform, url);
     const loaded = waitForWebContents(win.webContents);
     let loadFailure = null;
@@ -36820,6 +36853,9 @@ async function renderFeishuUrlToSimpleMarkdownWithElectron(url) {
     }
   });
   try {
+    if (win.webContents && typeof win.webContents.setAudioMuted === "function") {
+      win.webContents.setAudioMuted(true);
+    }
     installFeishuDocumentNavigationGuards(win.webContents, url);
     const loaded = waitForWebContents(win.webContents);
     await win.loadURL(url);
@@ -48689,20 +48725,21 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     const imagePathByAssetKey = /* @__PURE__ */ new Map();
     const replacementByUrl = /* @__PURE__ */ new Map();
-    const seenWechatAssetHashes = /* @__PURE__ */ new Set();
+    const dedupeByContentHash = isWechatArticleSource || isPlatformArticleSource;
+    const seenAssetHashes = /* @__PURE__ */ new Set();
     for (const asset of downloadedByUrl.values()) {
       if (isWechatArticleSource && isWechatExplicitDecorativeImageAsset(asset)) {
         replacementByUrl.set(asset.imageUrl, "");
         continue;
       }
-      if (isWechatArticleSource && seenWechatAssetHashes.has(asset.hash)) {
+      if (dedupeByContentHash && seenAssetHashes.has(asset.hash)) {
         replacementByUrl.set(asset.imageUrl, "");
         continue;
       }
-      if (isWechatArticleSource) {
-        seenWechatAssetHashes.add(asset.hash);
+      if (dedupeByContentHash) {
+        seenAssetHashes.add(asset.hash);
       }
-      const assetKey = isWechatArticleSource ? asset.hash : asset.imageUrl;
+      const assetKey = dedupeByContentHash ? asset.hash : asset.imageUrl;
       let imagePath = imagePathByAssetKey.get(assetKey) || "";
       if (!imagePath) {
         imagePath = `${imageDayDir}/${safeTitle}-image-${String(index).padStart(2, "0")}.${asset.ext}`;
@@ -55185,6 +55222,7 @@ WechatObsidianInboxPlugin.__test = {
   isTransientLocalAsrScriptError,
   normalizeLocalAsrFailure,
   extractDouyinNoteContent,
+  collectDouyinNoteImageUrls,
   normalizeNoteSourceIdentity,
   readNoteSourceIdentity
 };
