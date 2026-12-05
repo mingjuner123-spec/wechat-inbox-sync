@@ -324,7 +324,7 @@ function isBilibiliSourceUrl(value) {
     const url = new URL(String(value || '').trim());
     const host = url.hostname.toLowerCase().replace(/\.$/, '');
     return /^https?:$/.test(url.protocol) && !url.username && !url.password
-      && (host === 'b23.tv' || host === 'bilibili.com' || host.endsWith('.bilibili.com'));
+      && (host === 'b23.tv' || host === 'bili2233.cn' || host === 'bilibili.com' || host.endsWith('.bilibili.com'));
   } catch (_) {
     return false;
   }

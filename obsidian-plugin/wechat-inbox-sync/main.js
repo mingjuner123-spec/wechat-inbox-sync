@@ -17080,7 +17080,7 @@ var require_operator_media_node = __commonJS({
       try {
         const url = new URL(String(value || "").trim());
         const host = url.hostname.toLowerCase().replace(/\.$/, "");
-        return /^https?:$/.test(url.protocol) && !url.username && !url.password && (host === "b23.tv" || host === "bilibili.com" || host.endsWith(".bilibili.com"));
+        return /^https?:$/.test(url.protocol) && !url.username && !url.password && (host === "b23.tv" || host === "bili2233.cn" || host === "bilibili.com" || host.endsWith(".bilibili.com"));
       } catch (_) {
         return false;
       }
@@ -24494,7 +24494,7 @@ var require_transcription_note_title_utils = __commonJS({
       if (/xiaohongshu\.com|xhslink\.cn|xhslink\.com/.test(url)) return "小红书";
       if (/douyin\.com|iesdouyin\.com/.test(url)) return "抖音";
       if (/channels\.weixin\.qq\.com|finder\.video\.qq\.com/.test(url)) return "视频号";
-      if (/bilibili\.com|b23\.tv/.test(url)) return "B站";
+      if (/bilibili\.com|b23\.tv|bili2233\.cn/.test(url)) return "B站";
       if (/xiaoyuzhoufm\.com|xiaoeknow\.com/.test(url)) return "小宇宙";
       return "";
     }
@@ -25141,7 +25141,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.42";
+var PLUGIN_RUNTIME_VERSION = "1.4.43";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -29214,7 +29214,7 @@ function isBilibiliUrl(url) {
   try {
     const parsed = new URL(String(url || "").trim());
     const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    return /^https?:$/.test(parsed.protocol) && (host === "b23.tv" || host === "bilibili.com" || host.endsWith(".bilibili.com"));
+    return /^https?:$/.test(parsed.protocol) && (host === "b23.tv" || host === "bili2233.cn" || host === "bilibili.com" || host.endsWith(".bilibili.com"));
   } catch (_) {
     return false;
   }
@@ -29298,7 +29298,7 @@ __name(isSafeAutomaticWebpageUrl, "isSafeAutomaticWebpageUrl");
 function isTrustedAutomaticPlatformUrl(url) {
   if (xArticle.isXUrl(url)) return true;
   const hostname = getHttpUrlHostname(url);
-  return isHostnameWithinDomain(hostname, "mp.weixin.qq.com") || isHostnameWithinDomain(hostname, "feishu.cn") || isHostnameWithinDomain(hostname, "feishu.net") || isHostnameWithinDomain(hostname, "larksuite.com") || isHostnameWithinDomain(hostname, "xiaohongshu.com") || isHostnameWithinDomain(hostname, "xhslink.com") || isHostnameWithinDomain(hostname, "xhslink.cn") || isHostnameWithinDomain(hostname, "douyin.com") || isHostnameWithinDomain(hostname, "iesdouyin.com") || isHostnameWithinDomain(hostname, "amemv.com") || isHostnameWithinDomain(hostname, "bilibili.com") || isHostnameWithinDomain(hostname, "b23.tv") || isHostnameWithinDomain(hostname, "xiaoyuzhoufm.com") || isHostnameWithinDomain(hostname, "xiaoyuzhou.com") || isHostnameWithinDomain(hostname, "zhihu.com") || isHostnameWithinDomain(hostname, "toutiao.com");
+  return isHostnameWithinDomain(hostname, "mp.weixin.qq.com") || isHostnameWithinDomain(hostname, "feishu.cn") || isHostnameWithinDomain(hostname, "feishu.net") || isHostnameWithinDomain(hostname, "larksuite.com") || isHostnameWithinDomain(hostname, "xiaohongshu.com") || isHostnameWithinDomain(hostname, "xhslink.com") || isHostnameWithinDomain(hostname, "xhslink.cn") || isHostnameWithinDomain(hostname, "douyin.com") || isHostnameWithinDomain(hostname, "iesdouyin.com") || isHostnameWithinDomain(hostname, "amemv.com") || isHostnameWithinDomain(hostname, "bilibili.com") || isHostnameWithinDomain(hostname, "b23.tv") || isHostnameWithinDomain(hostname, "bili2233.cn") || isHostnameWithinDomain(hostname, "xiaoyuzhoufm.com") || isHostnameWithinDomain(hostname, "xiaoyuzhou.com") || isHostnameWithinDomain(hostname, "zhihu.com") || isHostnameWithinDomain(hostname, "toutiao.com");
 }
 __name(isTrustedAutomaticPlatformUrl, "isTrustedAutomaticPlatformUrl");
 function extractAutomaticWebpageUrlCandidates(text) {
@@ -29705,7 +29705,7 @@ async function resolveRedirectUrl(url, maxRedirects = 5, method = "HEAD") {
 __name(resolveRedirectUrl, "resolveRedirectUrl");
 function shouldResolvePlatformRedirect(url) {
   const text = String(url || "").toLowerCase();
-  return text.includes("b23.tv") || text.includes("v.douyin.com") || isXiaohongshuShortLinkUrl(url) || /weixin\.qq\.com\/sph\//i.test(text);
+  return text.includes("b23.tv") || text.includes("bili2233.cn") || text.includes("v.douyin.com") || isXiaohongshuShortLinkUrl(url) || /weixin\.qq\.com\/sph\//i.test(text);
 }
 __name(shouldResolvePlatformRedirect, "shouldResolvePlatformRedirect");
 function getUrlHostname(url) {

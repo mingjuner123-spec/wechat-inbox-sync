@@ -127,6 +127,14 @@ assert.strictEqual(
   'short greeting sentences must be skipped when a meaningful sentence follows',
 );
 assert.strictEqual(getTranscriptionSourcePrefix(transcriptFallbackRecord), 'B站');
+assert.strictEqual(
+  getTranscriptionSourcePrefix({
+    type: 'webpage',
+    metadata: { url: 'https://bili2233.cn/Vnfskwl' },
+  }),
+  'B站',
+  'bili2233.cn short links must resolve to the B站 prefix',
+);
 
 const fileFallbackRecord = {
   type: 'file',
