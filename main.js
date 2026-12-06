@@ -3580,6 +3580,7 @@ var require_failure_reason_utils = __commonJS({
       LOCAL_TRANSCRIPTION_BINDING_REQUIRED: ["本地转写需要有效绑定。", "请在插件设置中检查当前绑定状态后重试，不要提交绑定令牌。"],
       LOCAL_COMPONENT_SETUP_REQUIRED: ["本地转写组件尚未就绪。", "请在插件设置中完成所需组件安装或修复后重试。"],
       LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL: ["插件检测到 Windows 智能应用控制已开启，本地组件在预检时暂停。", "请保留安全设置和任务编号，以便排查组件兼容性。"],
+      RECORD_PROCESSING_TIMEOUT: ["单条记录处理超时。", "插件已跳过并继续处理后续记录；请在小程序里重试这条记录。"],
       NODE_HTTP_TIMEOUT: ["处理所需的网络请求超时。", "请在网络恢复后重试；若持续失败，保留此任务编号排查请求环节，无需因此重装转写组件。"],
       MEDIA_DOWNLOAD_INTERRUPTED: ["媒体下载中断，未完成下载。", "请在网络恢复后重试；仍失败时保留任务编号排查媒体链接与下载环节。"],
       ERR_SSL_BAD_PACKET_LENGTH: ["下载连接的 TLS 通信失败。", "请检查当前网络或代理后重试，保留安全证书校验。"],
@@ -19892,6 +19893,7 @@ var require_sync_lifecycle_utils = __commonJS({
       LOCAL_TRANSCRIPTION_BINDING_REQUIRED: "请先完成小程序与插件绑定，再重新同步。",
       LOCAL_COMPONENT_SETUP_REQUIRED: "本地转写组件未就绪，请在插件设置安装或更新组件后重试。",
       LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL: "插件检测到 Windows 智能应用控制已开启，本地组件在预检时暂停。请保留安全设置和任务编号。",
+      RECORD_PROCESSING_TIMEOUT: "单条记录处理超时，已跳过并继续后续记录；请在小程序里重试这条记录。",
       DOUYIN_LOGIN_REQUIRED: "请在插件设置中登录抖音后重试。",
       DOUYIN_RESOLVER_NOT_INSTALLED: "抖音解析组件未就绪，请在插件设置安装或更新组件后重试。",
       CLOUD_FALLBACK_SUBMIT_FAILED: "本地提取失败，云端兜底暂未接收任务；请保持插件联网，稍后重试。",
@@ -25141,7 +25143,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.44";
+var PLUGIN_RUNTIME_VERSION = "1.4.45";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -25251,6 +25253,7 @@ var LOCAL_CHANNELS_VAD_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1e3;
 var LOCAL_CHANNELS_VAD_DOWNLOAD_IDLE_TIMEOUT_MS = 60 * 1e3;
 var LOCAL_CHANNELS_VAD_FAILURE_BACKOFF_MS = 5 * 60 * 1e3;
 var LOCAL_ASR_INSTALL_TIMEOUT_MS = 20 * 60 * 1e3;
+var RECORD_PROCESSING_TIMEOUT_MS = 8 * 60 * 1e3;
 var LOCAL_ASR_INSTALL_STALL_TIMEOUT_MS = 10 * 60 * 1e3;
 var LOCAL_ASR_INSTALL_POLL_INTERVAL_MS = 5 * 1e3;
 var PRO_SETUP_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1e3;
@@ -43742,7 +43745,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       }
       return failureScope.boundedDiagnostic(lines.join("\n"), 16384);
     }
-    for (const failure of failures) {
+    const failureSummaryLimit = detailed ? 40 : 20;
+    const summarizedFailures = failures.slice(0, failureSummaryLimit);
+    for (const failure of summarizedFailures) {
       lines.push(
         "",
         "记录 ID：" + failure.recordId,
@@ -43753,12 +43758,22 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       const sourceUrl = sanitizeSourceLink(failure.sourceUrl);
       if (sourceUrl) lines.push("原始分享链接：" + sourceUrl);
     }
+    if (failures.length > summarizedFailures.length) {
+      lines.push("", `还有 ${failures.length - summarizedFailures.length} 条更早的失败记录已省略；请先处理最近的记录。`);
+    }
+    if (this.lastSyncDiagnostic) {
+      lines.push("", "最近同步状态：", [
+        this.lastSyncDiagnostic.stage || "",
+        this.lastSyncDiagnostic.status || "",
+        this.lastSyncDiagnostic.error ? "：" + asrRecovery.diagnosticRedact(String(this.lastSyncDiagnostic.error), this.settings) : ""
+      ].join(" ").trim());
+    }
     const append = /* @__PURE__ */ __name((title, value) => {
       if (!value || Array.isArray(value) && !value.length) return;
       const text = asrRecovery.diagnosticRedact(JSON.stringify(value, null, detailed ? 2 : 0), this.settings);
       lines.push("", title, failureScope.boundedDiagnostic(text, detailed ? 8192 : 2048));
     }, "append");
-    for (const failure of failures) {
+    for (const failure of summarizedFailures) {
       if (failure.diagnostic) append("该记录失败细节：" + failure.recordId, failure.diagnostic);
     }
     const resolutions = failureScope.relatedFailureRows(douyinDiagnostic.read(asrRoot), failures);
@@ -53560,6 +53575,11 @@ ${finalized.markdown}
       if (this.autoSyncDisposed || this.backgroundSyncActive && this.settings.autoSyncEnabled === false) break;
       const retryKey = `completion:${this.getAutoSyncRecordKey(binding, item.recordId)}`;
       if (this.backgroundSyncActive && this.autoSyncController && !this.autoSyncController.canRetry(retryKey)) continue;
+      const attemptAt = Date.parse(item.updatedAt || item.createdAt || "");
+      if (Number.isFinite(attemptAt) && Date.now() - attemptAt > 7 * 24 * 60 * 60 * 1e3) {
+        await this.clearPendingSyncLifecycleAttemptBestEffort(binding, item.recordId);
+        continue;
+      }
       try {
         if (item.stage === "cloud-fallback") {
           continue;
@@ -53698,7 +53718,16 @@ ${finalized.markdown}
     } catch (_) {
     }
     this.showSyncProgress({ bindingLabel, stage: "fetching" });
-    const payload = await this.requestJson("/records?status=pending", "GET", {}, binding);
+    const recordsAbort = new AbortController();
+    const recordsTimer = setTimeout(() => recordsAbort.abort(), 3e4);
+    let payload;
+    try {
+      payload = await this.requestJson("/records?status=pending", "GET", {}, binding, {
+        signal: recordsAbort.signal
+      });
+    } finally {
+      clearTimeout(recordsTimer);
+    }
     let records = payload.data || [];
     const cloudFallbackPoll = await this.pollCloudFallbackJobs(binding, records);
     records = cloudFallbackPoll.records;
@@ -53789,6 +53818,16 @@ ${finalized.markdown}
         continue;
       }
       const processingAbortController = new AbortController();
+      let recordProcessingTimedOut = false;
+      const processingTimeout = setTimeout(() => {
+        recordProcessingTimedOut = true;
+        try {
+          processingAbortController.abort(Object.assign(new Error("单条记录处理超时"), {
+            code: "RECORD_PROCESSING_TIMEOUT"
+          }));
+        } catch (_) {
+        }
+      }, RECORD_PROCESSING_TIMEOUT_MS);
       const processingProgress = {
         ...progress,
         signal: processingAbortController.signal
@@ -53981,6 +54020,11 @@ ${finalized.markdown}
           if (clearWarning) completionWarnings.push({ recordId: item.recordId, ...clearWarning });
         }
       } catch (error) {
+        if (recordProcessingTimedOut && (!error || error.code !== "CLOUD_FALLBACK_QUEUED")) {
+          error = Object.assign(new Error("单条记录处理超时（超过 8 分钟），已标记失败并继续下一条；请在小程序里重试这条记录。"), {
+            code: "RECORD_PROCESSING_TIMEOUT"
+          });
+        }
         if (localCommitFact) {
           completionWarnings.push({
             recordId: String(localCommitFact.recordId || recordId || "").trim(),
@@ -54126,6 +54170,7 @@ ${finalized.markdown}
         });
         failed.push(failedItem);
       } finally {
+        clearTimeout(processingTimeout);
         if (this.currentProcessingAbortController === processingAbortController) {
           this.currentProcessingAbortController = null;
         }

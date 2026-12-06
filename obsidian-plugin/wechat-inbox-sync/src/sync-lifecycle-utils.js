@@ -15,6 +15,7 @@ const SYNC_LIFECYCLE_FAILURE_MESSAGES = Object.freeze({
   LOCAL_TRANSCRIPTION_BINDING_REQUIRED: "请先完成小程序与插件绑定，再重新同步。",
   LOCAL_COMPONENT_SETUP_REQUIRED: "本地转写组件未就绪，请在插件设置安装或更新组件后重试。",
   LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL: "插件检测到 Windows 智能应用控制已开启，本地组件在预检时暂停。请保留安全设置和任务编号。",
+  RECORD_PROCESSING_TIMEOUT: "单条记录处理超时，已跳过并继续后续记录；请在小程序里重试这条记录。",
   DOUYIN_LOGIN_REQUIRED: "请在插件设置中登录抖音后重试。",
   DOUYIN_RESOLVER_NOT_INSTALLED: "抖音解析组件未就绪，请在插件设置安装或更新组件后重试。",
   CLOUD_FALLBACK_SUBMIT_FAILED: "本地提取失败，云端兜底暂未接收任务；请保持插件联网，稍后重试。",

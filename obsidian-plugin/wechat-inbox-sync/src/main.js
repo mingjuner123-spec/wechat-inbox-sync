@@ -411,7 +411,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.44';
+const PLUGIN_RUNTIME_VERSION = '1.4.45';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -522,6 +522,9 @@ const LOCAL_CHANNELS_VAD_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const LOCAL_CHANNELS_VAD_DOWNLOAD_IDLE_TIMEOUT_MS = 60 * 1000;
 const LOCAL_CHANNELS_VAD_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 const LOCAL_ASR_INSTALL_TIMEOUT_MS = 20 * 60 * 1000;
+// A stuck platform request must not block the whole sync queue. The server
+// lease is 10 minutes; stop one record before that and move on.
+const RECORD_PROCESSING_TIMEOUT_MS = 8 * 60 * 1000;
 const LOCAL_ASR_INSTALL_STALL_TIMEOUT_MS = 10 * 60 * 1000;
 const LOCAL_ASR_INSTALL_POLL_INTERVAL_MS = 5 * 1000;
 const PRO_SETUP_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -21562,7 +21565,10 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
     // Summaries come first, before bounded details. Do not export the raw poll
     // summary: it contains successful records and unrelated historical logs.
-    for (const failure of failures) {
+    // A long failure history must not crowd out the current sync state.
+    const failureSummaryLimit = detailed ? 40 : 20;
+    const summarizedFailures = failures.slice(0, failureSummaryLimit);
+    for (const failure of summarizedFailures) {
       lines.push('', '记录 ID：' + failure.recordId,
         '失败时间：' + (failure.failedAt || '未知'),
         '失败阶段：' + (failure.stage || '未知') + (failure.code ? ' / ' + failure.code : ''),
@@ -21570,12 +21576,24 @@ class WechatObsidianInboxPlugin extends Plugin {
       const sourceUrl = sanitizeSourceLink(failure.sourceUrl);
       if (sourceUrl) lines.push('原始分享链接：' + sourceUrl);
     }
+    if (failures.length > summarizedFailures.length) {
+      lines.push('', `还有 ${failures.length - summarizedFailures.length} 条更早的失败记录已省略；请先处理最近的记录。`);
+    }
+    if (this.lastSyncDiagnostic) {
+      lines.push('', '最近同步状态：', [
+        this.lastSyncDiagnostic.stage || '',
+        this.lastSyncDiagnostic.status || '',
+        this.lastSyncDiagnostic.error
+          ? '：' + asrRecovery.diagnosticRedact(String(this.lastSyncDiagnostic.error), this.settings)
+          : '',
+      ].join(' ').trim());
+    }
     const append = (title, value) => {
       if (!value || (Array.isArray(value) && !value.length)) return;
       const text = asrRecovery.diagnosticRedact(JSON.stringify(value, null, detailed ? 2 : 0), this.settings);
       lines.push('', title, failureScope.boundedDiagnostic(text, detailed ? 8192 : 2048));
     };
-    for (const failure of failures) {
+    for (const failure of summarizedFailures) {
       if (failure.diagnostic) append('该记录失败细节：' + failure.recordId, failure.diagnostic);
     }
     const resolutions = failureScope.relatedFailureRows(douyinDiagnostic.read(asrRoot), failures);
@@ -32126,6 +32144,11 @@ class WechatObsidianInboxPlugin extends Plugin {
       if (this.autoSyncDisposed || (this.backgroundSyncActive && this.settings.autoSyncEnabled === false)) break;
       const retryKey = `completion:${this.getAutoSyncRecordKey(binding, item.recordId)}`;
       if (this.backgroundSyncActive && this.autoSyncController && !this.autoSyncController.canRetry(retryKey)) continue;
+      const attemptAt = Date.parse(item.updatedAt || item.createdAt || '');
+      if (Number.isFinite(attemptAt) && Date.now() - attemptAt > 7 * 24 * 60 * 60 * 1000) {
+        await this.clearPendingSyncLifecycleAttemptBestEffort(binding, item.recordId);
+        continue;
+      }
       try {
         if (item.stage === 'cloud-fallback') {
           // The server record is intentionally still leased while the cloud
@@ -32284,7 +32307,16 @@ class WechatObsidianInboxPlugin extends Plugin {
       await this.flushCloudFallbackAcks(binding);
     } catch (_) { /* A release retry must never block syncing. */ }
     this.showSyncProgress({ bindingLabel, stage: 'fetching' });
-    const payload = await this.requestJson('/records?status=pending', 'GET', {}, binding);
+    const recordsAbort = new AbortController();
+    const recordsTimer = setTimeout(() => recordsAbort.abort(), 30000);
+    let payload;
+    try {
+      payload = await this.requestJson('/records?status=pending', 'GET', {}, binding, {
+        signal: recordsAbort.signal,
+      });
+    } finally {
+      clearTimeout(recordsTimer);
+    }
     let records = payload.data || [];
     const cloudFallbackPoll = await this.pollCloudFallbackJobs(binding, records);
     records = cloudFallbackPoll.records;
@@ -32399,6 +32431,15 @@ class WechatObsidianInboxPlugin extends Plugin {
         continue;
       }
       const processingAbortController = new AbortController();
+      let recordProcessingTimedOut = false;
+      const processingTimeout = setTimeout(() => {
+        recordProcessingTimedOut = true;
+        try {
+          processingAbortController.abort(Object.assign(new Error('单条记录处理超时'), {
+            code: 'RECORD_PROCESSING_TIMEOUT',
+          }));
+        } catch (_) { /* The attempt is marked failed below. */ }
+      }, RECORD_PROCESSING_TIMEOUT_MS);
       const processingProgress = {
         ...progress,
         signal: processingAbortController.signal,
@@ -32591,6 +32632,11 @@ class WechatObsidianInboxPlugin extends Plugin {
           if (clearWarning) completionWarnings.push({ recordId: item.recordId, ...clearWarning });
         }
       } catch (error) {
+        if (recordProcessingTimedOut && (!error || error.code !== 'CLOUD_FALLBACK_QUEUED')) {
+          error = Object.assign(new Error('单条记录处理超时（超过 8 分钟），已标记失败并继续下一条；请在小程序里重试这条记录。'), {
+            code: 'RECORD_PROCESSING_TIMEOUT',
+          });
+        }
         if (localCommitFact) {
           completionWarnings.push({
             recordId: String(localCommitFact.recordId || recordId || '').trim(),
@@ -32742,6 +32788,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         });
         failed.push(failedItem);
       } finally {
+        clearTimeout(processingTimeout);
         if (this.currentProcessingAbortController === processingAbortController) {
           this.currentProcessingAbortController = null;
         }
