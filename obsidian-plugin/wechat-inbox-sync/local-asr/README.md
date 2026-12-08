@@ -1,6 +1,26 @@
 # 本地转写方案
 
-这个目录用于准备“无 API、本地转写”的 Windows/macOS 方案。插件会把音频/视频先下载到本机临时目录，再调用本地 Whisper 转写，转写完成后删除临时文件。
+这个目录用于准备“无 API、本地转写”的 Windows/macOS 方案。插件会把音频/视频先下载到本机临时目录，再调用本地引擎转写，转写完成后删除临时文件。
+
+## 默认引擎（Windows / macOS）
+
+Windows 和 macOS（Apple 芯片与 Intel）默认使用 SenseVoice-Small int8
+（sherpa-onnx 原生程序 + Silero VAD）：准确度和速度都优于原来的 Whisper small，
+且不需要 Python 环境。macOS 使用 universal2 原生程序，一个安装包同时支持两种架构。
+
+安装脚本：
+
+```text
+install-sensevoice-native.ps1   # Windows：解压原生运行时、模型和 VAD
+install-sensevoice-native.sh    # macOS：同上，只接受插件授权下发的国内下载包
+transcribe-sensevoice.ps1/.sh   # 新的 transcribe.ps1/.sh，解析原生输出并写 .segments / .engine.json
+transcribe-sensevoice-python.ps1# Windows 原生不可用时回退到 Python SenseVoice
+transcribe-whisper.ps1/.sh      # 安装时自动保留的 Whisper 兜底脚本
+```
+
+回退顺序是：原生 SenseVoice → Python SenseVoice（如果存在）→ Whisper。
+`transcribe.ps1` 始终是当前生效的入口，原有 Whisper 实现不会被删除。
+关闭/恢复 SenseVoice 可以运行 `disable-sensevoice.ps1` / `enable-sensevoice.ps1`。
 
 ## Windows 一键安装
 

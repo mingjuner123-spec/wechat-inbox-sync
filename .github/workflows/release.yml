@@ -148,6 +148,12 @@ jobs:
           node tests/plugin-windows-asr-path-self-heal.test.js
           node tests/social-engagement-utils.test.js
           node tests/plugin-marketplace-package.test.js
+          node tests/plugin-sensevoice-upgrade.test.js
+          node tests/plugin-ai-correction-wiring.test.js
+          node tests/transcript-correction-client.test.js
+          node tests/transcript-correction-utils.test.js
+          node tests/transcript-format-untimed.test.js
+          node tests/local-asr-telemetry.test.js
           node tests/plugin-release-identity.test.js
 
       - name: Check governance and plugin JavaScript syntax

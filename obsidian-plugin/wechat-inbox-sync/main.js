@@ -8936,6 +8936,476 @@ var require_local_asr_quality_retry = __commonJS({
   }
 });
 
+// src/transcript-correction-utils.js
+var require_transcript_correction_utils = __commonJS({
+  "src/transcript-correction-utils.js"(exports2, module2) {
+    "use strict";
+    var MAX_CHARS_PER_BATCH = 3e3;
+    var MAX_SEGMENTS_PER_BATCH = 40;
+    var MAX_EDIT_RATIO = 0.2;
+    var SYSTEM_PROMPT = [
+      "你是语音转写文本的校对器。只做校对，不做改写。",
+      "规则：",
+      "1. 只纠正明显的同音字、错别字和专有名词错误；不确定时保留原文。",
+      "2. 只在缺少标点处补充标点；不删除、不移动已有标点。",
+      "3. 不删除口癖、语气词或重复词；不合并、不拆分句子；不调整语序；不增删信息。",
+      "4. 每个片段的字符改动不得超过原片段的 20%；超过时保留原文。",
+      "5. 只输出 JSON，不要输出解释或 Markdown 代码块。",
+      '6. 输出格式：{"segments":[{"id":0,"text":"..."}],"paragraphBreaks":[3,8]}',
+      "7. id 必须与输入一致，顺序和数量不得变化。",
+      "8. paragraphBreaks 是话题切换处的片段 id（在该片段之前换段），必须递增；没有话题切换时输出空数组。"
+    ].join("\n");
+    function toCodePoints(text) {
+      return Array.from(String(text || ""));
+    }
+    __name(toCodePoints, "toCodePoints");
+    function charEditDistance(left, right) {
+      const a = toCodePoints(left);
+      const b = toCodePoints(right);
+      if (!a.length) return b.length;
+      if (!b.length) return a.length;
+      let previous = new Array(b.length + 1);
+      for (let j = 0; j <= b.length; j += 1) previous[j] = j;
+      for (let i = 1; i <= a.length; i += 1) {
+        const current = new Array(b.length + 1);
+        current[0] = i;
+        for (let j = 1; j <= b.length; j += 1) {
+          const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+          current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost);
+        }
+        previous = current;
+      }
+      return previous[b.length];
+    }
+    __name(charEditDistance, "charEditDistance");
+    function normalizeCorrectionSegments(segments) {
+      return (Array.isArray(segments) ? segments : []).map((segment, index) => {
+        const text = String(segment && segment.text || "").trim();
+        if (!text) return null;
+        return {
+          id: index,
+          text,
+          startMs: segment.startMs,
+          endMs: segment.endMs,
+          ...segment.speaker ? { speaker: segment.speaker } : {}
+        };
+      }).filter(Boolean);
+    }
+    __name(normalizeCorrectionSegments, "normalizeCorrectionSegments");
+    function buildCorrectionBatches(segments, options = {}) {
+      const maxChars = Math.max(1, Number(options.maxChars) || MAX_CHARS_PER_BATCH);
+      const maxSegments = Math.max(1, Number(options.maxSegments) || MAX_SEGMENTS_PER_BATCH);
+      const batches = [];
+      let current = [];
+      let chars = 0;
+      for (const segment of normalizeCorrectionSegments(segments)) {
+        const size = toCodePoints(segment.text).length;
+        if (current.length && (chars + size > maxChars || current.length >= maxSegments)) {
+          batches.push(current);
+          current = [];
+          chars = 0;
+        }
+        current.push(segment);
+        chars += size;
+      }
+      if (current.length) batches.push(current);
+      return batches;
+    }
+    __name(buildCorrectionBatches, "buildCorrectionBatches");
+    function buildCorrectionMessages(batch, context = {}) {
+      const lines = batch.map((segment) => `[${segment.id}] ${segment.text}`);
+      const contextLines = [];
+      if (context.before) contextLines.push(`前文（只读）：[${context.before.id}] ${context.before.text}`);
+      if (context.after) contextLines.push(`后文（只读）：[${context.after.id}] ${context.after.text}`);
+      const glossary = (Array.isArray(context.glossary) ? context.glossary : []).map((term) => String(term || "").trim()).filter(Boolean).slice(0, 40);
+      const glossaryLine = glossary.length ? `专有名词（必须按下列写法输出）：${glossary.join("、")}。如果片段里有发音相近的错误写法，纠正为下列写法。` : "";
+      return [
+        { role: "system", content: SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: [
+            ...contextLines,
+            ...contextLines.length ? [""] : [],
+            ...glossaryLine ? [glossaryLine, ""] : [],
+            "请校对以下片段，只输出 JSON：",
+            ...lines
+          ].join("\n")
+        }
+      ];
+    }
+    __name(buildCorrectionMessages, "buildCorrectionMessages");
+    function extractJsonObject(content) {
+      const text = String(content || "").trim();
+      if (!text) throw Object.assign(new Error("AI correction returned empty content"), { code: "CORRECTION_EMPTY" });
+      const unfenced = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+      try {
+        return JSON.parse(unfenced);
+      } catch (_) {
+        const start = unfenced.indexOf("{");
+        const end = unfenced.lastIndexOf("}");
+        if (start < 0 || end <= start) {
+          throw Object.assign(new Error("AI correction returned no JSON object"), { code: "CORRECTION_INVALID_JSON" });
+        }
+        try {
+          return JSON.parse(unfenced.slice(start, end + 1));
+        } catch (error) {
+          throw Object.assign(new Error("AI correction returned invalid JSON"), { code: "CORRECTION_INVALID_JSON" });
+        }
+      }
+    }
+    __name(extractJsonObject, "extractJsonObject");
+    function parseCorrectionResponse(content) {
+      const payload = extractJsonObject(content);
+      if (!payload || !Array.isArray(payload.segments)) {
+        throw Object.assign(new Error("AI correction returned no segments"), { code: "CORRECTION_INVALID_SHAPE" });
+      }
+      const paragraphBreaks = Array.isArray(payload.paragraphBreaks) ? payload.paragraphBreaks.map((value) => Number(value)).filter((value) => Number.isInteger(value) && value > 0).filter((value, index, list) => list.indexOf(value) === index).sort((a, b) => a - b) : [];
+      return { segments: payload.segments, paragraphBreaks };
+    }
+    __name(parseCorrectionResponse, "parseCorrectionResponse");
+    function validateCorrection(batch, payload, options = {}) {
+      const maxRatio = Number(options.maxEditRatio) || MAX_EDIT_RATIO;
+      const items = Array.isArray(payload && payload.segments) ? payload.segments : [];
+      if (items.length !== batch.length) {
+        throw Object.assign(new Error("AI correction changed the segment count"), { code: "CORRECTION_SEGMENT_COUNT" });
+      }
+      const corrected = [];
+      let rejectedCount = 0;
+      for (let index = 0; index < batch.length; index += 1) {
+        const source = batch[index];
+        const item = items[index];
+        const id = Number(item && item.id);
+        const text = String(item && item.text || "").trim();
+        if (id !== source.id || !text) {
+          corrected.push({ ...source, text: source.text });
+          rejectedCount += 1;
+          continue;
+        }
+        const originalLength = Math.max(1, toCodePoints(source.text).length);
+        const ratio = charEditDistance(source.text, text) / originalLength;
+        if (ratio > maxRatio) {
+          corrected.push({ ...source, text: source.text });
+          rejectedCount += 1;
+          continue;
+        }
+        corrected.push({ ...source, text });
+      }
+      return { segments: corrected, rejectedCount };
+    }
+    __name(validateCorrection, "validateCorrection");
+    function applyCorrectionToSegments(originalSegments, correctedSegments) {
+      const correctedById = new Map(correctedSegments.map((segment) => [segment.id, segment.text]));
+      return (Array.isArray(originalSegments) ? originalSegments : []).map((segment, index) => ({
+        ...segment,
+        text: correctedById.get(index) || segment.text
+      }));
+    }
+    __name(applyCorrectionToSegments, "applyCorrectionToSegments");
+    module2.exports = {
+      MAX_CHARS_PER_BATCH,
+      MAX_SEGMENTS_PER_BATCH,
+      MAX_EDIT_RATIO,
+      SYSTEM_PROMPT,
+      charEditDistance,
+      normalizeCorrectionSegments,
+      buildCorrectionBatches,
+      buildCorrectionMessages,
+      parseCorrectionResponse,
+      validateCorrection,
+      applyCorrectionToSegments
+    };
+  }
+});
+
+// src/transcript-correction-client.js
+var require_transcript_correction_client = __commonJS({
+  "src/transcript-correction-client.js"(exports2, module2) {
+    "use strict";
+    var {
+      applyCorrectionToSegments,
+      buildCorrectionBatches,
+      buildCorrectionMessages,
+      normalizeCorrectionSegments,
+      parseCorrectionResponse,
+      validateCorrection
+    } = require_transcript_correction_utils();
+    var DEFAULT_TIMEOUT_MS = 3e4;
+    var DEFAULT_GLOSSARY = [
+      "Obsidian",
+      "Notion",
+      "PARA",
+      "Claude Code",
+      "Codex",
+      "Netcatty",
+      "Termius"
+    ];
+    function readString(value) {
+      return String(value || "").trim();
+    }
+    __name(readString, "readString");
+    function resolveGlossary(glossary) {
+      const custom = (Array.isArray(glossary) ? glossary : []).map((term) => readString(term)).filter(Boolean);
+      return custom.length ? custom : DEFAULT_GLOSSARY;
+    }
+    __name(resolveGlossary, "resolveGlossary");
+    function resolveCorrectionProvider2(settings = {}, options = {}) {
+      if (typeof options.cloudRequest === "function" && settings.aiCorrectionCloud !== false) {
+        return {
+          name: "cloudbase-hunyuan",
+          cloud: true
+        };
+      }
+      const deepseekKey = readString(settings.deepseekApiKey);
+      if (deepseekKey) {
+        return {
+          name: "deepseek",
+          url: readString(settings.deepseekBaseUrl) || "https://api.deepseek.com/v1/chat/completions",
+          model: readString(settings.deepseekModel) || "deepseek-chat",
+          apiKey: deepseekKey
+        };
+      }
+      const aliyunKey = readString(settings.aliyunApiKey);
+      if (aliyunKey) {
+        return {
+          name: "aliyun",
+          url: readString(settings.aliyunBaseUrl) || "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+          model: readString(settings.aliyunModel) || "qwen3.5-omni-plus",
+          apiKey: aliyunKey
+        };
+      }
+      return null;
+    }
+    __name(resolveCorrectionProvider2, "resolveCorrectionProvider");
+    function readResponseContent(response) {
+      const json = response && response.json;
+      if (json && Array.isArray(json.choices) && json.choices[0] && json.choices[0].message) {
+        return json.choices[0].message.content;
+      }
+      if (json && json.output && typeof json.output.text === "string") return json.output.text;
+      if (response && typeof response.text === "string") {
+        try {
+          const parsed = JSON.parse(response.text);
+          if (parsed && Array.isArray(parsed.choices) && parsed.choices[0] && parsed.choices[0].message) {
+            return parsed.choices[0].message.content;
+          }
+        } catch (_) {
+        }
+      }
+      return "";
+    }
+    __name(readResponseContent, "readResponseContent");
+    function withTimeout(promise, timeoutMs) {
+      const ms = Math.max(1e3, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          const timer = setTimeout(() => {
+            const error = new Error("AI correction timed out");
+            error.code = "CORRECTION_TIMEOUT";
+            reject(error);
+          }, ms);
+          if (timer && typeof timer.unref === "function") timer.unref();
+        })
+      ]);
+    }
+    __name(withTimeout, "withTimeout");
+    async function requestCorrectionBatch({ batch, before, after, glossary, provider, requestUrl: requestUrl2, timeoutMs }) {
+      const messages = buildCorrectionMessages(batch, { before, after, glossary });
+      const chars = batch.reduce((total, segment) => total + Array.from(segment.text).length, 0);
+      const body = {
+        model: provider.model,
+        messages,
+        temperature: 0,
+        max_tokens: Math.min(4096, Math.max(512, chars * 2 + 512))
+      };
+      const response = await withTimeout(requestUrl2({
+        url: provider.url,
+        method: "POST",
+        contentType: "application/json",
+        headers: { Authorization: `Bearer ${provider.apiKey}` },
+        body: JSON.stringify(body),
+        throw: false
+      }), timeoutMs);
+      if (response && Number(response.status) >= 400) {
+        const error = new Error(`AI correction HTTP ${response.status}`);
+        error.code = "CORRECTION_HTTP_ERROR";
+        throw error;
+      }
+      const content = readResponseContent(response);
+      const payload = parseCorrectionResponse(content);
+      return validateCorrection(batch, payload);
+    }
+    __name(requestCorrectionBatch, "requestCorrectionBatch");
+    async function requestCloudCorrectionBatch({ batch, glossary, cloudRequest, jobId, timeoutMs }) {
+      const response = await withTimeout(cloudRequest({
+        jobId,
+        segments: batch.map((segment) => ({ id: segment.id, text: segment.text })),
+        glossary
+      }), timeoutMs);
+      if (!response || response.success !== true || !response.data || !Array.isArray(response.data.segments)) {
+        const error = new Error("AI correction cloud request failed");
+        error.code = "CORRECTION_CLOUD_ERROR";
+        throw error;
+      }
+      return validateCorrection(batch, { segments: response.data.segments });
+    }
+    __name(requestCloudCorrectionBatch, "requestCloudCorrectionBatch");
+    async function correctTranscriptSegments2({
+      segments,
+      settings = {},
+      glossary = [],
+      requestUrl: requestUrl2,
+      cloudRequest,
+      jobId,
+      timeoutMs = DEFAULT_TIMEOUT_MS
+    } = {}) {
+      const original = Array.isArray(segments) ? segments : [];
+      if (settings.aiCorrectionEnabled === false) return { segments: original, applied: false, reason: "disabled" };
+      const provider = resolveCorrectionProvider2(settings, { cloudRequest });
+      if (!provider) return { segments: original, applied: false, reason: "no-provider" };
+      const normalized = normalizeCorrectionSegments(original);
+      if (!normalized.length) return { segments: original, applied: false, reason: "no-segments" };
+      const correctedById = /* @__PURE__ */ new Map();
+      let succeededBatches = 0;
+      const effectiveGlossary = resolveGlossary(glossary);
+      const batches = buildCorrectionBatches(normalized);
+      const correctionJobId = readString(jobId) || `correction-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      for (const batch of batches) {
+        const before = normalized[batch[0].id - 1];
+        const after = normalized[batch[batch.length - 1].id + 1];
+        try {
+          const validated = provider.cloud ? await requestCloudCorrectionBatch({
+            batch,
+            glossary: effectiveGlossary,
+            cloudRequest,
+            jobId: correctionJobId,
+            timeoutMs
+          }) : await requestCorrectionBatch({ batch, before, after, glossary: effectiveGlossary, provider, requestUrl: requestUrl2, timeoutMs });
+          for (const segment of validated.segments) correctedById.set(segment.id, segment.text);
+          succeededBatches += 1;
+        } catch (_) {
+        }
+      }
+      if (!succeededBatches) return { segments: original, applied: false, reason: "all-failed" };
+      const correctionItems = normalized.map((segment) => ({
+        ...segment,
+        text: correctedById.has(segment.id) ? correctedById.get(segment.id) : segment.text
+      }));
+      return {
+        segments: applyCorrectionToSegments(original, correctionItems),
+        applied: true,
+        reason: "",
+        provider: provider.name,
+        batches: batches.length
+      };
+    }
+    __name(correctTranscriptSegments2, "correctTranscriptSegments");
+    module2.exports = {
+      DEFAULT_TIMEOUT_MS,
+      DEFAULT_GLOSSARY,
+      resolveCorrectionProvider: resolveCorrectionProvider2,
+      resolveGlossary,
+      readResponseContent,
+      requestCloudCorrectionBatch,
+      correctTranscriptSegments: correctTranscriptSegments2
+    };
+  }
+});
+
+// src/local-asr-telemetry.js
+var require_local_asr_telemetry = __commonJS({
+  "src/local-asr-telemetry.js"(exports2, module2) {
+    "use strict";
+    var crypto2 = require("crypto");
+    var MAX_QUEUE = 100;
+    var MAX_BATCH = 20;
+    var FLUSH_DELAY_MS = 1500;
+    function readString(value) {
+      return String(value || "").trim();
+    }
+    __name(readString, "readString");
+    function createLocalAsrTelemetry2(options = {}) {
+      const send = typeof options.send === "function" ? options.send : null;
+      const now = typeof options.now === "function" ? options.now : () => (/* @__PURE__ */ new Date()).toISOString();
+      const platform = readString(options.platform) || process.platform || "unknown";
+      const arch = readString(options.arch) || process.arch || "unknown";
+      const queue = [];
+      let metadata = {
+        pluginVersion: "",
+        componentVersion: "",
+        engine: "unknown"
+      };
+      let timer = null;
+      let flushing = null;
+      function setMetadata(next = {}) {
+        metadata = {
+          ...metadata,
+          ...next && typeof next === "object" ? next : {}
+        };
+      }
+      __name(setMetadata, "setMetadata");
+      function schedule() {
+        if (!send || timer) return;
+        timer = setTimeout(() => {
+          timer = null;
+          flush().catch(() => {
+          });
+        }, FLUSH_DELAY_MS);
+        if (timer && typeof timer.unref === "function") timer.unref();
+      }
+      __name(schedule, "schedule");
+      function track(event, fields = {}) {
+        if (!send || !event) return;
+        const eventId = `evt-${crypto2.randomUUID()}`;
+        queue.push({
+          eventId,
+          event: String(event),
+          platform,
+          arch,
+          pluginVersion: metadata.pluginVersion,
+          componentVersion: metadata.componentVersion,
+          engine: metadata.engine,
+          ...fields,
+          createdAt: now()
+        });
+        if (queue.length > MAX_QUEUE) queue.splice(0, queue.length - MAX_QUEUE);
+        schedule();
+      }
+      __name(track, "track");
+      async function flush() {
+        if (!send || !queue.length) return { sent: 0 };
+        if (flushing) return await flushing;
+        const batch = queue.splice(0, MAX_BATCH);
+        flushing = (async () => {
+          try {
+            await send(batch);
+            return { sent: batch.length };
+          } catch (_) {
+            queue.unshift(...batch);
+            if (queue.length > MAX_QUEUE) queue.length = MAX_QUEUE;
+            return { sent: 0, queued: queue.length };
+          } finally {
+            flushing = null;
+            if (queue.length) schedule();
+          }
+        })();
+        return await flushing;
+      }
+      __name(flush, "flush");
+      return {
+        track,
+        flush,
+        setMetadata,
+        getQueueSize: /* @__PURE__ */ __name(() => queue.length, "getQueueSize")
+      };
+    }
+    __name(createLocalAsrTelemetry2, "createLocalAsrTelemetry");
+    module2.exports = {
+      createLocalAsrTelemetry: createLocalAsrTelemetry2
+    };
+  }
+});
+
 // src/channels-asr-quality-recovery.js
 var require_channels_asr_quality_recovery = __commonJS({
   "src/channels-asr-quality-recovery.js"(exports2, module2) {
@@ -20329,7 +20799,7 @@ var require_note_output_plan_utils = __commonJS({
     "use strict";
     var { formatTranscriptForReading: formatTranscriptForReading2 } = require_readable_content_utils();
     var { toSimplifiedChinese } = require_transcription_quality_utils();
-    var { buildTranscriptSegmentsMarkdown: buildTranscriptSegmentsMarkdown2, buildUntimedTranscriptMarkdown, transcriptSegmentsCoverText: transcriptSegmentsCoverText2 } = require_transcript_segment_utils();
+    var { buildUntimedTranscriptMarkdown } = require_transcript_segment_utils();
     function requireFunction(value, name) {
       if (typeof value !== "function") {
         throw new TypeError(`note output dependency is required: ${name}`);
@@ -20488,17 +20958,13 @@ var require_note_output_plan_utils = __commonJS({
           const errorText = metadata.transcriptionError || metadata.aiError || "";
           const rawTranscription = formatTranscriptForReading2(toSimplifiedChinese(metadata.transcription || ""));
           const transcription = rawTranscription || (metadata.transcriptionStatus === "failed" ? `语音转写失败。${errorText}` : "未开启语音转写。");
-          const segmentsMarkdown = buildTranscriptSegmentsMarkdown2(metadata.transcriptionSegments || []);
-          const hasFullSegments = segmentsMarkdown && transcriptSegmentsCoverText2(metadata.transcriptionSegments || [], metadata.transcription || "");
-          const useSegments = segmentsMarkdown && (!String(metadata.transcription || "").trim() || hasFullSegments);
-          const untimedTranscript = !useSegments && rawTranscription ? buildUntimedTranscriptMarkdown(rawTranscription) : "";
+          const untimedTranscript = rawTranscription ? buildUntimedTranscriptMarkdown(rawTranscription) : "";
           body = [
-            useSegments || untimedTranscript ? "" : "## 转写全文",
+            untimedTranscript ? "" : "## 转写全文",
             "",
-            useSegments || untimedTranscript ? "" : transcription,
+            untimedTranscript ? "" : transcription,
             "",
             untimedTranscript,
-            useSegments ? segmentsMarkdown : "",
             "## 录音文件",
             "",
             `![[${audioFileName}]]`,
@@ -20641,7 +21107,7 @@ var require_record_body_markdown_utils = __commonJS({
     var { cleanTranscriptionTail: cleanTranscriptionTail2, formatTranscriptForReading: formatTranscriptForReading2 } = require_readable_content_utils();
     var { toSimplifiedChinese, NO_SPEECH_SAVED_MESSAGE, isRecognizedNoSpeechMetadata: isRecognizedNoSpeechMetadata2 } = require_transcription_quality_utils();
     var { QUALITY_NOTICE_START, QUALITY_NOTICE_END, QUALITY_PARTIAL_NOTICE: QUALITY_PARTIAL_NOTICE2 } = require_transcription_partial_note_utils();
-    var { buildTranscriptSegmentsMarkdown: buildTranscriptSegmentsMarkdown2, buildUntimedTranscriptMarkdown, normalizeTranscriptSegments: normalizeTranscriptSegments2, transcriptSegmentsCoverText: transcriptSegmentsCoverText2 } = require_transcript_segment_utils();
+    var { buildUntimedTranscriptMarkdown, normalizeTranscriptSegments: normalizeTranscriptSegments2 } = require_transcript_segment_utils();
     function requireFunction(value, name) {
       if (typeof value !== "function") {
         throw new TypeError(`record body markdown dependency is required: ${name}`);
@@ -20681,10 +21147,6 @@ var require_record_body_markdown_utils = __commonJS({
         const isCloudPending = ["queued", "processing"].includes(status) && String(transcriptionSource || "").includes("cloud");
         const rawTranscription = formatTranscriptForReading2(toSimplifiedChinese(transcription));
         const content = rawTranscription || (status === "failed" ? `转写失败。${transcriptionError || "未能提取到视频/音频文案。"}` : isCloudPending ? "云端转写中，下次同步会自动更新。" : "转写处理中，或未配置可用的转写方案。");
-        const segmentsMarkdown = buildTranscriptSegmentsMarkdown2(transcriptionSegments);
-        if (segmentsMarkdown && (!String(transcription || "").trim() || transcriptSegmentsCoverText2(transcriptionSegments, transcription))) {
-          return segmentsMarkdown;
-        }
         if (rawTranscription) return buildUntimedTranscriptMarkdown(rawTranscription);
         return [
           "## 口播/音频文案",
@@ -20922,23 +21384,17 @@ ${NO_SPEECH_SAVED_MESSAGE}
         if (transcriptionStatus || transcription) {
           const transcriptionError = metadata.transcriptionError || "";
           const content = transcription || (transcriptionStatus === "failed" ? `转写失败。${transcriptionError || "未能提取到音视频文案。"}` : "转写处理中，或未配置可用的转写方案。");
-          const segmentsMarkdown = buildTranscriptSegmentsMarkdown2(metadata.transcriptionSegments || []);
-          const hasFullSegments = segmentsMarkdown && transcriptSegmentsCoverText2(metadata.transcriptionSegments || [], metadata.transcription || "");
-          const useSegments = segmentsMarkdown && (!transcription || hasFullSegments);
-          const untimedTranscript = !useSegments && transcription ? buildUntimedTranscriptMarkdown(transcription) : "";
+          const untimedTranscript = transcription ? buildUntimedTranscriptMarkdown(transcription) : "";
           return [
             `文件名：${fileName}`,
             attachmentLine,
             fileID ? `云端文件：${fileID}` : "",
             metadata.transcriptionSource ? `转写来源：${metadata.transcriptionSource}` : "",
             "",
-            useSegments || untimedTranscript ? "" : "## 口播/音频文案",
+            untimedTranscript ? "" : "## 口播/音频文案",
             "",
-            useSegments || untimedTranscript ? "" : content,
-            untimedTranscript,
-            "",
-            useSegments ? segmentsMarkdown : "",
-            ""
+            untimedTranscript ? "" : content,
+            untimedTranscript
           ].filter((line) => line !== "").join("\n");
         }
         const fallback = status === "failed" ? `文件转 Markdown 失败，已保存文件信息。${errorText ? `
@@ -24803,6 +25259,8 @@ var asrDiagnosticEvidence = require_asr_diagnostic_evidence();
 var { formatCompactSyncDiagnostic } = require_compact_sync_diagnostic();
 var failureScope = require_failure_diagnostic_scope();
 var { runLocalAsrWithQualityRetry, shouldRetryLocalAsrQualityFailure } = require_local_asr_quality_retry();
+var { correctTranscriptSegments, resolveCorrectionProvider } = require_transcript_correction_client();
+var { createLocalAsrTelemetry } = require_local_asr_telemetry();
 var { inspectChannelsVadAssets, runChannelsQualityRecovery } = require_channels_asr_quality_recovery();
 var {
   inspectCachedChannelsVadAssets,
@@ -25143,7 +25601,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.46";
+var PLUGIN_RUNTIME_VERSION = "1.4.47";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -25236,6 +25694,11 @@ var LOCAL_COMPONENT_ASSET_ENV_KEYS = Object.freeze({
   ocr: Object.freeze({
     "python-runtime": "WECHAT_INBOX_OCR_PYTHON_RUNTIME_URL",
     wheelhouse: "WECHAT_INBOX_OCR_WHEELHOUSE_URL"
+  }),
+  // Separate component so older clients, which reject unknown asset ids in the
+  // `asr` manifest, never receive the SenseVoice package.
+  "asr-sensevoice": Object.freeze({
+    "sensevoice-native": "WECHAT_INBOX_SENSEVOICE_ZIP_URL"
   }),
   "channels-vad": Object.freeze({
     "vad-segmenter": "WECHAT_INBOX_CHANNELS_VAD_SEGMENTER_URL",
@@ -25332,6 +25795,8 @@ var DEFAULT_SETTINGS = {
   autoSyncEnabled: true,
   autoSyncStoppedRecords: [],
   aiProvider: "off",
+  aiCorrectionEnabled: true,
+  senseVoiceUpgradePromptShown: false,
   transcriptionLanguage: "zh",
   aiMetadataEnabled: true,
   xiaohongshuCommentsEnabled: true,
@@ -25627,7 +26092,9 @@ function buildLocalComponentRefreshPlan(readiness = {}, options = {}) {
     requireOcr: ocrMissing || ocrUpdateRecommended,
     requireResolver: resolverMissing || checkResolverUpdates,
     forceResolver: checkResolverUpdates,
-    forceAsr: asrUpdateRecommended,
+    // A missing SenseVoice engine only needs the light native upgrade; a
+    // legacy transcribe script still goes through the full component install.
+    forceAsr: asrUpdateRecommended && asrStatus.scriptUpgradeRecommended !== false,
     forceOcr: ocrUpdateRecommended,
     missingComponents,
     updateComponents,
@@ -25864,6 +26331,12 @@ function getLocalAsrScriptVersionStatus(scriptPath, fileSystem = fs) {
         scriptOutdated: true
       };
     }
+    if (source.includes('$SenseVoiceEngineVersion = "sensevoice-native-v1"') || source.includes('SENSEVOICE_ENGINE_VERSION="sensevoice-native-v1"')) {
+      return {
+        scriptVersion: "sensevoice-native-v1",
+        scriptOutdated: false
+      };
+    }
     if (hasDiagnosticsProcessAsrRuntimeFeatures(source, {
       nativeProcessRunnerVersion: "diagnostics-process-v2",
       requireHandleInitialization: true
@@ -26014,6 +26487,13 @@ function getLocalAsrInstallStatus(installRoot = getLocalAsrInstallRoot(), exists
   const ffmpegPath = findFirstExistingPath(ffmpegCandidates, exists) || (exists === fs.existsSync ? findFileRecursive(path.join(installRoot, "ffmpeg"), (filePath, name) => name === ffmpegName) : "") || (exists === fs.existsSync ? findFileRecursive(path.join(installRoot, "bin"), (filePath, name) => name === ffmpegName) : "");
   const hasWhisper = Boolean(whisperPath);
   const hasFfmpeg = Boolean(ffmpegPath);
+  const isWindows = platform === "win32";
+  const senseVoiceExeName = isMac ? "sherpa-onnx-vad-with-offline-asr" : "sherpa-onnx-vad-with-offline-asr.exe";
+  const senseVoiceExe = joinLocalAsrPath(platform, installRoot, "sensevoice-native", "bin", senseVoiceExeName);
+  const senseVoiceModel = joinLocalAsrPath(platform, installRoot, "sensevoice-native", "models", "sensevoice", "model.int8.onnx");
+  const senseVoiceTokens = joinLocalAsrPath(platform, installRoot, "sensevoice-native", "models", "sensevoice", "tokens.txt");
+  const senseVoiceVad = joinLocalAsrPath(platform, installRoot, "sensevoice-native", "models", "silero_vad.onnx");
+  const senseVoiceReady = !isWindows && !isMac || exists(senseVoiceExe) && exists(senseVoiceModel) && exists(senseVoiceTokens) && exists(senseVoiceVad);
   const missingReasons = [];
   if (!hasTranscribeScript) missingReasons.push("转写脚本未找到，请重新安装/更新本地转写组件");
   if (scriptVersionStatus.scriptOutdated) missingReasons.push("转写脚本过旧，请重新安装/更新本地转写组件");
@@ -26029,10 +26509,10 @@ function getLocalAsrInstallStatus(installRoot = getLocalAsrInstallRoot(), exists
     hasTranscribeScript,
     scriptVersion: scriptVersionStatus.scriptVersion,
     scriptOutdated: scriptVersionStatus.scriptOutdated,
-    ...scriptVersionStatus.upgradeRecommended === void 0 ? {} : {
-      upgradeRecommended: Boolean(scriptVersionStatus.upgradeRecommended),
-      compatibilityMode: scriptVersionStatus.compatibilityMode || "current"
-    },
+    senseVoiceReady,
+    scriptUpgradeRecommended: Boolean(scriptVersionStatus.upgradeRecommended),
+    upgradeRecommended: Boolean(scriptVersionStatus.upgradeRecommended) || (isWindows || isMac) && !senseVoiceReady,
+    compatibilityMode: scriptVersionStatus.compatibilityMode || "current",
     hasWhisper,
     hasFfmpeg,
     hasModel,
@@ -26605,7 +27085,8 @@ function runWindowsLocalAsrInstaller(installerPath, installRoot, processEnv, opt
     "-File",
     installerPath,
     "-InstallRoot",
-    installRoot
+    installRoot,
+    ...Array.isArray(options.extraArgs) ? options.extraArgs : []
   ];
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -26699,6 +27180,29 @@ ${stopError.message || stopError}`;
   });
 }
 __name(runWindowsLocalAsrInstaller, "runWindowsLocalAsrInstaller");
+function runMacLocalAsrInstaller(installerPath, args = [], processEnv = process.env, options = {}) {
+  const execFile = options.execFile || childProcess.execFile;
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : LOCAL_ASR_INSTALL_TIMEOUT_MS;
+  return new Promise((resolve, reject) => {
+    execFile("/bin/bash", [installerPath, ...Array.isArray(args) ? args : []], {
+      timeout: timeoutMs,
+      maxBuffer: 20 * 1024 * 1024,
+      env: processEnv
+    }, (error, stdout, stderr) => {
+      if (error) {
+        error.stdout = stdout;
+        error.stderr = stderr;
+        reject(error);
+        return;
+      }
+      resolve({
+        stdout: String(stdout || ""),
+        stderr: String(stderr || "")
+      });
+    });
+  });
+}
+__name(runMacLocalAsrInstaller, "runMacLocalAsrInstaller");
 function buildLocalOcrInstallCommand(installerPath, platform = os.platform(), installRoot = "") {
   if (getLocalAsrPlatform(platform) === "darwin" || String(installerPath || "").endsWith(".sh")) {
     return `/bin/bash ${quoteCommandPath(installerPath)}`;
@@ -27787,6 +28291,7 @@ function mergeSettings(savedSettings, platform = os.platform()) {
   merged.autoSyncEnabled = merged.autoSyncEnabled !== false;
   merged.autoSyncStoppedRecords = Array.isArray(merged.autoSyncStoppedRecords) ? [...new Set(merged.autoSyncStoppedRecords.filter((key) => typeof key === "string" && /^[a-f0-9]{64}$/.test(key)))] : [];
   merged.aiProvider = AI_PROVIDER_NAMES[merged.aiProvider] ? merged.aiProvider : DEFAULT_SETTINGS.aiProvider;
+  merged.aiCorrectionEnabled = merged.aiCorrectionEnabled !== false;
   merged.xTranslationEnabled = merged.xTranslationEnabled === true;
   merged.xSummaryEnabled = merged.xSummaryEnabled === true;
   for (const key of ["xAiApiKey", "xAiBaseUrl", "xAiModel"]) {
@@ -35220,15 +35725,49 @@ __name(htmlToMarkdown, "htmlToMarkdown");
 async function readTranscriptSegmentsSidecar(outputPath) {
   const output = String(outputPath || "").trim();
   if (!output) return [];
-  const sidecarPath = output.replace(/\.txt$/i, "") + ".segments.json";
+  const base = output.replace(/\.txt$/i, "");
   try {
-    const text = await fs.promises.readFile(sidecarPath, "utf8");
+    const text = await fs.promises.readFile(`${base}.segments.json`, "utf8");
     return parseTranscriptSegmentsSidecar(text);
+  } catch (error) {
+  }
+  try {
+    const text = await fs.promises.readFile(`${base}.segments.tsv`, "utf8");
+    return String(text).replace(/^﻿/, "").split(/\r?\n/).map((line) => {
+      const parts = line.split("	");
+      if (parts.length < 3) return null;
+      const startMs = Math.round(Number(parts[0]) * 1e3);
+      const endMs = Math.round(Number(parts[1]) * 1e3);
+      const segmentText = parts.slice(2).join("	").trim();
+      if (!segmentText || !Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+      return {
+        startMs: Math.max(0, startMs),
+        endMs: Math.max(startMs, endMs),
+        text: segmentText
+      };
+    }).filter(Boolean);
   } catch (error) {
     return [];
   }
 }
 __name(readTranscriptSegmentsSidecar, "readTranscriptSegmentsSidecar");
+async function readTranscriptEngineSidecar(outputPath) {
+  const output = String(outputPath || "").trim();
+  if (!output) return null;
+  const sidecarPath = output.replace(/\.txt$/i, "") + ".engine.json";
+  try {
+    const text = await fs.promises.readFile(sidecarPath, "utf8");
+    const payload = JSON.parse(String(text).replace(/^﻿/, ""));
+    return {
+      engine: String(payload && payload.engine || "unknown"),
+      fallback: Boolean(payload && payload.fallback === true),
+      reason: String(payload && payload.reason || "")
+    };
+  } catch (error) {
+    return null;
+  }
+}
+__name(readTranscriptEngineSidecar, "readTranscriptEngineSidecar");
 function getElectronBrowserWindow() {
   try {
     const electron = require("electron");
@@ -40113,6 +40652,67 @@ function showLocalComponentInstallConfirm(app, message) {
   });
 }
 __name(showLocalComponentInstallConfirm, "showLocalComponentInstallConfirm");
+var _SenseVoiceUpgradeModal = class _SenseVoiceUpgradeModal extends LocalComponentInstallConfirmModalBase {
+  constructor(app, options = {}) {
+    super(app);
+    this.resolve = typeof options.resolve === "function" ? options.resolve : () => {
+    };
+    this.finished = false;
+  }
+  finish(value) {
+    if (this.finished) return;
+    this.finished = true;
+    this.resolve(Boolean(value));
+    this.close();
+  }
+  onOpen() {
+    const contentEl = this.contentEl;
+    if (!contentEl) return;
+    contentEl.empty();
+    contentEl.createEl("h3", { text: "本地转写引擎可升级" });
+    [
+      "SenseVoice 引擎识别更快、中文更准，并保留英文单词之间的空格。",
+      "升级后原有 whisper 引擎会继续保留作为兜底，升级期间现有转写仍可使用。",
+      "升级需要一次性下载约 200MB，建议在网络较好的时候进行。"
+    ].forEach((line) => contentEl.createEl("p", { text: line }));
+    const buttonRow = contentEl.createDiv({ cls: "wechat-inbox-sync-modal-actions" });
+    const upgradeButton = buttonRow.createEl("button", { text: "立即升级" });
+    upgradeButton.type = "button";
+    if (typeof upgradeButton.addClass === "function") {
+      upgradeButton.addClass("mod-cta");
+    } else {
+      upgradeButton.className = `${upgradeButton.className || ""} mod-cta`.trim();
+    }
+    upgradeButton.addEventListener("click", (event) => {
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      this.finish(true);
+    });
+    const laterButton = buttonRow.createEl("button", { text: "以后再说" });
+    laterButton.type = "button";
+    laterButton.addEventListener("click", (event) => {
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      this.finish(false);
+    });
+  }
+  onClose() {
+    if (this.contentEl) this.contentEl.empty();
+    if (!this.finished) {
+      this.finished = true;
+      this.resolve(false);
+    }
+  }
+};
+__name(_SenseVoiceUpgradeModal, "SenseVoiceUpgradeModal");
+var SenseVoiceUpgradeModal = _SenseVoiceUpgradeModal;
+function showSenseVoiceUpgradePrompt(app) {
+  if (!Modal || !app) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    new SenseVoiceUpgradeModal(app, { resolve }).open();
+  });
+}
+__name(showSenseVoiceUpgradePrompt, "showSenseVoiceUpgradePrompt");
 var _LocalComponentInstallFailureModal = class _LocalComponentInstallFailureModal extends LocalComponentInstallConfirmModalBase {
   constructor(app, options = {}) {
     super(app);
@@ -40531,6 +41131,19 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     if (!savedSettings || !savedSettings.clientId || shouldPersistNormalizedInboxDir(savedSettings, this.settings) || shouldPersistAutoLocalAsrPlatform(savedSettings) || diagnosticOutboxNeedsPersistence) {
       await this.saveData(this.settings);
     }
+    this.localAsrTelemetry = createLocalAsrTelemetry({
+      send: /* @__PURE__ */ __name((events) => this.reportLocalAsrTelemetry(events), "send"),
+      platform: process.platform,
+      arch: process.arch
+    });
+    this.localAsrTelemetry.setMetadata({
+      pluginVersion: this.manifest && this.manifest.version ? this.manifest.version : "",
+      engine: this.getLocalAsrEngineKind()
+    });
+    this.register(() => {
+      if (this.localAsrTelemetry) this.localAsrTelemetry.flush().catch(() => {
+      });
+    });
     this.lastSyncDiagnostic = null;
     this.lastXiaohongshuBrowserDiagnostic = null;
     this.syncStatusBar = typeof this.addStatusBarItem === "function" ? this.addStatusBarItem() : null;
@@ -40555,6 +41168,17 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       if (this.syncDiagnosticReporter) this.syncDiagnosticReporter.dispose();
     });
     this.startFeishuImageDisplay();
+    {
+      const layoutWorkspace = this.app && this.app.workspace;
+      if (layoutWorkspace && typeof layoutWorkspace.onLayoutReady === "function") {
+        layoutWorkspace.onLayoutReady(() => {
+          setTimeout(() => {
+            this.maybePromptSenseVoiceUpgrade().catch(() => {
+            });
+          }, 4e3);
+        });
+      }
+    }
     if (this.getConfiguredLocalAsrPlatform() === "win32") {
       try {
         const switchResult = completePendingLocalOcrSwitch(this.getConfiguredLocalOcrInstallRoot());
@@ -43313,9 +43937,71 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
     return getLocalAsrInstallRoot(os.homedir(), mode, platform);
   }
+  getLocalAsrEngineKind() {
+    try {
+      const root = this.getConfiguredLocalAsrInstallRoot();
+      for (const name of ["transcribe.ps1", "transcribe.sh", "transcribe"]) {
+        const scriptPath = path.join(root, name);
+        if (!fs.existsSync(scriptPath)) continue;
+        const text = fs.readFileSync(scriptPath, "utf8");
+        if (/sensevoice/i.test(text)) return "sensevoice";
+        if (/whisper/i.test(text)) return "whisper";
+      }
+    } catch (_) {
+    }
+    return "unknown";
+  }
+  async reportLocalAsrTelemetry(events) {
+    if (!Array.isArray(events) || !events.length) return;
+    const bindings = typeof this.getActiveBindings === "function" ? this.getActiveBindings() : [];
+    const binding = Array.isArray(bindings) && bindings.length ? bindings[0] : null;
+    if (!binding) return;
+    await this.requestJson("/telemetry/local-asr", "POST", { events }, binding, { timeoutMs: 1e4 });
+  }
   getBundledLocalAsrInstallerPath() {
     const fileName = this.getConfiguredLocalAsrPlatform() === "darwin" ? "install-local-asr-macos.sh" : "install-local-asr.ps1";
     return path.join(this.getPluginBaseDir(), "local-asr", fileName);
+  }
+  async installSenseVoiceNative(installRoot, options = {}) {
+    const platform = this.getConfiguredLocalAsrPlatform();
+    if (platform !== "win32" && platform !== "darwin") {
+      return { skipped: true, reason: "platform" };
+    }
+    const sourceDir = path.join(this.getPluginBaseDir(), "local-asr");
+    const isMac = platform === "darwin";
+    const installerPath = path.join(sourceDir, isMac ? "install-sensevoice-native.sh" : "install-sensevoice-native.ps1");
+    if (!fs.existsSync(installerPath)) {
+      return { skipped: true, reason: "installer-missing" };
+    }
+    const asset = options && options.asset && typeof options.asset === "object" ? options.asset : null;
+    const localZip = path.join(sourceDir, isMac ? "sensevoice-native-macos.zip" : "sensevoice-native.zip");
+    const zipUrl = asset && asset.downloadUrl ? String(asset.downloadUrl) : String(process.env.WECHAT_INBOX_SENSEVOICE_ZIP_URL || "");
+    const hasLocalZip = fs.existsSync(localZip);
+    const extraArgs = isMac ? ["--install-root", installRoot, "--source-dir", sourceDir] : ["-SourceDir", sourceDir];
+    if (isMac) {
+      if (hasLocalZip) {
+        extraArgs.push("--zip-path", localZip);
+      } else if (zipUrl) {
+        extraArgs.push("--zip-url", zipUrl);
+        if (asset && asset.sha256) extraArgs.push("--zip-sha256", String(asset.sha256));
+      }
+    } else if (hasLocalZip) {
+      extraArgs.push("-ZipPath", localZip);
+    } else if (zipUrl) {
+      extraArgs.push("-ZipUrl", zipUrl);
+      if (asset && asset.sha256) extraArgs.push("-ZipSha256", String(asset.sha256));
+    }
+    try {
+      const result = isMac ? await runMacLocalAsrInstaller(installerPath, extraArgs) : await runWindowsLocalAsrInstaller(installerPath, installRoot, process.env, { extraArgs });
+      const stdout = String(result && result.stdout || "");
+      return {
+        success: /SENSEVOICE_INSTALL_OK/.test(stdout),
+        stdout,
+        stderr: String(result && result.stderr || "")
+      };
+    } catch (error) {
+      return { success: false, error };
+    }
   }
   getConfiguredLocalOcrInstallRoot() {
     return getLocalOcrInstallRoot(os.homedir(), this.getConfiguredLocalAsrPlatform());
@@ -44462,6 +45148,26 @@ ${installation}`, "sync-install-diagnostic.txt");
       resolverStatus
     };
   }
+  // One-time prompt after the plugin update that starts shipping SenseVoice:
+  // existing users can upgrade with one click or defer. The flag is persisted
+  // before the modal opens, so it never prompts again either way.
+  async maybePromptSenseVoiceUpgrade() {
+    if (!this.settings || this.settings.senseVoiceUpgradePromptShown === true) return "";
+    const platform = this.getConfiguredLocalAsrPlatform();
+    if (platform !== "win32" && platform !== "darwin") return "";
+    const status = this.getLocalAsrInstallStatus();
+    if (!status.ready || status.senseVoiceReady !== false) return "";
+    await this.saveSettings({ ...this.settings, senseVoiceUpgradePromptShown: true });
+    const accepted = await showSenseVoiceUpgradePrompt(this.app);
+    if (!accepted) return "deferred";
+    new Notice("开始下载 SenseVoice 引擎，可能需要几分钟。");
+    try {
+      await this.installLocalAsr({ reason: "sensevoice-upgrade" });
+    } catch (error) {
+      new Notice(`SenseVoice 升级失败：${error && (error.message || error) || "未知错误"}。现有 whisper 仍可使用。`, 12e3);
+    }
+    return "upgraded";
+  }
   isLocalComponentInstallPromptSnoozed(reason = "") {
     if (reason === "manual-refresh") return false;
     const snoozedUntil = Date.parse(this.settings.proSetupInstallPromptSnoozedUntil || "");
@@ -44822,6 +45528,7 @@ ${installation}`, "sync-install-diagnostic.txt");
         key: "asr",
         name: "音视频转写 ASR",
         ready: readiness.asrStatus && readiness.asrStatus.ready,
+        updateRecommended: Boolean(readiness.asrStatus && readiness.asrStatus.upgradeRecommended),
         force: options.forceAsr === true,
         run: /* @__PURE__ */ __name(() => this.installLocalAsr({ installMode: normalizeLocalAsrInstallMode(this.settings.localAsrInstallMode), reason: options.reason, force: options.forceAsr === true }), "run")
       },
@@ -44843,7 +45550,7 @@ ${installation}`, "sync-install-diagnostic.txt");
     for (const component of components) {
       const required = { asr: options.requireAsr, ocr: options.requireOcr, resolver: options.requireResolver };
       if (!options.allComponents && !required[component.key] && !component.force) continue;
-      if (component.ready && !component.force) {
+      if (component.ready && !component.force && !component.updateRecommended) {
         results.push({ component: component.key, status: "skipped" });
         continue;
       }
@@ -44963,13 +45670,32 @@ ${installation}`, "sync-install-diagnostic.txt");
     };
   }
   async installLocalAsr(options = {}) {
+    var _a, _b, _c;
     if (this.localAsrInstallPromise) {
       new Notice("本地转写组件正在安装中，请等待当前安装完成后再重试。");
       return await this.localAsrInstallPromise;
     }
+    (_a = this.localAsrTelemetry) == null ? void 0 : _a.track("install_started", {
+      engine: this.getLocalAsrEngineKind(),
+      stage: "download",
+      code: options.reason || "manual"
+    });
     this.localAsrInstallPromise = this.doInstallLocalAsr(options);
     try {
-      return await this.localAsrInstallPromise;
+      const result = await this.localAsrInstallPromise;
+      (_b = this.localAsrTelemetry) == null ? void 0 : _b.track("install_succeeded", {
+        engine: this.getLocalAsrEngineKind(),
+        stage: "selftest",
+        code: result && result.skipped ? "SKIPPED" : "INSTALLED"
+      });
+      return result;
+    } catch (error) {
+      (_c = this.localAsrTelemetry) == null ? void 0 : _c.track("install_failed", {
+        engine: this.getLocalAsrEngineKind(),
+        stage: "download",
+        code: error && error.code || "INSTALL_FAILED"
+      });
+      throw error;
     } finally {
       this.localAsrInstallPromise = null;
     }
@@ -44987,6 +45713,7 @@ ${installation}`, "sync-install-diagnostic.txt");
     });
   }
   async doInstallLocalAsr(options = {}) {
+    var _a, _b, _c, _d;
     await this.ensureLocalTranscriptionAccess();
     const mismatchMessage = getLocalAsrPlatformMismatchMessage(this.settings.localAsrPlatform);
     if (mismatchMessage) {
@@ -44996,7 +45723,7 @@ ${installation}`, "sync-install-diagnostic.txt");
     const installMode = normalizeLocalAsrInstallMode(options.installMode || this.settings.localAsrInstallMode);
     const installRoot = this.getConfiguredLocalAsrInstallRoot(installMode);
     let existingStatus = this.getLocalAsrInstallStatus(installRoot, platform);
-    if (!options.force && existingStatus.ready) {
+    if (!options.force && existingStatus.ready && existingStatus.senseVoiceReady !== false) {
       await this.saveSettings({
         ...this.settings,
         aiProvider: "local",
@@ -45007,6 +45734,42 @@ ${installation}`, "sync-install-diagnostic.txt");
         skipped: true,
         reason: "already-ready",
         status: existingStatus
+      };
+    }
+    if (!options.force && existingStatus.ready && existingStatus.senseVoiceReady === false) {
+      await this.assertLocalComponentNotBlockedBySmartAppControl();
+      let senseVoiceAsset2 = null;
+      try {
+        const manifest = await this.getAuthorizedLocalComponentManifest("asr-sensevoice");
+        senseVoiceAsset2 = Array.isArray(manifest && manifest.assets) ? manifest.assets.find((asset) => asset && asset.id === "sensevoice-native") : null;
+      } catch (_) {
+      }
+      const senseVoice2 = await this.installSenseVoiceNative(installRoot, { asset: senseVoiceAsset2 });
+      if (senseVoice2.success) {
+        await this.saveSettings({
+          ...this.settings,
+          aiProvider: "local",
+          localAsrInstallMode: installMode,
+          localTranscriptionCommand: getDefaultLocalTranscriptionCommand(platform, installRoot)
+        });
+        (_a = this.localAsrTelemetry) == null ? void 0 : _a.track("engine_selected", {
+          engine: "sensevoice",
+          stage: "selftest",
+          code: "SENSEVOICE_NATIVE"
+        });
+        new Notice("SenseVoice 引擎已更新，whisper 保留为兜底。");
+      } else if (!senseVoice2.skipped) {
+        (_b = this.localAsrTelemetry) == null ? void 0 : _b.track("install_failed", {
+          engine: "sensevoice",
+          stage: "download",
+          code: senseVoice2.error && senseVoice2.error.code || "SENSEVOICE_INSTALL_FAILED"
+        });
+      }
+      return {
+        skipped: !senseVoice2.success,
+        reason: "sensevoice-upgrade",
+        senseVoice: senseVoice2,
+        status: this.getLocalAsrInstallStatus(installRoot, platform)
       };
     }
     await this.assertLocalComponentNotBlockedBySmartAppControl();
@@ -45118,6 +45881,35 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       localAsrInstallMode: installMode,
       localTranscriptionCommand: getDefaultLocalTranscriptionCommand(platform, installRoot)
     });
+    let senseVoiceAsset = null;
+    try {
+      const senseVoiceManifest = await this.getAuthorizedLocalComponentManifest("asr-sensevoice");
+      senseVoiceAsset = Array.isArray(senseVoiceManifest && senseVoiceManifest.assets) ? senseVoiceManifest.assets.find((asset) => asset && asset.id === "sensevoice-native") : null;
+    } catch (_) {
+    }
+    const senseVoice = await this.installSenseVoiceNative(installRoot, { asset: senseVoiceAsset });
+    if (senseVoice.success) {
+      (_c = this.localAsrTelemetry) == null ? void 0 : _c.track("engine_selected", {
+        engine: "sensevoice",
+        stage: "selftest",
+        code: "SENSEVOICE_NATIVE"
+      });
+      new Notice("SenseVoice 引擎已启用，whisper 保留为兜底。");
+    } else if (!senseVoice.skipped) {
+      (_d = this.localAsrTelemetry) == null ? void 0 : _d.track("install_failed", {
+        engine: "sensevoice",
+        stage: "download",
+        code: senseVoice.error && senseVoice.error.code || "SENSEVOICE_INSTALL_FAILED"
+      });
+      writeLocalAsrInstallLog({
+        installRoot,
+        platform,
+        status: "partial",
+        stdout: senseVoice.stdout,
+        stderr: senseVoice.stderr,
+        error: senseVoice.error && senseVoice.error.message || "SenseVoice native install failed; whisper remains active."
+      });
+    }
     new Notice("本地转写组件已安装，并已填入默认命令。");
   }
   async switchLocalAsrToSafeInstallRoot() {
@@ -46917,6 +47709,39 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const next = (_a = this.localAsrWaiters) == null ? void 0 : _a.values().next().value;
     if (next) next.start();
   }
+  async applyAiTranscriptCorrection(result) {
+    const transcription = String(result && result.transcription || "");
+    const segments = Array.isArray(result && result.transcriptionSegments) ? result.transcriptionSegments : [];
+    if (!transcription || !segments.length) return result;
+    const bindings = typeof this.getActiveBindings === "function" ? this.getActiveBindings() : [];
+    const binding = Array.isArray(bindings) && bindings.length ? bindings[0] : null;
+    const jobId = result && result.recordId ? `asr-${result.recordId}` : "";
+    const cloudRequest = binding && jobId ? async ({ jobId: batchJobId, segments: batch, glossary }) => await this.requestJson(
+      "/transcript/correct",
+      "POST",
+      { jobId: batchJobId, segments: batch, glossary },
+      binding
+    ) : null;
+    if (!resolveCorrectionProvider(this.settings || {}, { cloudRequest })) return result;
+    try {
+      const corrected = await correctTranscriptSegments({
+        segments,
+        settings: this.settings || {},
+        requestUrl,
+        cloudRequest,
+        jobId
+      });
+      if (!corrected.applied) return result;
+      const correctedText = corrected.segments.map((segment) => String(segment && segment.text || "").trim()).filter(Boolean).join("\n");
+      return {
+        ...result,
+        transcription: correctedText || transcription,
+        transcriptionSegments: corrected.segments
+      };
+    } catch (_) {
+      return result;
+    }
+  }
   async runLocalTranscription(audioUrl, options = {}) {
     const requestedOwner = options.operatorNode === true ? "operator" : "foreground";
     const inheritedToken = options._localAsrMutexToken || null;
@@ -46954,7 +47779,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
   }
   async runLocalTranscriptionCore(audioUrl, options = {}) {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n;
     if (this.operatorLocalAsrActive === true && options.operatorNode !== true) {
       const error = new Error("本机运营节点正在进行本地转写，请稍后重试");
       error.code = "LOCAL_ASR_BUSY";
@@ -46962,6 +47787,14 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error;
     }
     throwIfAborted(options.signal);
+    const telemetryStartedAt = Date.now();
+    const telemetryEngine = this.getLocalAsrEngineKind();
+    (_a = this.localAsrTelemetry) == null ? void 0 : _a.setMetadata({ engine: telemetryEngine });
+    (_b = this.localAsrTelemetry) == null ? void 0 : _b.track("transcribe_started", {
+      engine: telemetryEngine,
+      stage: "transcribe",
+      code: options.reason || "sync"
+    });
     try {
       await this.ensureLocalComponentReadyForUse("音视频转写", {
         reason: "first-use",
@@ -47045,7 +47878,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           try {
             manifest = await this.getAuthorizedLocalComponentManifest("asr");
           } catch (error) {
-            if (isAbortError(error) || ((_a = options.signal) == null ? void 0 : _a.aborted)) throw error;
+            if (isAbortError(error) || ((_c = options.signal) == null ? void 0 : _c.aborted)) throw error;
             const reason = String(error && (error.code || error.message) || "authorization-unavailable").slice(0, 120);
             throw new Error(`macOS 12–13.2 Intel 转写兼容组件尚未就绪（${reason}）；为避免再次调用已确认不兼容的旧引擎，本次转写已停止。请稍后重试；若持续失败，请更新插件后联系支持。`);
           }
@@ -47058,7 +47891,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           try {
             response = await requestUrl({ url: compatAssets[0].downloadUrl, method: "GET" });
           } catch (error) {
-            if (isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted)) throw error;
+            if (isAbortError(error) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw error;
             throw new Error("macOS Intel 转写兼容组件下载失败；本次转写已停止，未启动旧引擎。请稍后重试；若持续失败，请更新插件后联系支持。");
           }
           if (!response || !Number.isInteger(response.status) || response.status < 200 || response.status >= 300 || !response.arrayBuffer) {
@@ -47149,8 +47982,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
     }, "requestAbort");
     const cancelLocal = /* @__PURE__ */ __name(() => requestAbort("upstream_abort"), "cancelLocal");
-    (_c = options.signal) == null ? void 0 : _c.addEventListener("abort", cancelLocal, { once: true });
-    if ((_d = options.signal) == null ? void 0 : _d.aborted) cancelLocal();
+    (_e = options.signal) == null ? void 0 : _e.addEventListener("abort", cancelLocal, { once: true });
+    if ((_f = options.signal) == null ? void 0 : _f.aborted) cancelLocal();
     this.currentTranscriptionAbortController = abortController;
     this.currentTranscriptionAbortRequest = requestAbort;
     this.currentTranscriptionContext = {
@@ -47609,19 +48442,67 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         stdout,
         stderr
       });
-      const transcriptionSegments = await readTranscriptSegmentsSidecar(outputPath);
-      return options.includeQualityDetails === true ? {
+      const rawTranscriptionSegments = await readTranscriptSegmentsSidecar(outputPath);
+      const engineState = await readTranscriptEngineSidecar(outputPath);
+      if (engineState && engineState.fallback) {
+        (_g = this.localAsrTelemetry) == null ? void 0 : _g.track("fallback_started", {
+          engine: "whisper",
+          stage: "fallback",
+          code: engineState.reason || "SENSEVOICE_FALLBACK"
+        });
+        (_h = this.localAsrTelemetry) == null ? void 0 : _h.track("fallback_succeeded", {
+          engine: "whisper",
+          stage: "fallback",
+          code: engineState.reason || "SENSEVOICE_FALLBACK"
+        });
+      }
+      const corrected = await this.applyAiTranscriptCorrection({
         transcription,
+        transcriptionSegments: rawTranscriptionSegments,
+        recordId: options.recordId || this.currentProcessingContext && this.currentProcessingContext.recordId || ""
+      });
+      const finalTranscription = corrected.transcription;
+      const transcriptionSegments = Array.isArray(corrected.transcriptionSegments) ? corrected.transcriptionSegments : rawTranscriptionSegments;
+      (_i = this.localAsrTelemetry) == null ? void 0 : _i.track("transcribe_succeeded", {
+        engine: engineState && engineState.engine === "sensevoice-python" ? "sensevoice" : engineState && engineState.engine || telemetryEngine,
+        stage: "transcribe",
+        durationMs: Date.now() - telemetryStartedAt,
+        code: qualityRetried ? "QUALITY_RETRY" : "OK"
+      });
+      return options.includeQualityDetails === true ? {
+        transcription: finalTranscription,
         ...transcriptionSegments.length ? { transcriptionSegments } : {},
         ...localResult.qualityStatus ? { qualityStatus: localResult.qualityStatus } : {},
         ...localResult.qualityWarning ? { qualityWarning: localResult.qualityWarning } : {}
-      } : transcription;
+      } : finalTranscription;
     } catch (error) {
+      (_j = this.localAsrTelemetry) == null ? void 0 : _j.track("transcribe_failed", {
+        engine: telemetryEngine,
+        stage: error && error.channelsStage || "transcribe",
+        code: error && error.code || "TRANSCRIPTION_FAILED",
+        durationMs: Date.now() - telemetryStartedAt
+      });
+      try {
+        const engineState = await readTranscriptEngineSidecar(outputPath);
+        if (engineState && engineState.fallback) {
+          (_k = this.localAsrTelemetry) == null ? void 0 : _k.track("fallback_started", {
+            engine: "whisper",
+            stage: "fallback",
+            code: engineState.reason || "SENSEVOICE_FALLBACK"
+          });
+          (_l = this.localAsrTelemetry) == null ? void 0 : _l.track("fallback_failed", {
+            engine: "whisper",
+            stage: "fallback",
+            code: error && error.code || "FALLBACK_FAILED"
+          });
+        }
+      } catch (_) {
+      }
       error.channelsStage = error.channelsStage || channelsStage;
       session.status = isAbortError(error) ? "cancelled" : error.code === "TRANSCRIPTION_NO_SPEECH" ? "no_speech" : "failed";
       if (asrRecovery.isMacNativeCrash(error)) error.message = `本地转写引擎崩溃${session.attempts.length > 1 ? "，CPU 兼容重试仍失败" : ""}；请复制诊断信息。${error.message}`;
       if (isAbortError(error)) {
-        if ((_e = options.signal) == null ? void 0 : _e.aborted) throw createAbortError();
+        if ((_m = options.signal) == null ? void 0 : _m.aborted) throw createAbortError();
         if (session.abort.source === "user_stop") {
           throw createRetryableTranscriptionError("收到停止转写请求");
         }
@@ -47639,7 +48520,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
       throw error;
     } finally {
-      (_f = options.signal) == null ? void 0 : _f.removeEventListener("abort", cancelLocal);
+      (_n = options.signal) == null ? void 0 : _n.removeEventListener("abort", cancelLocal);
       session.finishedAt = (/* @__PURE__ */ new Date()).toISOString();
       session.freeMemoryBytesAfter = os.freemem();
       stopProgressPolling();
@@ -54689,6 +55570,10 @@ var _WechatInboxSettingTab = class _WechatInboxSettingTab extends PluginSettingT
         ...this.plugin.settings,
         transcriptionLanguage: value === "en" ? "en" : "zh"
       });
+    }));
+    containerEl.createEl("h3", { text: "AI 纠错" });
+    new Setting(containerEl).setName("AI 纠错").addToggle((toggle) => toggle.setValue(this.plugin.settings.aiCorrectionEnabled !== false).onChange(async (value) => {
+      await this.plugin.saveSettings({ ...this.plugin.settings, aiCorrectionEnabled: value });
     }));
     new Setting(containerEl).setName("立即同步").addButton((button) => button.setButtonText("同步").setCta().onClick(() => this.plugin.syncInbox()));
     this.renderDiagnosticSetting(containerEl);

@@ -56,6 +56,8 @@ const asrDiagnosticEvidence = require('./asr-diagnostic-evidence');
 const { formatCompactSyncDiagnostic } = require('./compact-sync-diagnostic');
 const failureScope = require('./failure-diagnostic-scope');
 const { runLocalAsrWithQualityRetry, shouldRetryLocalAsrQualityFailure } = require('./local-asr-quality-retry');
+const { correctTranscriptSegments, resolveCorrectionProvider } = require('./transcript-correction-client');
+const { createLocalAsrTelemetry } = require('./local-asr-telemetry');
 const { inspectChannelsVadAssets, runChannelsQualityRecovery } = require('./channels-asr-quality-recovery');
 const {
   inspectCachedChannelsVadAssets,
@@ -411,7 +413,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.46';
+const PLUGIN_RUNTIME_VERSION = '1.4.47';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -505,6 +507,11 @@ const LOCAL_COMPONENT_ASSET_ENV_KEYS = Object.freeze({
   ocr: Object.freeze({
     'python-runtime': 'WECHAT_INBOX_OCR_PYTHON_RUNTIME_URL',
     wheelhouse: 'WECHAT_INBOX_OCR_WHEELHOUSE_URL',
+  }),
+  // Separate component so older clients, which reject unknown asset ids in the
+  // `asr` manifest, never receive the SenseVoice package.
+  'asr-sensevoice': Object.freeze({
+    'sensevoice-native': 'WECHAT_INBOX_SENSEVOICE_ZIP_URL',
   }),
   'channels-vad': Object.freeze({
     'vad-segmenter': 'WECHAT_INBOX_CHANNELS_VAD_SEGMENTER_URL',
@@ -608,6 +615,8 @@ const DEFAULT_SETTINGS = {
   autoSyncEnabled: true,
   autoSyncStoppedRecords: [],
   aiProvider: 'off',
+  aiCorrectionEnabled: true,
+  senseVoiceUpgradePromptShown: false,
   transcriptionLanguage: 'zh',
   aiMetadataEnabled: true,
   xiaohongshuCommentsEnabled: true,
@@ -929,7 +938,9 @@ function buildLocalComponentRefreshPlan(readiness = {}, options = {}) {
     requireOcr: ocrMissing || ocrUpdateRecommended,
     requireResolver: resolverMissing || checkResolverUpdates,
     forceResolver: checkResolverUpdates,
-    forceAsr: asrUpdateRecommended,
+    // A missing SenseVoice engine only needs the light native upgrade; a
+    // legacy transcribe script still goes through the full component install.
+    forceAsr: asrUpdateRecommended && asrStatus.scriptUpgradeRecommended !== false,
     forceOcr: ocrUpdateRecommended,
     missingComponents,
     updateComponents,
@@ -1223,6 +1234,16 @@ function getLocalAsrScriptVersionStatus(scriptPath, fileSystem = fs) {
       return {
         scriptVersion: 'legacy-generated-txt',
         scriptOutdated: true,
+      };
+    }
+    if (source.includes('$SenseVoiceEngineVersion = "sensevoice-native-v1"')
+      || source.includes('SENSEVOICE_ENGINE_VERSION="sensevoice-native-v1"')) {
+      // The SenseVoice wrapper speaks the same three-argument contract as the
+      // whisper script; it has its own version marker instead of the whisper
+      // diagnostics markers.
+      return {
+        scriptVersion: 'sensevoice-native-v1',
+        scriptOutdated: false,
       };
     }
     if (hasDiagnosticsProcessAsrRuntimeFeatures(source, {
@@ -1574,6 +1595,14 @@ function getLocalAsrInstallStatus(installRoot = getLocalAsrInstallRoot(), exists
     || (exists === fs.existsSync ? findFileRecursive(path.join(installRoot, 'bin'), (filePath, name) => name === ffmpegName) : '');
   const hasWhisper = Boolean(whisperPath);
   const hasFfmpeg = Boolean(ffmpegPath);
+  const isWindows = platform === 'win32';
+  const senseVoiceExeName = isMac ? 'sherpa-onnx-vad-with-offline-asr' : 'sherpa-onnx-vad-with-offline-asr.exe';
+  const senseVoiceExe = joinLocalAsrPath(platform, installRoot, 'sensevoice-native', 'bin', senseVoiceExeName);
+  const senseVoiceModel = joinLocalAsrPath(platform, installRoot, 'sensevoice-native', 'models', 'sensevoice', 'model.int8.onnx');
+  const senseVoiceTokens = joinLocalAsrPath(platform, installRoot, 'sensevoice-native', 'models', 'sensevoice', 'tokens.txt');
+  const senseVoiceVad = joinLocalAsrPath(platform, installRoot, 'sensevoice-native', 'models', 'silero_vad.onnx');
+  const senseVoiceReady = (!isWindows && !isMac)
+    || (exists(senseVoiceExe) && exists(senseVoiceModel) && exists(senseVoiceTokens) && exists(senseVoiceVad));
   const missingReasons = [];
   if (!hasTranscribeScript) missingReasons.push('转写脚本未找到，请重新安装/更新本地转写组件');
   if (scriptVersionStatus.scriptOutdated) missingReasons.push('转写脚本过旧，请重新安装/更新本地转写组件');
@@ -1590,12 +1619,10 @@ function getLocalAsrInstallStatus(installRoot = getLocalAsrInstallRoot(), exists
     hasTranscribeScript,
     scriptVersion: scriptVersionStatus.scriptVersion,
     scriptOutdated: scriptVersionStatus.scriptOutdated,
-    ...(scriptVersionStatus.upgradeRecommended === undefined
-      ? {}
-      : {
-        upgradeRecommended: Boolean(scriptVersionStatus.upgradeRecommended),
-        compatibilityMode: scriptVersionStatus.compatibilityMode || 'current',
-      }),
+    senseVoiceReady,
+    scriptUpgradeRecommended: Boolean(scriptVersionStatus.upgradeRecommended),
+    upgradeRecommended: Boolean(scriptVersionStatus.upgradeRecommended) || ((isWindows || isMac) && !senseVoiceReady),
+    compatibilityMode: scriptVersionStatus.compatibilityMode || 'current',
     hasWhisper,
     hasFfmpeg,
     hasModel,
@@ -2223,6 +2250,7 @@ function runWindowsLocalAsrInstaller(installerPath, installRoot, processEnv, opt
     installerPath,
     '-InstallRoot',
     installRoot,
+    ...(Array.isArray(options.extraArgs) ? options.extraArgs : []),
   ];
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -2316,6 +2344,29 @@ function runWindowsLocalAsrInstaller(installerPath, installRoot, processEnv, opt
         });
     }, pollIntervalMs);
     if (pollTimer && typeof pollTimer.unref === 'function') pollTimer.unref();
+  });
+}
+
+function runMacLocalAsrInstaller(installerPath, args = [], processEnv = process.env, options = {}) {
+  const execFile = options.execFile || childProcess.execFile;
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : LOCAL_ASR_INSTALL_TIMEOUT_MS;
+  return new Promise((resolve, reject) => {
+    execFile('/bin/bash', [installerPath, ...(Array.isArray(args) ? args : [])], {
+      timeout: timeoutMs,
+      maxBuffer: 20 * 1024 * 1024,
+      env: processEnv,
+    }, (error, stdout, stderr) => {
+      if (error) {
+        error.stdout = stdout;
+        error.stderr = stderr;
+        reject(error);
+        return;
+      }
+      resolve({
+        stdout: String(stdout || ''),
+        stderr: String(stderr || ''),
+      });
+    });
   });
 }
 
@@ -3710,6 +3761,7 @@ function mergeSettings(savedSettings, platform = os.platform()) {
     ? [...new Set(merged.autoSyncStoppedRecords.filter((key) => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)))]
     : [];
   merged.aiProvider = AI_PROVIDER_NAMES[merged.aiProvider] ? merged.aiProvider : DEFAULT_SETTINGS.aiProvider;
+  merged.aiCorrectionEnabled = merged.aiCorrectionEnabled !== false;
   merged.xTranslationEnabled = merged.xTranslationEnabled === true;
   merged.xSummaryEnabled = merged.xSummaryEnabled === true;
   for (const key of ['xAiApiKey', 'xAiBaseUrl', 'xAiModel']) {
@@ -12249,12 +12301,52 @@ function htmlToMarkdown(html) {
 async function readTranscriptSegmentsSidecar(outputPath) {
   const output = String(outputPath || '').trim();
   if (!output) return [];
-  const sidecarPath = output.replace(/\.txt$/i, '') + '.segments.json';
+  const base = output.replace(/\.txt$/i, '');
   try {
-    const text = await fs.promises.readFile(sidecarPath, 'utf8');
+    const text = await fs.promises.readFile(`${base}.segments.json`, 'utf8');
     return parseTranscriptSegmentsSidecar(text);
   } catch (error) {
+    // The macOS wrapper writes tab-separated segments because a POSIX shell
+    // has no reliable built-in JSON serializer.
+  }
+  try {
+    const text = await fs.promises.readFile(`${base}.segments.tsv`, 'utf8');
+    return String(text)
+      .replace(/^﻿/, '')
+      .split(/\r?\n/)
+      .map((line) => {
+        const parts = line.split('\t');
+        if (parts.length < 3) return null;
+        const startMs = Math.round(Number(parts[0]) * 1000);
+        const endMs = Math.round(Number(parts[1]) * 1000);
+        const segmentText = parts.slice(2).join('\t').trim();
+        if (!segmentText || !Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+        return {
+          startMs: Math.max(0, startMs),
+          endMs: Math.max(startMs, endMs),
+          text: segmentText,
+        };
+      })
+      .filter(Boolean);
+  } catch (error) {
     return [];
+  }
+}
+
+async function readTranscriptEngineSidecar(outputPath) {
+  const output = String(outputPath || '').trim();
+  if (!output) return null;
+  const sidecarPath = output.replace(/\.txt$/i, '') + '.engine.json';
+  try {
+    const text = await fs.promises.readFile(sidecarPath, 'utf8');
+    const payload = JSON.parse(String(text).replace(/^﻿/, ''));
+    return {
+      engine: String(payload && payload.engine || 'unknown'),
+      fallback: Boolean(payload && payload.fallback === true),
+      reason: String(payload && payload.reason || ''),
+    };
+  } catch (error) {
+    return null;
   }
 }
 
@@ -17441,6 +17533,70 @@ function showLocalComponentInstallConfirm(app, message) {
   });
 }
 
+class SenseVoiceUpgradeModal extends LocalComponentInstallConfirmModalBase {
+  constructor(app, options = {}) {
+    super(app);
+    this.resolve = typeof options.resolve === 'function' ? options.resolve : () => {};
+    this.finished = false;
+  }
+
+  finish(value) {
+    if (this.finished) return;
+    this.finished = true;
+    this.resolve(Boolean(value));
+    this.close();
+  }
+
+  onOpen() {
+    const contentEl = this.contentEl;
+    if (!contentEl) return;
+    contentEl.empty();
+    contentEl.createEl('h3', { text: '本地转写引擎可升级' });
+    [
+      'SenseVoice 引擎识别更快、中文更准，并保留英文单词之间的空格。',
+      '升级后原有 whisper 引擎会继续保留作为兜底，升级期间现有转写仍可使用。',
+      '升级需要一次性下载约 200MB，建议在网络较好的时候进行。',
+    ].forEach((line) => contentEl.createEl('p', { text: line }));
+
+    const buttonRow = contentEl.createDiv({ cls: 'wechat-inbox-sync-modal-actions' });
+    const upgradeButton = buttonRow.createEl('button', { text: '立即升级' });
+    upgradeButton.type = 'button';
+    if (typeof upgradeButton.addClass === 'function') {
+      upgradeButton.addClass('mod-cta');
+    } else {
+      upgradeButton.className = `${upgradeButton.className || ''} mod-cta`.trim();
+    }
+    upgradeButton.addEventListener('click', (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      this.finish(true);
+    });
+
+    const laterButton = buttonRow.createEl('button', { text: '以后再说' });
+    laterButton.type = 'button';
+    laterButton.addEventListener('click', (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      this.finish(false);
+    });
+  }
+
+  onClose() {
+    if (this.contentEl) this.contentEl.empty();
+    if (!this.finished) {
+      this.finished = true;
+      this.resolve(false);
+    }
+  }
+}
+
+function showSenseVoiceUpgradePrompt(app) {
+  if (!Modal || !app) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    new SenseVoiceUpgradeModal(app, { resolve }).open();
+  });
+}
+
 class LocalComponentInstallFailureModal extends LocalComponentInstallConfirmModalBase {
   constructor(app, options = {}) {
     super(app);
@@ -17952,6 +18108,18 @@ class WechatObsidianInboxPlugin extends Plugin {
       || diagnosticOutboxNeedsPersistence) {
       await this.saveData(this.settings);
     }
+    this.localAsrTelemetry = createLocalAsrTelemetry({
+      send: (events) => this.reportLocalAsrTelemetry(events),
+      platform: process.platform,
+      arch: process.arch,
+    });
+    this.localAsrTelemetry.setMetadata({
+      pluginVersion: this.manifest && this.manifest.version ? this.manifest.version : '',
+      engine: this.getLocalAsrEngineKind(),
+    });
+    this.register(() => {
+      if (this.localAsrTelemetry) this.localAsrTelemetry.flush().catch(() => {});
+    });
     this.lastSyncDiagnostic = null;
     this.lastXiaohongshuBrowserDiagnostic = null;
     this.syncStatusBar = typeof this.addStatusBarItem === 'function' ? this.addStatusBarItem() : null;
@@ -17976,6 +18144,16 @@ class WechatObsidianInboxPlugin extends Plugin {
       if (this.syncDiagnosticReporter) this.syncDiagnosticReporter.dispose();
     });
     this.startFeishuImageDisplay();
+    {
+      const layoutWorkspace = this.app && this.app.workspace;
+      if (layoutWorkspace && typeof layoutWorkspace.onLayoutReady === 'function') {
+        layoutWorkspace.onLayoutReady(() => {
+          setTimeout(() => {
+            this.maybePromptSenseVoiceUpgrade().catch(() => {});
+          }, 4000);
+        });
+      }
+    }
     if (this.getConfiguredLocalAsrPlatform() === 'win32') {
       try {
         const switchResult = completePendingLocalOcrSwitch(this.getConfiguredLocalOcrInstallRoot());
@@ -21082,9 +21260,81 @@ class WechatObsidianInboxPlugin extends Plugin {
     return getLocalAsrInstallRoot(os.homedir(), mode, platform);
   }
 
+  getLocalAsrEngineKind() {
+    try {
+      const root = this.getConfiguredLocalAsrInstallRoot();
+      for (const name of ['transcribe.ps1', 'transcribe.sh', 'transcribe']) {
+        const scriptPath = path.join(root, name);
+        if (!fs.existsSync(scriptPath)) continue;
+        const text = fs.readFileSync(scriptPath, 'utf8');
+        if (/sensevoice/i.test(text)) return 'sensevoice';
+        if (/whisper/i.test(text)) return 'whisper';
+      }
+    } catch (_) {
+      // Engine detection is telemetry-only; never block transcription.
+    }
+    return 'unknown';
+  }
+
+  async reportLocalAsrTelemetry(events) {
+    if (!Array.isArray(events) || !events.length) return;
+    const bindings = typeof this.getActiveBindings === 'function' ? this.getActiveBindings() : [];
+    const binding = Array.isArray(bindings) && bindings.length ? bindings[0] : null;
+    if (!binding) return;
+    await this.requestJson('/telemetry/local-asr', 'POST', { events }, binding, { timeoutMs: 10000 });
+  }
+
   getBundledLocalAsrInstallerPath() {
     const fileName = this.getConfiguredLocalAsrPlatform() === 'darwin' ? 'install-local-asr-macos.sh' : 'install-local-asr.ps1';
     return path.join(this.getPluginBaseDir(), 'local-asr', fileName);
+  }
+
+  async installSenseVoiceNative(installRoot, options = {}) {
+    const platform = this.getConfiguredLocalAsrPlatform();
+    if (platform !== 'win32' && platform !== 'darwin') {
+      return { skipped: true, reason: 'platform' };
+    }
+    const sourceDir = path.join(this.getPluginBaseDir(), 'local-asr');
+    const isMac = platform === 'darwin';
+    const installerPath = path.join(sourceDir, isMac ? 'install-sensevoice-native.sh' : 'install-sensevoice-native.ps1');
+    if (!fs.existsSync(installerPath)) {
+      return { skipped: true, reason: 'installer-missing' };
+    }
+    const asset = options && options.asset && typeof options.asset === 'object' ? options.asset : null;
+    const localZip = path.join(sourceDir, isMac ? 'sensevoice-native-macos.zip' : 'sensevoice-native.zip');
+    const zipUrl = asset && asset.downloadUrl
+      ? String(asset.downloadUrl)
+      : String(process.env.WECHAT_INBOX_SENSEVOICE_ZIP_URL || '');
+    const hasLocalZip = fs.existsSync(localZip);
+    const extraArgs = isMac
+      ? ['--install-root', installRoot, '--source-dir', sourceDir]
+      : ['-SourceDir', sourceDir];
+    if (isMac) {
+      if (hasLocalZip) {
+        extraArgs.push('--zip-path', localZip);
+      } else if (zipUrl) {
+        extraArgs.push('--zip-url', zipUrl);
+        if (asset && asset.sha256) extraArgs.push('--zip-sha256', String(asset.sha256));
+      }
+    } else if (hasLocalZip) {
+      extraArgs.push('-ZipPath', localZip);
+    } else if (zipUrl) {
+      extraArgs.push('-ZipUrl', zipUrl);
+      if (asset && asset.sha256) extraArgs.push('-ZipSha256', String(asset.sha256));
+    }
+    try {
+      const result = isMac
+        ? await runMacLocalAsrInstaller(installerPath, extraArgs)
+        : await runWindowsLocalAsrInstaller(installerPath, installRoot, process.env, { extraArgs });
+      const stdout = String(result && result.stdout || '');
+      return {
+        success: /SENSEVOICE_INSTALL_OK/.test(stdout),
+        stdout,
+        stderr: String(result && result.stderr || ''),
+      };
+    } catch (error) {
+      return { success: false, error };
+    }
   }
 
   getConfiguredLocalOcrInstallRoot() {
@@ -22313,6 +22563,27 @@ class WechatObsidianInboxPlugin extends Plugin {
     };
   }
 
+  // One-time prompt after the plugin update that starts shipping SenseVoice:
+  // existing users can upgrade with one click or defer. The flag is persisted
+  // before the modal opens, so it never prompts again either way.
+  async maybePromptSenseVoiceUpgrade() {
+    if (!this.settings || this.settings.senseVoiceUpgradePromptShown === true) return '';
+    const platform = this.getConfiguredLocalAsrPlatform();
+    if (platform !== 'win32' && platform !== 'darwin') return '';
+    const status = this.getLocalAsrInstallStatus();
+    if (!status.ready || status.senseVoiceReady !== false) return '';
+    await this.saveSettings({ ...this.settings, senseVoiceUpgradePromptShown: true });
+    const accepted = await showSenseVoiceUpgradePrompt(this.app);
+    if (!accepted) return 'deferred';
+    new Notice('开始下载 SenseVoice 引擎，可能需要几分钟。');
+    try {
+      await this.installLocalAsr({ reason: 'sensevoice-upgrade' });
+    } catch (error) {
+      new Notice(`SenseVoice 升级失败：${error && (error.message || error) || '未知错误'}。现有 whisper 仍可使用。`, 12000);
+    }
+    return 'upgraded';
+  }
+
   isLocalComponentInstallPromptSnoozed(reason = '') {
     if (reason === 'manual-refresh') return false;
     const snoozedUntil = Date.parse(this.settings.proSetupInstallPromptSnoozedUntil || '');
@@ -22699,6 +22970,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     const results = [];
     const components = [
       { key: 'asr', name: '音视频转写 ASR', ready: readiness.asrStatus && readiness.asrStatus.ready,
+        updateRecommended: Boolean(readiness.asrStatus && readiness.asrStatus.upgradeRecommended),
         force: options.forceAsr === true, run: () => this.installLocalAsr({ installMode: normalizeLocalAsrInstallMode(this.settings.localAsrInstallMode), reason: options.reason, force: options.forceAsr === true }) },
       { key: 'ocr', name: '图片文字识别 OCR', ready: readiness.ocrStatus && readiness.ocrStatus.ready,
         force: options.forceOcr === true, run: () => this.installLocalOcr({ reason: options.reason, force: options.forceOcr === true }) },
@@ -22708,7 +22980,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     for (const component of components) {
       const required = {asr: options.requireAsr, ocr: options.requireOcr, resolver: options.requireResolver};
       if (!options.allComponents && !required[component.key] && !component.force) continue;
-      if (component.ready && !component.force) { results.push({ component: component.key, status: 'skipped' }); continue; }
+      if (component.ready && !component.force && !component.updateRecommended) { results.push({ component: component.key, status: 'skipped' }); continue; }
       new Notice('正在准备本地组件：' + component.name);
       try {
         const result = await component.run();
@@ -22828,9 +23100,27 @@ class WechatObsidianInboxPlugin extends Plugin {
       new Notice('本地转写组件正在安装中，请等待当前安装完成后再重试。');
       return await this.localAsrInstallPromise;
     }
+    this.localAsrTelemetry?.track('install_started', {
+      engine: this.getLocalAsrEngineKind(),
+      stage: 'download',
+      code: options.reason || 'manual',
+    });
     this.localAsrInstallPromise = this.doInstallLocalAsr(options);
     try {
-      return await this.localAsrInstallPromise;
+      const result = await this.localAsrInstallPromise;
+      this.localAsrTelemetry?.track('install_succeeded', {
+        engine: this.getLocalAsrEngineKind(),
+        stage: 'selftest',
+        code: result && result.skipped ? 'SKIPPED' : 'INSTALLED',
+      });
+      return result;
+    } catch (error) {
+      this.localAsrTelemetry?.track('install_failed', {
+        engine: this.getLocalAsrEngineKind(),
+        stage: 'download',
+        code: error && error.code || 'INSTALL_FAILED',
+      });
+      throw error;
     } finally {
       this.localAsrInstallPromise = null;
     }
@@ -22860,7 +23150,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     const installMode = normalizeLocalAsrInstallMode(options.installMode || this.settings.localAsrInstallMode);
     const installRoot = this.getConfiguredLocalAsrInstallRoot(installMode);
     let existingStatus = this.getLocalAsrInstallStatus(installRoot, platform);
-    if (!options.force && existingStatus.ready) {
+    if (!options.force && existingStatus.ready && existingStatus.senseVoiceReady !== false) {
       await this.saveSettings({
         ...this.settings,
         aiProvider: 'local',
@@ -22871,6 +23161,45 @@ class WechatObsidianInboxPlugin extends Plugin {
         skipped: true,
         reason: 'already-ready',
         status: existingStatus,
+      };
+    }
+    if (!options.force && existingStatus.ready && existingStatus.senseVoiceReady === false) {
+      await this.assertLocalComponentNotBlockedBySmartAppControl();
+      let senseVoiceAsset = null;
+      try {
+        const manifest = await this.getAuthorizedLocalComponentManifest('asr-sensevoice');
+        senseVoiceAsset = Array.isArray(manifest && manifest.assets)
+          ? manifest.assets.find((asset) => asset && asset.id === 'sensevoice-native')
+          : null;
+      } catch (_) {
+        // Fall back to the installer's packaged or public source.
+      }
+      const senseVoice = await this.installSenseVoiceNative(installRoot, { asset: senseVoiceAsset });
+      if (senseVoice.success) {
+        await this.saveSettings({
+          ...this.settings,
+          aiProvider: 'local',
+          localAsrInstallMode: installMode,
+          localTranscriptionCommand: getDefaultLocalTranscriptionCommand(platform, installRoot),
+        });
+        this.localAsrTelemetry?.track('engine_selected', {
+          engine: 'sensevoice',
+          stage: 'selftest',
+          code: 'SENSEVOICE_NATIVE',
+        });
+        new Notice('SenseVoice 引擎已更新，whisper 保留为兜底。');
+      } else if (!senseVoice.skipped) {
+        this.localAsrTelemetry?.track('install_failed', {
+          engine: 'sensevoice',
+          stage: 'download',
+          code: senseVoice.error && senseVoice.error.code || 'SENSEVOICE_INSTALL_FAILED',
+        });
+      }
+      return {
+        skipped: !senseVoice.success,
+        reason: 'sensevoice-upgrade',
+        senseVoice,
+        status: this.getLocalAsrInstallStatus(installRoot, platform),
       };
     }
     await this.assertLocalComponentNotBlockedBySmartAppControl();
@@ -22990,6 +23319,38 @@ class WechatObsidianInboxPlugin extends Plugin {
       localAsrInstallMode: installMode,
       localTranscriptionCommand: getDefaultLocalTranscriptionCommand(platform, installRoot),
     });
+    let senseVoiceAsset = null;
+    try {
+      const senseVoiceManifest = await this.getAuthorizedLocalComponentManifest('asr-sensevoice');
+      senseVoiceAsset = Array.isArray(senseVoiceManifest && senseVoiceManifest.assets)
+        ? senseVoiceManifest.assets.find((asset) => asset && asset.id === 'sensevoice-native')
+        : null;
+    } catch (_) {
+      // Fall back to the installer's packaged or public source.
+    }
+    const senseVoice = await this.installSenseVoiceNative(installRoot, { asset: senseVoiceAsset });
+    if (senseVoice.success) {
+      this.localAsrTelemetry?.track('engine_selected', {
+        engine: 'sensevoice',
+        stage: 'selftest',
+        code: 'SENSEVOICE_NATIVE',
+      });
+      new Notice('SenseVoice 引擎已启用，whisper 保留为兜底。');
+    } else if (!senseVoice.skipped) {
+      this.localAsrTelemetry?.track('install_failed', {
+        engine: 'sensevoice',
+        stage: 'download',
+        code: senseVoice.error && senseVoice.error.code || 'SENSEVOICE_INSTALL_FAILED',
+      });
+      writeLocalAsrInstallLog({
+        installRoot,
+        platform,
+        status: 'partial',
+        stdout: senseVoice.stdout,
+        stderr: senseVoice.stderr,
+        error: senseVoice.error && senseVoice.error.message || 'SenseVoice native install failed; whisper remains active.',
+      });
+    }
     new Notice('本地转写组件已安装，并已填入默认命令。');
   }
 
@@ -24901,6 +25262,48 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (next) next.start();
   }
 
+  async applyAiTranscriptCorrection(result) {
+    const transcription = String(result && result.transcription || '');
+    const segments = Array.isArray(result && result.transcriptionSegments) ? result.transcriptionSegments : [];
+    if (!transcription || !segments.length) return result;
+    const bindings = typeof this.getActiveBindings === 'function' ? this.getActiveBindings() : [];
+    const binding = Array.isArray(bindings) && bindings.length ? bindings[0] : null;
+    // Quota is counted per note/job, so a note without an id must not call the
+    // cloud endpoint at all.
+    const jobId = result && result.recordId ? `asr-${result.recordId}` : '';
+    const cloudRequest = binding && jobId
+      ? async ({ jobId: batchJobId, segments: batch, glossary }) => await this.requestJson(
+        '/transcript/correct',
+        'POST',
+        { jobId: batchJobId, segments: batch, glossary },
+        binding,
+      )
+      : null;
+    if (!resolveCorrectionProvider(this.settings || {}, { cloudRequest })) return result;
+    try {
+      const corrected = await correctTranscriptSegments({
+        segments,
+        settings: this.settings || {},
+        requestUrl,
+        cloudRequest,
+        jobId,
+      });
+      if (!corrected.applied) return result;
+      const correctedText = corrected.segments
+        .map((segment) => String(segment && segment.text || '').trim())
+        .filter(Boolean)
+        .join('\n');
+      return {
+        ...result,
+        transcription: correctedText || transcription,
+        transcriptionSegments: corrected.segments,
+      };
+    } catch (_) {
+      // Correction is best-effort; the raw transcript is always the fallback.
+      return result;
+    }
+  }
+
   async runLocalTranscription(audioUrl, options = {}) {
     const requestedOwner = options.operatorNode === true ? 'operator' : 'foreground';
     const inheritedToken = options._localAsrMutexToken || null;
@@ -24950,6 +25353,14 @@ class WechatObsidianInboxPlugin extends Plugin {
       throw error;
     }
     throwIfAborted(options.signal);
+    const telemetryStartedAt = Date.now();
+    const telemetryEngine = this.getLocalAsrEngineKind();
+    this.localAsrTelemetry?.setMetadata({ engine: telemetryEngine });
+    this.localAsrTelemetry?.track('transcribe_started', {
+      engine: telemetryEngine,
+      stage: 'transcribe',
+      code: options.reason || 'sync',
+    });
     try {
       await this.ensureLocalComponentReadyForUse('音视频转写', {
         reason: 'first-use',
@@ -25605,16 +26016,69 @@ class WechatObsidianInboxPlugin extends Plugin {
         stdout,
         stderr,
       });
-      const transcriptionSegments = await readTranscriptSegmentsSidecar(outputPath);
+      const rawTranscriptionSegments = await readTranscriptSegmentsSidecar(outputPath);
+      const engineState = await readTranscriptEngineSidecar(outputPath);
+      if (engineState && engineState.fallback) {
+        this.localAsrTelemetry?.track('fallback_started', {
+          engine: 'whisper',
+          stage: 'fallback',
+          code: engineState.reason || 'SENSEVOICE_FALLBACK',
+        });
+        this.localAsrTelemetry?.track('fallback_succeeded', {
+          engine: 'whisper',
+          stage: 'fallback',
+          code: engineState.reason || 'SENSEVOICE_FALLBACK',
+        });
+      }
+      const corrected = await this.applyAiTranscriptCorrection({
+        transcription,
+        transcriptionSegments: rawTranscriptionSegments,
+        recordId: options.recordId || (this.currentProcessingContext && this.currentProcessingContext.recordId) || '',
+      });
+      const finalTranscription = corrected.transcription;
+      const transcriptionSegments = Array.isArray(corrected.transcriptionSegments)
+        ? corrected.transcriptionSegments
+        : rawTranscriptionSegments;
+      this.localAsrTelemetry?.track('transcribe_succeeded', {
+        engine: engineState && engineState.engine === 'sensevoice-python'
+          ? 'sensevoice'
+          : (engineState && engineState.engine) || telemetryEngine,
+        stage: 'transcribe',
+        durationMs: Date.now() - telemetryStartedAt,
+        code: qualityRetried ? 'QUALITY_RETRY' : 'OK',
+      });
       return options.includeQualityDetails === true
         ? {
-          transcription,
+          transcription: finalTranscription,
           ...(transcriptionSegments.length ? { transcriptionSegments } : {}),
           ...(localResult.qualityStatus ? { qualityStatus: localResult.qualityStatus } : {}),
           ...(localResult.qualityWarning ? { qualityWarning: localResult.qualityWarning } : {}),
         }
-        : transcription;
+        : finalTranscription;
     } catch (error) {
+      this.localAsrTelemetry?.track('transcribe_failed', {
+        engine: telemetryEngine,
+        stage: (error && error.channelsStage) || 'transcribe',
+        code: (error && error.code) || 'TRANSCRIPTION_FAILED',
+        durationMs: Date.now() - telemetryStartedAt,
+      });
+      try {
+        const engineState = await readTranscriptEngineSidecar(outputPath);
+        if (engineState && engineState.fallback) {
+          this.localAsrTelemetry?.track('fallback_started', {
+            engine: 'whisper',
+            stage: 'fallback',
+            code: engineState.reason || 'SENSEVOICE_FALLBACK',
+          });
+          this.localAsrTelemetry?.track('fallback_failed', {
+            engine: 'whisper',
+            stage: 'fallback',
+            code: (error && error.code) || 'FALLBACK_FAILED',
+          });
+        }
+      } catch (_) {
+        // Fallback telemetry is best-effort.
+      }
       error.channelsStage = error.channelsStage || channelsStage;
       session.status = isAbortError(error) ? 'cancelled' : error.code === 'TRANSCRIPTION_NO_SPEECH' ? 'no_speech' : 'failed';
       if (asrRecovery.isMacNativeCrash(error)) error.message = `本地转写引擎崩溃${session.attempts.length > 1 ? '，CPU 兼容重试仍失败' : ''}；请复制诊断信息。${error.message}`;
@@ -33492,6 +33956,15 @@ class WechatInboxSettingTab extends PluginSettingTab {
             ...this.plugin.settings,
             transcriptionLanguage: value === 'en' ? 'en' : 'zh',
           });
+        }));
+
+    containerEl.createEl('h3', { text: 'AI 纠错' });
+    new Setting(containerEl)
+      .setName('AI 纠错')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.aiCorrectionEnabled !== false)
+        .onChange(async (value) => {
+          await this.plugin.saveSettings({ ...this.plugin.settings, aiCorrectionEnabled: value });
         }));
 
     new Setting(containerEl).setName("立即同步").addButton(button => button.setButtonText("同步").setCta().onClick(() => this.plugin.syncInbox()));

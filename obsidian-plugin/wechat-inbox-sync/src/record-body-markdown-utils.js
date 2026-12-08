@@ -3,7 +3,7 @@ const { cleanTranscriptionTail, formatTranscriptForReading } = require('./readab
 
 const { toSimplifiedChinese, NO_SPEECH_SAVED_MESSAGE, isRecognizedNoSpeechMetadata } = require('./transcription-quality-utils');
 const { QUALITY_NOTICE_START, QUALITY_NOTICE_END, QUALITY_PARTIAL_NOTICE } = require('./transcription-partial-note-utils');
-const { buildTranscriptSegmentsMarkdown, buildUntimedTranscriptMarkdown, normalizeTranscriptSegments, transcriptSegmentsCoverText } = require('./transcript-segment-utils');
+const { buildUntimedTranscriptMarkdown, normalizeTranscriptSegments } = require('./transcript-segment-utils');
 
 function requireFunction(value, name) {
   if (typeof value !== 'function') {
@@ -51,16 +51,9 @@ function createRecordBodyMarkdownHelpers(dependencies = {}) {
         : isCloudPending
           ? '云端转写中，下次同步会自动更新。'
           : '转写处理中，或未配置可用的转写方案。');
-    const segmentsMarkdown = buildTranscriptSegmentsMarkdown(transcriptionSegments);
-    // Use one transcript representation. Prefer timed paragraphs only when
-    // they cover the full text (or are the only transcript returned); partial
-    // segments must not be printed alongside a second, overlapping transcript.
-    if (segmentsMarkdown && (
-      !String(transcription || '').trim()
-      || transcriptSegmentsCoverText(transcriptionSegments, transcription)
-    )) {
-      return segmentsMarkdown;
-    }
+    // The transcript is one version only. Timed segments stay in metadata for
+    // diagnostics, but the note body reads as plain paragraphs without
+    // timestamps so it can be consumed like a finished note.
     if (rawTranscription) return buildUntimedTranscriptMarkdown(rawTranscription);
     return [
       '## 口播/音频文案',
@@ -338,27 +331,17 @@ function createRecordBodyMarkdownHelpers(dependencies = {}) {
       const content = transcription || (transcriptionStatus === 'failed'
         ? `转写失败。${transcriptionError || '未能提取到音视频文案。'}`
         : '转写处理中，或未配置可用的转写方案。');
-      const segmentsMarkdown = buildTranscriptSegmentsMarkdown(metadata.transcriptionSegments || []);
-      const hasFullSegments = segmentsMarkdown
-        && transcriptSegmentsCoverText(metadata.transcriptionSegments || [], metadata.transcription || '');
-      const useSegments = segmentsMarkdown
-        && (!transcription || hasFullSegments);
-      const untimedTranscript = !useSegments && transcription
-        ? buildUntimedTranscriptMarkdown(transcription)
-        : '';
+      const untimedTranscript = transcription ? buildUntimedTranscriptMarkdown(transcription) : '';
       return [
         `文件名：${fileName}`,
         attachmentLine,
         fileID ? `云端文件：${fileID}` : '',
         metadata.transcriptionSource ? `转写来源：${metadata.transcriptionSource}` : '',
         '',
-        useSegments || untimedTranscript ? '' : '## 口播/音频文案',
+        untimedTranscript ? '' : '## 口播/音频文案',
         '',
-        useSegments || untimedTranscript ? '' : content,
+        untimedTranscript ? '' : content,
         untimedTranscript,
-        '',
-        useSegments ? segmentsMarkdown : '',
-        '',
       ].filter((line) => line !== '').join('\n');
     }
     const fallback = status === 'failed'

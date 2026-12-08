@@ -51,6 +51,33 @@ async function run(){
     assert.equal(helper.normalizeAuthorizedLocalComponentManifest(d,{component:'ocr',platform,arch}).assets.length,1);
     delete d.deliveryProtocol;assert.throws(()=>helper.normalizeAuthorizedLocalComponentManifest(d,{component:'ocr',platform,arch}));
   }
+  {
+    // SenseVoice ships as its own `asr-sensevoice` component so older clients,
+    // which reject unknown asset ids in the `asr` manifest, keep working.
+    const senseVoiceManifest = {
+      schemaVersion: 2,
+      deliveryProtocol: 'cloudbase-v1',
+      component: 'asr-sensevoice',
+      platform: 'win32',
+      arch: 'x64',
+      version: 'fixture-v1',
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+      assets: [{
+        id: 'sensevoice-native',
+        fileName: 'sensevoice-native.zip',
+        sha256: 'c'.repeat(64),
+        byteLength: 177232126,
+        downloadUrl: `https://${helper.LOCAL_COMPONENT_DOWNLOAD_HOST}/local-components/by-sha256/${'c'.repeat(64)}/sensevoice-native.zip?sign=fixture&t=123`,
+      }],
+    };
+    const normalized = helper.normalizeAuthorizedLocalComponentManifest(senseVoiceManifest, {
+      component: 'asr-sensevoice', platform: 'win32', arch: 'x64',
+    });
+    assert.strictEqual(normalized.assets.length, 1);
+    assert.strictEqual(normalized.assets[0].id, 'sensevoice-native');
+    const env = helper.buildAuthorizedLocalComponentProcessEnv({}, normalized);
+    assert.ok(String(env.WECHAT_INBOX_SENSEVOICE_ZIP_URL || '').includes('sensevoice-native.zip'));
+  }
   console.log('Component CloudBase protocol: platform URL validation and published 1.3.146 upgrade behavior passed');
 }
 run().catch(e=>{console.error(e);process.exitCode=1;});
