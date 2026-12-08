@@ -3,7 +3,7 @@ const { formatTranscriptForReading } = require('./readable-content-utils');
 
 const { toSimplifiedChinese } = require('./transcription-quality-utils');
 
-const { buildTranscriptSegmentsMarkdown, buildUntimedTranscriptMarkdown, transcriptSegmentsCoverText } = require('./transcript-segment-utils');
+const { buildUntimedTranscriptMarkdown } = require('./transcript-segment-utils');
 
 function requireFunction(value, name) {
   if (typeof value !== 'function') {
@@ -191,21 +191,13 @@ function createNoteOutputPlanHelpers(dependencies = {}) {
       const rawTranscription = formatTranscriptForReading(toSimplifiedChinese(metadata.transcription || ''));
       const transcription = rawTranscription
         || (metadata.transcriptionStatus === 'failed' ? `语音转写失败。${errorText}` : '未开启语音转写。');
-      const segmentsMarkdown = buildTranscriptSegmentsMarkdown(metadata.transcriptionSegments || []);
-      const hasFullSegments = segmentsMarkdown
-        && transcriptSegmentsCoverText(metadata.transcriptionSegments || [], metadata.transcription || '');
-      const useSegments = segmentsMarkdown
-        && (!String(metadata.transcription || '').trim() || hasFullSegments);
-      const untimedTranscript = !useSegments && rawTranscription
-        ? buildUntimedTranscriptMarkdown(rawTranscription)
-        : '';
+      const untimedTranscript = rawTranscription ? buildUntimedTranscriptMarkdown(rawTranscription) : '';
       body = [
-        useSegments || untimedTranscript ? '' : '## 转写全文',
+        untimedTranscript ? '' : '## 转写全文',
         '',
-        useSegments || untimedTranscript ? '' : transcription,
+        untimedTranscript ? '' : transcription,
         '',
         untimedTranscript,
-        useSegments ? segmentsMarkdown : '',
         '## 录音文件',
         '',
         `![[${audioFileName}]]`,

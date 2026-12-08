@@ -146,6 +146,7 @@ Then choose **Local transcription** in the plugin settings and click **One-click
 - Official local ASR/OCR assets are requested only after an active Pro check. The API may return short-lived authorized URLs; the plugin never embeds or calls a public CloudBase static-hosting component URL.
 - If the authorized component source is unavailable, the installer can use its declared GitHub, Hugging Face, or PyPI fallback. It does not silently reopen the retired public CloudBase path.
 - Cloud inbox content exists in the configured CloudBase environment until the backend marks it synced and applies its cleanup policy.
+- Local transcription runs on-device. The plugin uploads only anonymous technical stage events (install/repair/transcription success, platform, versions, error codes), never audio, transcripts, note text, file names, or URLs. When AI correction is enabled, transcript text is sent to the configured CloudBase/Hunyuan service for proofreading; disabling the toggle keeps transcription local.
 
 ## Supported Content
 

@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "pluginId": "wechat-inbox-sync",
-  "pluginVersion": "1.4.46",
+  "pluginVersion": "1.4.47",
   "sourceRoot": "obsidian-plugin/wechat-inbox-sync",
-  "candidateId": "1.4.46-3b955905c85905e0",
-  "aggregateSha256": "3b955905c85905e0157e0eff78a7106986dddfb4ca2d824bb66a7037029d4d62",
+  "candidateId": "1.4.47-586b9ad2852130c1",
+  "aggregateSha256": "586b9ad2852130c14875ce1ff46cd4b143ed2ef429aea03a037d6bbe0123dcf2",
   "looseAssets": [
     "main.js",
     "manifest.json",
@@ -19,18 +19,28 @@
     },
     {
       "path": "README.md",
-      "bytes": 12740,
-      "sha256": "0bb15fb5cfd784d2772a2ff7a0ec801d71e93a04463106de9e2e7486e1344f57"
+      "bytes": 13131,
+      "sha256": "3d403425d734a13b154cdf363fc574d887527a857acf66931873daaf539768cf"
     },
     {
       "path": "local-asr/README.md",
-      "bytes": 1669,
-      "sha256": "6a00cc1a405d14b93849c326ccb2e6e1bf777f9786f2aa85861456ecde232aff"
+      "bytes": 2757,
+      "sha256": "af1e279ff8881fd30e3dcb4c5ca5c443078054220df570a73b6656ce5e8d891f"
     },
     {
       "path": "local-asr/WHISPER-CPP-LICENSE.txt",
       "bytes": 1077,
       "sha256": "56da75134ea97dc17eb841f939794a3d82e71e20269c029c9840475841d63611"
+    },
+    {
+      "path": "local-asr/disable-sensevoice.ps1",
+      "bytes": 297,
+      "sha256": "dd019792d7e98be47992a46a89e9ee9204bbd11cf31de1c52e3587cc321d7f10"
+    },
+    {
+      "path": "local-asr/enable-sensevoice.ps1",
+      "bytes": 439,
+      "sha256": "735e521afd98fb56f185869bb3eca9de0a3452b8cd4a300f4ffc203795169e62"
     },
     {
       "path": "local-asr/install-local-asr-macos.sh",
@@ -41,6 +51,36 @@
       "path": "local-asr/install-local-asr.ps1",
       "bytes": 114304,
       "sha256": "c2e4bb8afc70a643aeb0dd7cf26657e5cb22195460083702d9c971eb0d75e645"
+    },
+    {
+      "path": "local-asr/install-sensevoice-native.ps1",
+      "bytes": 6156,
+      "sha256": "10c37edf657086845bc1ac7da52c9249c856290b127c5e61d8e22d85cff9cd1c"
+    },
+    {
+      "path": "local-asr/install-sensevoice-native.sh",
+      "bytes": 4174,
+      "sha256": "219c298a3df715fda2ae53692da60026e961fbd473dc72cbc1275a37ff81ac4a"
+    },
+    {
+      "path": "local-asr/sensevoice_transcribe.py",
+      "bytes": 7175,
+      "sha256": "3c2fee1bdaea981dd20ba4e01d764ec2679d97c26cc63fa5f4e9d481c32a3313"
+    },
+    {
+      "path": "local-asr/transcribe-sensevoice-python.ps1",
+      "bytes": 3480,
+      "sha256": "2c5df5244b3399ac4f5571fb1fd956299f5b014374de20a2fb13cb5cde8a28b8"
+    },
+    {
+      "path": "local-asr/transcribe-sensevoice.ps1",
+      "bytes": 6719,
+      "sha256": "7bc0b0f48e7e85c6af0a6daa2e8a7023f5d1480b71b9c91485634197cd09617c"
+    },
+    {
+      "path": "local-asr/transcribe-sensevoice.sh",
+      "bytes": 3609,
+      "sha256": "8a0e1a9a728c7c6c5e7b8eb2ad5d5c45c1a63eb90eda6202f6e5869084c8b0da"
     },
     {
       "path": "local-asr/windows/whisper-bin-x64-compat.json",
@@ -69,13 +109,13 @@
     },
     {
       "path": "main.js",
-      "bytes": 6999669,
-      "sha256": "2c91b79b1efed63d3496c275773b3edc2b09a28e203abc629a2e852d0558e0f4"
+      "bytes": 7037626,
+      "sha256": "6563725f2dd11656127229ecc63211d5d3a322435b2231b5efde3ac1088546e7"
     },
     {
       "path": "manifest.json",
       "bytes": 433,
-      "sha256": "83c9b1a963286a86a71d3d198da6225b707985bc2fb8765a136ee2582405a290"
+      "sha256": "567056a5b3361692ce876aa5b6fc2651151b7b4959fc1e3ed745fbbe7d36e70e"
     },
     {
       "path": "styles.css",
@@ -84,8 +124,8 @@
     },
     {
       "path": "versions.json",
-      "bytes": 8481,
-      "sha256": "c2718853629c1a7def34608194146101b13ec7e8ccbb85fc81eb1a5061e6ac76"
+      "bytes": 8502,
+      "sha256": "c9c2892809c7e7a2c1273dbec3c3c8e9907579f995a71ae93faf453a91f006b7"
     }
   ]
 }
