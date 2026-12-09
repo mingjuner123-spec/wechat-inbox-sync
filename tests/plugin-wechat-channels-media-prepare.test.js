@@ -253,6 +253,27 @@ async function run() {
     withAttachment.metadata.sourceMediaAttachmentPath,
     '临时收集/音视频附件/2026-09-02/视频号测试-wechat-chann.mp4',
   );
+
+  // When both our feed probe and the media service fail, the user must see the
+  // service state instead of a generic content-extraction failure.
+  const unavailablePlugin = new PluginClass();
+  unavailablePlugin.settings = helpers.mergeSettings({ aiProvider: 'local' });
+  unavailablePlugin.fetchWechatChannelsFeedInfo = async () => {
+    throw new Error('feed probe unavailable');
+  };
+  unavailablePlugin.requestJson = async () => {
+    throw Object.assign(new Error('视频号媒体解析服务暂不可用'), { code: 'HTTP_502' });
+  };
+  await assert.rejects(
+    unavailablePlugin.hydrateWebpageMarkdown(
+      { ...sourceRecord, _id: 'wechat-channels-record-502' },
+      '临时收集',
+      '2026-09-02',
+      '视频号测试',
+      binding,
+    ),
+    error => error && error.code === 'CHANNELS_SERVICE_UNAVAILABLE',
+  );
 }
 
 run()

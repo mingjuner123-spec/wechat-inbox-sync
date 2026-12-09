@@ -378,8 +378,13 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
     assert.equal(downloads.length, 2);
     const feedInfo = { description: 'public clip', coverUrl: 'https://mpvideo.qpic.cn/cover.jpg', picInfo: [] };
     feedBody = { errCode: 0, data: { errMsg: { type: 0 }, feedInfo } };
-    const resolvePublicPreview = async () => { throw new Error('image-text must not use video resolution'); };
-    await assert.rejects(fixtureNode.acquireOperatorWechatChannelsMediaToTempFile(channelSource, { resolvePublicPreview }), error => error.code === 'CHANNELS_IMAGE_TEXT_UNSUPPORTED');
+    // A description-only public feed can belong to a video whose public preview
+    // hides its media, so it must resolve the preview instead of reporting an
+    // image-text post.
+    const previewUrl = 'https://finder.video.qq.com/fixture-preview.mp4';
+    assert.equal(await fixtureNode.acquireOperatorWechatChannelsMediaToTempFile(channelSource, {
+      resolvePublicPreview: async () => previewUrl,
+    }), '/tmp/fixture-channel.mp4');
     const https = require('node:https');
     const originalRequest = https.request;
     const redirectNode = Object.create(PluginClass.prototype);
@@ -396,7 +401,7 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
     } finally { https.request = originalRequest; }
     await assert.rejects(fixtureNode.acquireOperatorWechatChannelsMediaToTempFile(channelSource, {
       resolvePublicPreview: async () => 'https://unrelated.example/file.mp4',
-    }), error => error.code === 'CHANNELS_IMAGE_TEXT_UNSUPPORTED');
+    }), error => error.code === 'OPERATOR_CHANNELS_PROVIDER_URL_REJECTED');
     for (const [data, expectedCode] of [
       [{ errMsg: { type: 1 }, feedInfo }, 'CHANNELS_CONTENT_VIOLATION'],
       [{ errMsg: { type: 0 }, feedInfo: { ...feedInfo, picInfo: [{}] } }, 'CHANNELS_IMAGE_TEXT_UNSUPPORTED'],
