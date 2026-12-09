@@ -413,7 +413,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.47';
+const PLUGIN_RUNTIME_VERSION = '1.4.48';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -529,9 +529,10 @@ const LOCAL_CHANNELS_VAD_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const LOCAL_CHANNELS_VAD_DOWNLOAD_IDLE_TIMEOUT_MS = 60 * 1000;
 const LOCAL_CHANNELS_VAD_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 const LOCAL_ASR_INSTALL_TIMEOUT_MS = 20 * 60 * 1000;
-// A stuck platform request must not block the whole sync queue. The server
-// lease is 10 minutes; stop one record before that and move on.
-const RECORD_PROCESSING_TIMEOUT_MS = 8 * 60 * 1000;
+// Long media legitimately needs a long time. Do not cap total processing time;
+// only stop a record when it makes no progress at all for a sustained period.
+const RECORD_PROCESSING_NO_PROGRESS_TIMEOUT_MS = 15 * 60 * 1000;
+const RECORD_PROCESSING_PROGRESS_CHECK_MS = 30 * 1000;
 const LOCAL_ASR_INSTALL_STALL_TIMEOUT_MS = 10 * 60 * 1000;
 const LOCAL_ASR_INSTALL_POLL_INTERVAL_MS = 5 * 1000;
 const PRO_SETUP_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -20636,6 +20637,8 @@ class WechatObsidianInboxPlugin extends Plugin {
 
   showSyncProgress(progress = {}) {
     if (this.autoSyncDisposed) return;
+    const progressWatch = this.activeRecordProgressWatch;
+    if (progressWatch && typeof progressWatch.touch === 'function') progressWatch.touch();
     if (this.backgroundSyncActive && ['fetching', 'empty'].includes(progress.stage)) return;
     const message = buildSyncProgressMessage(progress);
     if (!message) return;
@@ -25316,7 +25319,19 @@ class WechatObsidianInboxPlugin extends Plugin {
         throw Object.assign(new Error('本地转写正在使用中，运营节点暂不领取任务'), { code: 'LOCAL_ASR_BUSY', retryable: true });
       }
       this.showSyncProgress({ stage: 'waiting-local-asr', title: options.title || '' });
-      await this.waitForLocalAsrSlot(mutexToken, options.signal);
+      // Waiting for the local ASR slot is a known, legitimate wait. Keep the
+      // record alive while queued so long foreground transcriptions do not
+      // look like a stalled record.
+      const waitHeartbeat = setInterval(() => {
+        const watch = this.activeRecordProgressWatch;
+        if (watch && typeof watch.touch === 'function') watch.touch();
+      }, 30 * 1000);
+      if (waitHeartbeat && typeof waitHeartbeat.unref === 'function') waitHeartbeat.unref();
+      try {
+        await this.waitForLocalAsrSlot(mutexToken, options.signal);
+      } finally {
+        clearInterval(waitHeartbeat);
+      }
     } else if (!currentOwner) {
       this.localAsrMutexOwner = mutexToken;
     }
@@ -32899,15 +32914,22 @@ class WechatObsidianInboxPlugin extends Plugin {
         continue;
       }
       const processingAbortController = new AbortController();
-      let recordProcessingTimedOut = false;
-      const processingTimeout = setTimeout(() => {
-        recordProcessingTimedOut = true;
+      let recordProcessingStalled = false;
+      let lastRecordProgressAt = Date.now();
+      const recordProgressWatch = {
+        recordId,
+        touch() { lastRecordProgressAt = Date.now(); },
+      };
+      this.activeRecordProgressWatch = recordProgressWatch;
+      const processingProgressCheck = setInterval(() => {
+        if (Date.now() - lastRecordProgressAt < RECORD_PROCESSING_NO_PROGRESS_TIMEOUT_MS) return;
+        recordProcessingStalled = true;
         try {
-          processingAbortController.abort(Object.assign(new Error('单条记录处理超时'), {
+          processingAbortController.abort(Object.assign(new Error('单条记录处理长时间无进展'), {
             code: 'RECORD_PROCESSING_TIMEOUT',
           }));
         } catch (_) { /* The attempt is marked failed below. */ }
-      }, RECORD_PROCESSING_TIMEOUT_MS);
+      }, RECORD_PROCESSING_PROGRESS_CHECK_MS);
       const processingProgress = {
         ...progress,
         signal: processingAbortController.signal,
@@ -33100,8 +33122,8 @@ class WechatObsidianInboxPlugin extends Plugin {
           if (clearWarning) completionWarnings.push({ recordId: item.recordId, ...clearWarning });
         }
       } catch (error) {
-        if (recordProcessingTimedOut && (!error || error.code !== 'CLOUD_FALLBACK_QUEUED')) {
-          error = Object.assign(new Error('单条记录处理超时（超过 8 分钟），已标记失败并继续下一条；请在小程序里重试这条记录。'), {
+        if (recordProcessingStalled && (!error || error.code !== 'CLOUD_FALLBACK_QUEUED')) {
+          error = Object.assign(new Error('单条记录处理长时间没有进展（超过 15 分钟），已标记失败并继续下一条；请在小程序里重试这条记录。'), {
             code: 'RECORD_PROCESSING_TIMEOUT',
           });
         }
@@ -33256,7 +33278,10 @@ class WechatObsidianInboxPlugin extends Plugin {
         });
         failed.push(failedItem);
       } finally {
-        clearTimeout(processingTimeout);
+        clearInterval(processingProgressCheck);
+        if (this.activeRecordProgressWatch === recordProgressWatch) {
+          this.activeRecordProgressWatch = null;
+        }
         if (this.currentProcessingAbortController === processingAbortController) {
           this.currentProcessingAbortController = null;
         }
