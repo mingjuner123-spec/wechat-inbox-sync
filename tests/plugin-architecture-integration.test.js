@@ -26,6 +26,7 @@ const expectedModules = [
   'auto-sync-controller',
   'bilibili-diagnostic-utils',
   'channels-asr-quality-recovery',
+  'channels-feed-kind-utils',
   'channels-vad-optional-assets',
   'cloud-cost-poll-policy',
   'cloud-fallback-job-utils',

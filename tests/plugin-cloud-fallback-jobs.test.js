@@ -398,14 +398,14 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
     await assert.rejects(fixtureNode.acquireOperatorWechatChannelsMediaToTempFile(channelSource, {
       resolvePublicPreview: async () => 'https://unrelated.example/file.mp4',
     }), error => error.code === 'OPERATOR_CHANNELS_PROVIDER_URL_REJECTED');
-    for (const data of [
-      { errMsg: { type: 1 }, feedInfo },
-      { errMsg: { type: 0 }, feedInfo: { ...feedInfo, picInfo: [{}] } },
+    for (const [data, expectedCode] of [
+      [{ errMsg: { type: 1 }, feedInfo }, 'CHANNELS_CONTENT_VIOLATION'],
+      [{ errMsg: { type: 0 }, feedInfo: { ...feedInfo, picInfo: [{}] } }, 'CHANNELS_IMAGE_TEXT_UNSUPPORTED'],
     ]) {
       feedBody = { errCode: 0, data };
       await assert.rejects(fixtureNode.acquireOperatorWechatChannelsMediaToTempFile(channelSource, {
         resolvePublicPreview: () => assert.fail('access errors and image posts must not use video resolution'),
-      }), error => error.code === 'OPERATOR_CHANNELS_MEDIA_EMPTY');
+      }), error => error.code === expectedCode);
     }
   } finally {
     feedRequest = undefined;

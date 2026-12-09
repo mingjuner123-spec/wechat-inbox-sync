@@ -64,6 +64,11 @@ async function runCase(bundle, item) {
   }
   const Plugin = loadPlugin(bundle, async (options) => {
     observedInputs.push([options.method, options.url]);
+    // The public feed probe only classifies the link. Keep it independent of
+    // the synthetic media failure so the case still exercises the media call.
+    if (options.url === 'https://channels.weixin.qq.com/finder-preview/api/feed/get_feed_info') {
+      return { success: true, data: {} };
+    }
     return localAttempt();
   });
   const plugin = new Plugin();
@@ -107,7 +112,11 @@ async function runCase(bundle, item) {
   }
   const expectedInputs = platform === 'podcast' ? [['GET', url]] : [['POST', '/media/prepare', url]];
   const repeated = (['500','503','503-text','503-recovered'].includes(response) && item.createdAt !== oldCreatedAt) || (platform === 'channels' && ['transport','node-timeout'].includes(response));
-  assert.deepEqual(observedInputs, storedResult ? [] : repeated ? [...expectedInputs,...expectedInputs] : expectedInputs);
+  // A Channels record first probes the public feed endpoint for content type.
+  // That probe is deliberately outside the media handoff under test.
+  const mediaInputs = observedInputs.filter((entry) => entry[1] !== 'https://channels.weixin.qq.com/finder-preview/api/feed/get_feed_info');
+  assert.deepEqual(mediaInputs, storedResult ? [] : repeated ? [...expectedInputs,...expectedInputs] : expectedInputs,
+    `${platform}/${response}/${decision}/stored=${storedResult}`);
   assert.equal(committedNotes.length, Number(storedResult));
   if (storedResult) {
     assert.equal(result?.committed, true);

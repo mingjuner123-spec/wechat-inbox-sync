@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "pluginId": "wechat-inbox-sync",
-  "pluginVersion": "1.4.48",
+  "pluginVersion": "1.4.49",
   "sourceRoot": "obsidian-plugin/wechat-inbox-sync",
-  "candidateId": "1.4.48-983629b59c4ba3a3",
-  "aggregateSha256": "983629b59c4ba3a3667dca638b86a8f89f8ad99eed5ad9898fc34ea3f872c9f0",
+  "candidateId": "1.4.49-0bcd9714c2bea070",
+  "aggregateSha256": "0bcd9714c2bea070fbbca2c3a1d21ca5efd0df5072e201a4d5b1c88bd94c9a66",
   "looseAssets": [
     "main.js",
     "manifest.json",
@@ -109,13 +109,13 @@
     },
     {
       "path": "main.js",
-      "bytes": 7038769,
-      "sha256": "4accc86eb337fe8fd660dfb9c353282baf94471c5340cf72e8e2e31632d583c7"
+      "bytes": 7043660,
+      "sha256": "640f0df2d1c300b81c60809d01542f9ddf27d9fd4618e0db94b28841f4a3d4f5"
     },
     {
       "path": "manifest.json",
       "bytes": 433,
-      "sha256": "9860a4afe729ba46c535014a1cbbf616219cb0006096c3eb34893e431359504e"
+      "sha256": "d7b8fb9d64e967c93dfa36ef71b2499ea8e7deb9751ccb2d003f952b97cda5a1"
     },
     {
       "path": "styles.css",
@@ -124,8 +124,8 @@
     },
     {
       "path": "versions.json",
-      "bytes": 8523,
-      "sha256": "f6949cc304698a847b7a2ab5c884fccc1d37f59ce76322584d00884d1567e53a"
+      "bytes": 8544,
+      "sha256": "cd125bcaa9823fcd6844d6f34935bc916d1850c24447e4be73d6b1d6e7ace78a"
     }
   ]
 }
