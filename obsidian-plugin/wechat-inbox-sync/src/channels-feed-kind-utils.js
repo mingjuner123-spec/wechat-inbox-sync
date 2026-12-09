@@ -11,7 +11,10 @@ function getWechatChannelsFeedKind(feed = {}) {
   if (messageType !== 0) return 'unavailable';
   if (String(source.videoUrl || '').trim()
     || (Array.isArray(source.mediaUrls) && source.mediaUrls.length > 0)) return 'video';
-  if (String(source.description || '').trim()) return 'image-text';
+  // Only an explicit picture list proves an image-text post. A video whose
+  // public preview hides its media also returns a description with no media,
+  // so a description alone must never be classified as image-text.
+  if (Number(source.imageCount || 0) > 0) return 'image-text';
   return 'empty';
 }
 
@@ -43,7 +46,7 @@ function createWechatChannelsFeedKindError(kind, feed = {}) {
   // endpoint can answer without fields during a transient outage. Fall through
   // to the existing media path instead of turning it into a new failure mode.
   if (kind === 'unavailable') {
-    return Object.assign(new Error(platformTitle || '视频号内容暂不可用。'), {
+    return Object.assign(new Error('平台返回：此内容暂时无法播放（可能已删除、失效或当前不可见）。'), {
       code: 'CHANNELS_CONTENT_UNAVAILABLE',
       retryable: false,
       channelsTerminal: true,
@@ -52,7 +55,18 @@ function createWechatChannelsFeedKindError(kind, feed = {}) {
   return null;
 }
 
+// Feed probing and media preparation are our own service path. When either
+// fails (5xx, timeout, network error) the content itself was never inspected,
+// so the result must not be reported as a content or parsing failure.
+function createWechatChannelsServiceUnavailableError() {
+  return Object.assign(new Error('视频号内容解析服务暂不可用，未能取得内容。'), {
+    code: 'CHANNELS_SERVICE_UNAVAILABLE',
+    retryable: true,
+  });
+}
+
 module.exports = {
   getWechatChannelsFeedKind,
   createWechatChannelsFeedKindError,
+  createWechatChannelsServiceUnavailableError,
 };

@@ -7,7 +7,7 @@ const { cleanTranscriptionTail, formatTranscriptForReading, preserveHtmlReadingS
 const { membershipGuidance, setupError, isSetupRequired, setupSummary } = require('./transcription-setup-utils');
 const { getXiaohongshuRuntimeSnapshotExpression } = require('./xiaohongshu-runtime-snapshot');
 const { getWechatPlaceholderRecoveryUrl } = require('./wechat-placeholder-utils');
-const { getWechatChannelsFeedKind, createWechatChannelsFeedKindError } = require('./channels-feed-kind-utils');
+const { getWechatChannelsFeedKind, createWechatChannelsFeedKindError, createWechatChannelsServiceUnavailableError } = require('./channels-feed-kind-utils');
 const douyinBrowserSafety = require('./douyin-browser-safety');
 const xArticle = require('./x-article');
 const { buildEnglishAsrScript } = require('./asr-language-script-utils');
@@ -414,7 +414,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.51';
+const PLUGIN_RUNTIME_VERSION = '1.4.52';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -10319,6 +10319,8 @@ function normalizeWechatChannelsFeedPayload(payload) {
     publicPreviewOnly: !videoUrl && root.errCode === 0 && errMsg.type === 0
       && Boolean(feedInfo.description && feedInfo.coverUrl)
       && Array.isArray(feedInfo.picInfo) && feedInfo.picInfo.length === 0,
+    imageCount: Array.isArray(feedInfo.picInfo) ? feedInfo.picInfo.length
+      : Array.isArray(feedInfo.pic_info) ? feedInfo.pic_info.length : 0,
     socialMetrics,
     decodeKey,
     dynamicExportId: String(sceneInfo.dynamicExportId || sceneInfo.dynamic_export_id || objectInfo.id || objectInfo.exportId || ''),
@@ -28432,6 +28434,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     let resolutionError = '';
     let publicFeed = null;
     let publicFeedKind = '';
+    let feedProbeFailed = false;
 
     // Privacy and violation are final platform verdicts and are safe to stop
     // before any media request. A description-only feed is not classified yet:
@@ -28445,6 +28448,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
     } catch (error) {
       if (error && error.channelsTerminal) throw error;
+      feedProbeFailed = true;
       // A feed probe failure must not block the existing media path.
     }
 
@@ -28482,6 +28486,10 @@ class WechatObsidianInboxPlugin extends Plugin {
       );
       const networkHandoffEligible = networkFailure
         && Date.parse(record?.createdAt) >= Date.UTC(2026, 11, 2, 3);
+      // Our feed probe or media service failed before the content was ever
+      // inspected: report the service state, not a content/parsing failure.
+      const serviceUnavailable = (status >= 500 && status <= 599) || networkFailure || feedProbeFailed;
+      if (serviceUnavailable) throw createWechatChannelsServiceUnavailableError();
       const unavailable = error?.code === 'MEDIA_PREPARE_EMPTY' || (status >= 500 && status <= 599) || networkHandoffEligible;
       if (unavailable && this.isNewPreMediaHandoff(record, binding, options)) {
         return this.buildTranscriptRecordFromMedia(record, {

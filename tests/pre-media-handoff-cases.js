@@ -159,21 +159,32 @@ function cases() {
   add('podcast','empty','deny',true,failed);
   add('podcast','empty','uncertain',true,uncertain);
   add('podcast','empty','allow',true,queued,oldCreatedAt);
-  for (const status of ['500','503','503-text','503-recovered']) add('channels', status, 'allow', true, queued);
+  // A Channels service failure (5xx, timeout, transport) is reported directly as
+  // CHANNELS_SERVICE_UNAVAILABLE; it must not be handed to cloud fallback,
+  // because that path depends on the same media service.
+  const service = 'CHANNELS_SERVICE_UNAVAILABLE';
+  add('channels','503-recovered','allow',true,queued);
+  add('channels','503-recovered','deny',true,failed);
+  for (const status of ['500','503','503-text']) {
+    for (const decision of ['allow','deny','uncertain']) {
+      list.push({ platform:'channels', response:status, decision, outcome:service,
+        createdAt:newCreatedAt, gates:0, submits:0, checkSignal:true });
+    }
+  }
+  list.push({ platform:'channels', response:'500', decision:'allow', outcome:service,
+    createdAt:oldCreatedAt, gates:0, submits:0, checkSignal:true });
   for (const response of ['transport','node-timeout']) {
-    add('channels',response,'allow',true,queued,'2026-12-03T00:00:00Z');
-    add('channels',response,'deny',true,failed,'2026-12-03T00:00:00Z');
-    add('channels',response,'uncertain',true,uncertain,'2026-12-03T00:00:00Z');
-    add('channels',response,'allow',false,failed,oldCreatedAt);
-    add('channels',response,'allow',false,failed,'2026-12-02T02:59:59.999Z');
-    add('channels',response,'allow',true,queued,'2026-12-02T03:00:00Z');
-    add('channels',response,'allow',false,failed,null);
+    for (const decision of ['allow','deny','uncertain']) {
+      list.push({ platform:'channels', response, decision, outcome:service,
+        createdAt:'2026-12-03T00:00:00Z', gates:0, submits:0, checkSignal:true });
+    }
+    list.push({ platform:'channels', response, decision:'allow', outcome:service,
+      createdAt:oldCreatedAt, gates:0, submits:0, checkSignal:true });
   }
   for (const response of ['403-reset','403','404','cancel']) {
     add('channels',response,'allow',false,response === 'cancel' ? 'AbortError' : failed,'2026-12-03T00:00:00Z');
   }
   add('channels','403','allow',false,failed);
-  add('channels','500','allow',false,failed, oldCreatedAt);
   return list;
 }
 module.exports = async function verifyPreMediaHandoff() {
@@ -186,10 +197,15 @@ module.exports = async function verifyPreMediaHandoff() {
     p.settings = { cloudFallbackEnabled: guard !== 'disabled' };
     p.prepareWechatChannelsMedia = async () => { throw Object.assign(Error('deadline'), {code:'NODE_HTTP_TIMEOUT'}); };
     p.buildTranscriptRecordFromMedia = async () => { submitted++; throw Error('guard bypassed'); };
-    const result = await p.hydrateWechatChannelsTranscript(
-      {_id:'fixture',createdAt:'2026-12-03T00:00:00Z',metadata:{}}, urls.channels,
-      guard === 'unbound' ? null : {token:'fixture'}, '', {[guard]:true});
+    let outcome = null;
+    try {
+      await p.hydrateWechatChannelsTranscript(
+        {_id:'fixture',createdAt:'2026-12-03T00:00:00Z',metadata:{}}, urls.channels,
+        guard === 'unbound' ? null : {token:'fixture'}, '', {[guard]:true});
+    } catch (error) {
+      outcome = error;
+    }
     assert.equal(submitted,0,guard);
-    assert.equal(result.metadata.transcriptionStatus,'failed',guard);
+    assert.equal(outcome && outcome.code,'CHANNELS_SERVICE_UNAVAILABLE',guard);
   }
 };

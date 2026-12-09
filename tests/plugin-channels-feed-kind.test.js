@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const {
   getWechatChannelsFeedKind,
   createWechatChannelsFeedKindError,
+  createWechatChannelsServiceUnavailableError,
 } = require('../obsidian-plugin/wechat-inbox-sync/src/channels-feed-kind-utils');
 
 assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 3 }), 'privacy');
@@ -11,7 +12,11 @@ assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 1 }), 'violation');
 assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 2 }), 'unavailable');
 assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 0, videoUrl: 'https://finder.video.qq.com/x' }), 'video');
 assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 0, mediaUrls: ['https://finder.video.qq.com/x'] }), 'video');
-assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 0, description: '文字内容' }), 'image-text');
+// A description-only feed can be a video whose public preview hides its media.
+// Only an explicit picture list proves an image-text post.
+assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 0, description: '文字内容' }), 'empty');
+assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 0, description: '文字内容', imageCount: 0 }), 'empty');
+assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 0, description: '文字内容', imageCount: 2 }), 'image-text');
 assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 0 }), 'empty');
 
 const privacy = createWechatChannelsFeedKindError('privacy', { errMsgTitle: '根据作者隐私设置，暂时无法查看此内容' });
@@ -32,7 +37,12 @@ assert.match(imageText.message, /暂不支持视频号图文/);
 
 const unavailable = createWechatChannelsFeedKindError('unavailable', { errMsgTitle: '内容暂不可用' });
 assert.strictEqual(unavailable.code, 'CHANNELS_CONTENT_UNAVAILABLE');
-assert.strictEqual(unavailable.message, '内容暂不可用');
+assert.strictEqual(unavailable.message, '平台返回：此内容暂时无法播放（可能已删除、失效或当前不可见）。');
+
+const serviceUnavailable = createWechatChannelsServiceUnavailableError();
+assert.strictEqual(serviceUnavailable.code, 'CHANNELS_SERVICE_UNAVAILABLE');
+assert.strictEqual(serviceUnavailable.retryable, true);
+assert.match(serviceUnavailable.message, /内容解析服务暂不可用/);
 
 assert.strictEqual(createWechatChannelsFeedKindError('video', {}), null);
 assert.strictEqual(createWechatChannelsFeedKindError('empty', {}), null);

@@ -61,7 +61,8 @@ const FAILURE_DETAILS = Object.freeze({
   CHANNELS_PRIVACY_RESTRICTED: ['作者设置了隐私，暂时无法查看这条内容。', '这是平台限制，重试也无法获取；无需重装本地组件。'],
   CHANNELS_CONTENT_VIOLATION: ['该内容因违规无法播放。', '这是平台下架状态，重试无效；无需重装本地组件。'],
   CHANNELS_IMAGE_TEXT_UNSUPPORTED: ['暂不支持视频号图文内容。', '请改用视频、文字或其他方式收集；不要反复重试。'],
-  CHANNELS_CONTENT_UNAVAILABLE: ['视频号内容暂不可用。', '请确认原内容仍可打开；仍失败时保留任务编号排查。'],
+  CHANNELS_CONTENT_UNAVAILABLE: ['平台返回：此内容暂时无法播放（可能已删除、失效或当前不可见）。', '请确认原链接仍可打开；仍失败时保留任务编号排查。'],
+  CHANNELS_SERVICE_UNAVAILABLE: ['视频号内容解析服务暂不可用，未能取得内容。', '请稍后重试；仍失败时保留任务编号，无需重装本地组件。'],
   CLOUD_FALLBACK_FAILED: ['本次云端兜底处理失败，尚未交付结果。', '请保留任务编号查看后续处理；无需因此重装自己电脑的转写组件。'],
   CLOUD_MEDIA_UPLOAD_TIMEOUT: ['发送媒体到云端的请求超时。', '请保留任务编号排查上传连接；这不是本地转写组件安装失败，无需因此重装组件。'],
   CLOUD_FALLBACK_EXPIRED: ['这条云端任务超过 24 小时未完成，已停止等待。', '请重新提交这条内容；不会重复扣费。'],
@@ -74,6 +75,7 @@ const TERMINAL_FALLBACK_CODES = new Set([
   'CHANNELS_CONTENT_VIOLATION',
   'CHANNELS_IMAGE_TEXT_UNSUPPORTED',
   'CHANNELS_CONTENT_UNAVAILABLE',
+  'CHANNELS_SERVICE_UNAVAILABLE',
   'CLOUD_FALLBACK_EXPIRED',
   'CLOUD_FALLBACK_DISPATCH_RETIRED',
 ]);
