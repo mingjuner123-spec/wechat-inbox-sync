@@ -58,13 +58,25 @@ const FAILURE_DETAILS = Object.freeze({
   XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ['小红书短链接跳到了非小红书网站，已停止访问该地址。', '这不代表原笔记已删除；请保留任务编号排查，勿反复上传。'],
   WECHAT_ARTICLE_BODY_MISSING: ['未取得公众号文章正文。', '请确认原文可打开，并在插件中检查公众号访问验证；仍失败时保留任务编号。'],
   CHANNELS_OPERATION_FAILED: ['视频号处理操作未完成。', '请保留任务编号排查具体操作环节，不要反复重新提交。'],
+  CHANNELS_PRIVACY_RESTRICTED: ['作者设置了隐私，暂时无法查看这条内容。', '这是平台限制，重试也无法获取；无需重装本地组件。'],
+  CHANNELS_CONTENT_VIOLATION: ['该内容因违规无法播放。', '这是平台下架状态，重试无效；无需重装本地组件。'],
+  CHANNELS_IMAGE_TEXT_UNSUPPORTED: ['暂不支持视频号图文内容。', '请改用视频、文字或其他方式收集；不要反复重试。'],
+  CHANNELS_CONTENT_UNAVAILABLE: ['视频号内容暂不可用。', '请确认原内容仍可打开；仍失败时保留任务编号排查。'],
   CLOUD_FALLBACK_FAILED: ['本次云端兜底处理失败，尚未交付结果。', '请保留任务编号查看后续处理；无需因此重装自己电脑的转写组件。'],
   CLOUD_MEDIA_UPLOAD_TIMEOUT: ['发送媒体到云端的请求超时。', '请保留任务编号排查上传连接；这不是本地转写组件安装失败，无需因此重装组件。'],
   CLOUD_FALLBACK_EXPIRED: ['这条云端任务超过 24 小时未完成，已停止等待。', '请重新提交这条内容；不会重复扣费。'],
   CLOUD_FALLBACK_DISPATCH_RETIRED: ['这条云端任务由旧版本创建，已无法继续处理。', '请重新提交这条内容。'],
 });
 const DETAIL_CODES = new Set(Object.keys(FAILURE_DETAILS));
-const TERMINAL_FALLBACK_CODES = new Set(['CHANNELS_RESOLVE_NO_MEDIA', 'CLOUD_FALLBACK_EXPIRED', 'CLOUD_FALLBACK_DISPATCH_RETIRED']);
+const TERMINAL_FALLBACK_CODES = new Set([
+  'CHANNELS_RESOLVE_NO_MEDIA',
+  'CHANNELS_PRIVACY_RESTRICTED',
+  'CHANNELS_CONTENT_VIOLATION',
+  'CHANNELS_IMAGE_TEXT_UNSUPPORTED',
+  'CHANNELS_CONTENT_UNAVAILABLE',
+  'CLOUD_FALLBACK_EXPIRED',
+  'CLOUD_FALLBACK_DISPATCH_RETIRED',
+]);
 const VERSION_CODES = new Set(['PLUGIN_UPDATE_REQUIRED', 'PLUGIN_VERSION_MISMATCH', 'PLUGIN_VERSION_UNSUPPORTED']);
 const codeOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};

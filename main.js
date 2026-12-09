@@ -2377,6 +2377,62 @@ var require_wechat_placeholder_utils = __commonJS({
   }
 });
 
+// src/channels-feed-kind-utils.js
+var require_channels_feed_kind_utils = __commonJS({
+  "src/channels-feed-kind-utils.js"(exports2, module2) {
+    "use strict";
+    function getWechatChannelsFeedKind2(feed = {}) {
+      const source = feed && typeof feed === "object" ? feed : {};
+      const messageType = Number(source.errMsgType || 0) || 0;
+      if (messageType === 3) return "privacy";
+      if (messageType === 1) return "violation";
+      if (messageType !== 0) return "unavailable";
+      if (String(source.videoUrl || "").trim() || Array.isArray(source.mediaUrls) && source.mediaUrls.length > 0) return "video";
+      if (String(source.description || "").trim()) return "image-text";
+      return "empty";
+    }
+    __name(getWechatChannelsFeedKind2, "getWechatChannelsFeedKind");
+    function createWechatChannelsFeedKindError2(kind, feed = {}) {
+      const source = feed && typeof feed === "object" ? feed : {};
+      const platformTitle = String(source.errMsgTitle || source.errMsgContent || "").trim();
+      if (kind === "privacy") {
+        return Object.assign(new Error("作者设置了隐私，暂时无法查看这条内容。"), {
+          code: "CHANNELS_PRIVACY_RESTRICTED",
+          retryable: false,
+          channelsTerminal: true
+        });
+      }
+      if (kind === "violation") {
+        return Object.assign(new Error("该内容因违规无法播放。"), {
+          code: "CHANNELS_CONTENT_VIOLATION",
+          retryable: false,
+          channelsTerminal: true
+        });
+      }
+      if (kind === "image-text") {
+        return Object.assign(new Error("暂不支持视频号图文内容；请改用视频或其他方式收集。"), {
+          code: "CHANNELS_IMAGE_TEXT_UNSUPPORTED",
+          retryable: false,
+          channelsTerminal: true
+        });
+      }
+      if (kind === "unavailable") {
+        return Object.assign(new Error(platformTitle || "视频号内容暂不可用。"), {
+          code: "CHANNELS_CONTENT_UNAVAILABLE",
+          retryable: false,
+          channelsTerminal: true
+        });
+      }
+      return null;
+    }
+    __name(createWechatChannelsFeedKindError2, "createWechatChannelsFeedKindError");
+    module2.exports = {
+      getWechatChannelsFeedKind: getWechatChannelsFeedKind2,
+      createWechatChannelsFeedKindError: createWechatChannelsFeedKindError2
+    };
+  }
+});
+
 // src/douyin-browser-safety.js
 var require_douyin_browser_safety = __commonJS({
   "src/douyin-browser-safety.js"(exports2, module2) {
@@ -3591,13 +3647,25 @@ var require_failure_reason_utils = __commonJS({
       XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ["小红书短链接跳到了非小红书网站，已停止访问该地址。", "这不代表原笔记已删除；请保留任务编号排查，勿反复上传。"],
       WECHAT_ARTICLE_BODY_MISSING: ["未取得公众号文章正文。", "请确认原文可打开，并在插件中检查公众号访问验证；仍失败时保留任务编号。"],
       CHANNELS_OPERATION_FAILED: ["视频号处理操作未完成。", "请保留任务编号排查具体操作环节，不要反复重新提交。"],
+      CHANNELS_PRIVACY_RESTRICTED: ["作者设置了隐私，暂时无法查看这条内容。", "这是平台限制，重试也无法获取；无需重装本地组件。"],
+      CHANNELS_CONTENT_VIOLATION: ["该内容因违规无法播放。", "这是平台下架状态，重试无效；无需重装本地组件。"],
+      CHANNELS_IMAGE_TEXT_UNSUPPORTED: ["暂不支持视频号图文内容。", "请改用视频、文字或其他方式收集；不要反复重试。"],
+      CHANNELS_CONTENT_UNAVAILABLE: ["视频号内容暂不可用。", "请确认原内容仍可打开；仍失败时保留任务编号排查。"],
       CLOUD_FALLBACK_FAILED: ["本次云端兜底处理失败，尚未交付结果。", "请保留任务编号查看后续处理；无需因此重装自己电脑的转写组件。"],
       CLOUD_MEDIA_UPLOAD_TIMEOUT: ["发送媒体到云端的请求超时。", "请保留任务编号排查上传连接；这不是本地转写组件安装失败，无需因此重装组件。"],
       CLOUD_FALLBACK_EXPIRED: ["这条云端任务超过 24 小时未完成，已停止等待。", "请重新提交这条内容；不会重复扣费。"],
       CLOUD_FALLBACK_DISPATCH_RETIRED: ["这条云端任务由旧版本创建，已无法继续处理。", "请重新提交这条内容。"]
     });
     var DETAIL_CODES = new Set(Object.keys(FAILURE_DETAILS));
-    var TERMINAL_FALLBACK_CODES = /* @__PURE__ */ new Set(["CHANNELS_RESOLVE_NO_MEDIA", "CLOUD_FALLBACK_EXPIRED", "CLOUD_FALLBACK_DISPATCH_RETIRED"]);
+    var TERMINAL_FALLBACK_CODES = /* @__PURE__ */ new Set([
+      "CHANNELS_RESOLVE_NO_MEDIA",
+      "CHANNELS_PRIVACY_RESTRICTED",
+      "CHANNELS_CONTENT_VIOLATION",
+      "CHANNELS_IMAGE_TEXT_UNSUPPORTED",
+      "CHANNELS_CONTENT_UNAVAILABLE",
+      "CLOUD_FALLBACK_EXPIRED",
+      "CLOUD_FALLBACK_DISPATCH_RETIRED"
+    ]);
     var VERSION_CODES = /* @__PURE__ */ new Set(["PLUGIN_UPDATE_REQUIRED", "PLUGIN_VERSION_MISMATCH", "PLUGIN_VERSION_UNSUPPORTED"]);
     var codeOf = /* @__PURE__ */ __name((value) => typeof value === "string" ? value.trim().toUpperCase() : "", "codeOf");
     var object = /* @__PURE__ */ __name((value) => value && typeof value === "object" && !Array.isArray(value) ? value : {}, "object");
@@ -20375,6 +20443,10 @@ var require_sync_lifecycle_utils = __commonJS({
       NODE_HTTP_TIMEOUT: "请求处理超时，请稍后重试",
       MEDIA_DOWNLOAD_INTERRUPTED: "媒体下载中断，请在网络稳定后重试",
       CHANNELS_OPERATION_FAILED: "视频号处理未完成",
+      CHANNELS_PRIVACY_RESTRICTED: "作者设置了隐私，暂时无法查看这条内容。",
+      CHANNELS_CONTENT_VIOLATION: "该内容因违规无法播放。",
+      CHANNELS_IMAGE_TEXT_UNSUPPORTED: "暂不支持视频号图文内容；请改用视频或其他方式收集。",
+      CHANNELS_CONTENT_UNAVAILABLE: "视频号内容暂不可用。",
       DOUYIN_NO_MEDIA: "未获得与这条抖音内容匹配的媒体",
       WECHAT_ARTICLE_BODY_MISSING: "未获取公众号文章正文",
       XIAOHONGSHU_CONTENT_UNAVAILABLE: "未获取这条小红书内容",
@@ -25208,6 +25280,7 @@ var { cleanTranscriptionTail, formatTranscriptForReading, preserveHtmlReadingStr
 var { membershipGuidance, setupError, isSetupRequired, setupSummary } = require_transcription_setup_utils();
 var { getXiaohongshuRuntimeSnapshotExpression } = require_xiaohongshu_runtime_snapshot();
 var { getWechatPlaceholderRecoveryUrl } = require_wechat_placeholder_utils();
+var { getWechatChannelsFeedKind, createWechatChannelsFeedKindError } = require_channels_feed_kind_utils();
 var douyinBrowserSafety = require_douyin_browser_safety();
 var xArticle = require_x_article();
 var { buildEnglishAsrScript } = require_asr_language_script_utils();
@@ -25601,7 +25674,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.48";
+var PLUGIN_RUNTIME_VERSION = "1.4.49";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -33922,6 +33995,7 @@ function normalizeWechatChannelsFeedPayload(payload) {
   const authorInfo = data.authorInfo && typeof data.authorInfo === "object" ? data.authorInfo : data.author_info && typeof data.author_info === "object" ? data.author_info : objectInfo.contact && typeof objectInfo.contact === "object" ? objectInfo.contact : objectInfo.authorInfo && typeof objectInfo.authorInfo === "object" ? objectInfo.authorInfo : {};
   const sceneInfo = data.sceneInfo && typeof data.sceneInfo === "object" ? data.sceneInfo : data.scene_info && typeof data.scene_info === "object" ? data.scene_info : {};
   const errMsg = data.errMsg && typeof data.errMsg === "object" ? data.errMsg : {};
+  const errMsgType = Number(errMsg.type || 0) || 0;
   const description = cleanSocialDescription(
     feedInfo.description || feedInfo.desc || objectDesc.description || objectDesc.desc || data.description || data.desc || ""
   );
@@ -33964,6 +34038,9 @@ function normalizeWechatChannelsFeedPayload(payload) {
     socialMetrics,
     decodeKey,
     dynamicExportId: String(sceneInfo.dynamicExportId || sceneInfo.dynamic_export_id || objectInfo.id || objectInfo.exportId || ""),
+    errMsgType,
+    errMsgTitle: String(errMsg.title || "").trim(),
+    errMsgContent: String(errMsg.content || "").trim(),
     errMsg: String(errMsg.title || errMsg.content || root.errMsg || "").trim()
   };
 }
@@ -47001,6 +47078,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     throwIfAborted(signal);
     const feed = await this.fetchWechatChannelsFeedInfo(pageUrl);
+    const feedKind = getWechatChannelsFeedKind(feed);
+    if (["privacy", "violation", "unavailable"].includes(feedKind)) {
+      throw createWechatChannelsFeedKindError(feedKind, feed);
+    }
     const candidates = [];
     const addCandidate = /* @__PURE__ */ __name((url, decryptKey = "") => {
       const normalizedUrl = normalizeExtractedUrl(url);
@@ -47034,6 +47115,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         lastError = error2;
         if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
       }
+    }
+    if (!candidates.length && feedKind === "image-text") {
+      throw createWechatChannelsFeedKindError("image-text", feed);
     }
     const error = new Error(candidates.length ? "运营节点无法下载或解密视频号原链接媒体" : "运营节点未从视频号原链接解析到媒体");
     error.code = candidates.length ? "OPERATOR_CHANNELS_MEDIA_UNAVAILABLE" : "OPERATOR_CHANNELS_MEDIA_EMPTY";
@@ -47450,7 +47534,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         const isXiaohongshuFailure = isXiaohongshuUrl(xiaohongshuSourceUrl) || isXiaohongshuMediaUrl(audioUrl) || isRetryableXiaohongshuContentError(error);
         const sourceUrl = String(options.sourceUrl || "").trim();
         const fallbackSourceType = isDouyinUrl(sourceUrl) ? "douyin_url" : isXiaohongshuUrl(sourceUrl) ? "xiaohongshu_url" : isWechatChannelsUrl(sourceUrl) ? "wechat_channels_url" : isBilibiliUrl(sourceUrl) ? "bilibili_url" : isXiaoyuzhouUrl(sourceUrl) ? "xiaoyuzhou_url" : "";
-        if (fallbackSourceType && this.settings.cloudFallbackEnabled === true && options.binding && !(error && (error.linkExpired === true || error.code === "XIAOHONGSHU_LINK_UNAVAILABLE")) && error && error.transcriptionSetupRequired !== true && !isSetupRequired(error) && error.code !== "TRANSCRIPTION_NO_SPEECH" && !(isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted))) {
+        if (fallbackSourceType && this.settings.cloudFallbackEnabled === true && options.binding && !(error && (error.linkExpired === true || error.code === "XIAOHONGSHU_LINK_UNAVAILABLE")) && error && error.transcriptionSetupRequired !== true && error.channelsTerminal !== true && !isSetupRequired(error) && error.code !== "TRANSCRIPTION_NO_SPEECH" && !(isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted))) {
           const gate = await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding: options.binding, requireDouyinLogin: true, requireDouyinResolver: true, featureName: "抖音云端兜底" } : { binding: options.binding, featureName: "小红书云端兜底" });
           if (gate.allowed) {
             try {
@@ -50137,7 +50221,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
       let finalError = error;
       const windowsPreflight = supportsNewFailureHandoff(record) && error.code === "LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL";
-      const fallbackGate2 = this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding && !isAbortError(error) && (windowsPreflight || error.transcriptionSetupRequired !== true && !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH" ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
+      const fallbackGate2 = this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding && error.channelsTerminal !== true && !isAbortError(error) && (windowsPreflight || error.transcriptionSetupRequired !== true && !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH" ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
       if (fallbackGate2 && fallbackGate2.allowed) {
         try {
           const job = await this.submitCloudFallbackJob({
@@ -50638,6 +50722,17 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     let feed = {};
     let preparedMedia = null;
     let resolutionError = "";
+    let publicFeed = null;
+    let publicFeedKind = "";
+    try {
+      publicFeed = await this.fetchWechatChannelsFeedInfo(url);
+      publicFeedKind = getWechatChannelsFeedKind(publicFeed);
+      if (["privacy", "violation", "unavailable"].includes(publicFeedKind)) {
+        throw createWechatChannelsFeedKindError(publicFeedKind, publicFeed);
+      }
+    } catch (error) {
+      if (error && error.channelsTerminal) throw error;
+    }
     try {
       preparedMedia = await this.prepareWechatChannelsMedia(record, url, binding, title, options);
       throwIfAborted(options.signal);
@@ -50653,6 +50748,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       };
     } catch (error) {
       if (isAbortError(error) || ((_a = options.signal) == null ? void 0 : _a.aborted)) throw createAbortError();
+      if ((error == null ? void 0 : error.code) === "MEDIA_PREPARE_EMPTY" && publicFeedKind === "image-text") {
+        throw createWechatChannelsFeedKindError("image-text", publicFeed || {});
+      }
       const diagnostic = channelsDiagnostic.noteFailure(trace, error, "prepare");
       resolutionError = channelsDiagnostic.outcome(diagnostic).message;
       const status = getTransportErrorDiagnostic(error).status || Number((_b = /^HTTP_(\d{3})$/.exec(error == null ? void 0 : error.code)) == null ? void 0 : _b[1]);
@@ -55948,6 +56046,8 @@ WechatObsidianInboxPlugin.__test = {
   isWechatChannelsUrl,
   extractWechatChannelsRequestPayload,
   normalizeWechatChannelsFeedPayload,
+  getWechatChannelsFeedKind,
+  createWechatChannelsFeedKindError,
   normalizeWechatChannelsShareUrl,
   extractWechatChannelsProfilesFromText,
   generateWechatChannelsDecryptorBytes,
