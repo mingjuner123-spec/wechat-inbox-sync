@@ -47,7 +47,7 @@ const FAILURE_DETAILS = Object.freeze({
   LOCAL_TRANSCRIPTION_BINDING_REQUIRED: ['本地转写需要有效绑定。', '请在插件设置中检查当前绑定状态后重试，不要提交绑定令牌。'],
   LOCAL_COMPONENT_SETUP_REQUIRED: ['本地转写组件尚未就绪。', '请在插件设置中完成所需组件安装或修复后重试。'],
   LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL: ['插件检测到 Windows 智能应用控制已开启，本地组件在预检时暂停。', '请保留安全设置和任务编号，以便排查组件兼容性。'],
-  RECORD_PROCESSING_TIMEOUT: ['单条记录处理超时。', '插件已跳过并继续处理后续记录；请在小程序里重试这条记录。'],
+  RECORD_PROCESSING_TIMEOUT: ['单条记录处理长时间没有进展，已停止这一条。', '插件已跳过并继续处理后续记录；请在小程序里重试这条记录。'],
   NODE_HTTP_TIMEOUT: ['处理所需的网络请求超时。', '请在网络恢复后重试；若持续失败，保留此任务编号排查请求环节，无需因此重装转写组件。'],
   MEDIA_DOWNLOAD_INTERRUPTED: ['媒体下载中断，未完成下载。', '请在网络恢复后重试；仍失败时保留任务编号排查媒体链接与下载环节。'],
   ERR_SSL_BAD_PACKET_LENGTH: ['下载连接的 TLS 通信失败。', '请检查当前网络或代理后重试，保留安全证书校验。'],
