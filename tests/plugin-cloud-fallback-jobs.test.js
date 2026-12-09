@@ -378,9 +378,8 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
     assert.equal(downloads.length, 2);
     const feedInfo = { description: 'public clip', coverUrl: 'https://mpvideo.qpic.cn/cover.jpg', picInfo: [] };
     feedBody = { errCode: 0, data: { errMsg: { type: 0 }, feedInfo } };
-    const resolvePublicPreview = async () => mediaUrl;
-    assert.equal(await fixtureNode.acquireOperatorWechatChannelsMediaToTempFile(channelSource, { resolvePublicPreview }), '/tmp/fixture-channel.mp4');
-    assert.equal(downloads.at(-1).url, mediaUrl);
+    const resolvePublicPreview = async () => { throw new Error('image-text must not use video resolution'); };
+    await assert.rejects(fixtureNode.acquireOperatorWechatChannelsMediaToTempFile(channelSource, { resolvePublicPreview }), error => error.code === 'CHANNELS_IMAGE_TEXT_UNSUPPORTED');
     const https = require('node:https');
     const originalRequest = https.request;
     const redirectNode = Object.create(PluginClass.prototype);
@@ -397,7 +396,7 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
     } finally { https.request = originalRequest; }
     await assert.rejects(fixtureNode.acquireOperatorWechatChannelsMediaToTempFile(channelSource, {
       resolvePublicPreview: async () => 'https://unrelated.example/file.mp4',
-    }), error => error.code === 'OPERATOR_CHANNELS_PROVIDER_URL_REJECTED');
+    }), error => error.code === 'CHANNELS_IMAGE_TEXT_UNSUPPORTED');
     for (const [data, expectedCode] of [
       [{ errMsg: { type: 1 }, feedInfo }, 'CHANNELS_CONTENT_VIOLATION'],
       [{ errMsg: { type: 0 }, feedInfo: { ...feedInfo, picInfo: [{}] } }, 'CHANNELS_IMAGE_TEXT_UNSUPPORTED'],
