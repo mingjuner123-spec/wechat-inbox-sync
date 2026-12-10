@@ -414,7 +414,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.53';
+const PLUGIN_RUNTIME_VERSION = '1.4.54';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -28368,6 +28368,28 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
     throwIfAborted(options.signal);
     const data = response?.data || {};
+    const imageUrls = Array.isArray(data.images)
+      ? data.images.map((item) => String(item || '').trim()).filter((item) => /^https?:\/\//i.test(item)).slice(0, 30)
+      : [];
+    if (String(data.kind || '') === 'image-text' && imageUrls.length > 0) {
+      return {
+        kind: 'image-text',
+        images: imageUrls,
+        imageCount: imageUrls.length,
+        mediaUrl: '',
+        source: String(data.source || 'wechat-channels-media-prepare'),
+        title: String(data.title || ''),
+        author: String(data.author || ''),
+        description: String(data.description || ''),
+        tags: Array.isArray(data.tags) ? data.tags.map((item) => String(item || '').trim()).filter(Boolean) : [],
+        coverUrl: String(data.coverUrl || ''),
+        socialMetrics: buildWechatChannelsSocialMetrics(data),
+        durationSeconds: 0,
+        preparedFileID: '',
+        mediaPreparedByCloud: false,
+        expiresAt: '',
+      };
+    }
     const mediaUrl = String(data.mediaUrl || data.audioUrl || '').trim();
     if (!/^https?:\/\//i.test(mediaUrl)) {
       throw Object.assign(new Error('视频号云端解析未返回可下载的媒体地址'), { code: 'MEDIA_PREPARE_EMPTY' });
@@ -28423,6 +28445,52 @@ class WechatObsidianInboxPlugin extends Plugin {
     return normalizeWechatChannelsFeedPayload(body);
   }
 
+  // An image-text post has pictures and a description but no audio. Save it as
+  // a picture note; never route it through the transcription path.
+  async buildWechatChannelsImageTextRecord(record, url, prepared, title = '', options = {}) {
+    const metadata = record.metadata || {};
+    const description = String(prepared.description || '').trim();
+    const author = String(prepared.author || '').trim();
+    const noteTitle = String(prepared.title || title || metadata.title || '视频号图文').trim() || '视频号图文';
+    const images = (Array.isArray(prepared.images) ? prepared.images : [])
+      .map((item) => String(item || '').trim())
+      .filter((item) => /^https?:\/\//i.test(item))
+      .slice(0, 30);
+    const lines = ['## 视频号图文', ''];
+    images.forEach((imageUrl, index) => {
+      lines.push(`![图片${index + 1}](${imageUrl})`, '');
+    });
+    if (description) lines.push('## 发布正文', '', description, '');
+    lines.push(`原始链接：${url}`);
+    let markdown = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    let imageLocalizeFailed = 0;
+    const rootDir = String(options.rootDir || '').trim();
+    if (rootDir && typeof this.saveMarkdownRemoteImageAssets === 'function') {
+      markdown = await this.saveMarkdownRemoteImageAssets(markdown, rootDir, String(options.dateFolder || ''), noteTitle, {
+        sourceUrl: url,
+        onError: () => { imageLocalizeFailed += 1; },
+      });
+    }
+    return {
+      ...record,
+      metadata: {
+        ...metadata,
+        url,
+        title: noteTitle,
+        author: author || metadata.author || '',
+        description,
+        keywords: Array.isArray(prepared.tags) ? prepared.tags : (metadata.keywords || []),
+        platform: metadata.platform || '视频号',
+        contentCategory: '图文',
+        coverUrl: prepared.coverUrl || metadata.coverUrl || '',
+        markdown,
+        conversionStatus: 'success',
+        conversionNote: imageLocalizeFailed ? `image-localize-failed=${imageLocalizeFailed}` : '',
+        ...(imageLocalizeFailed ? { imageLocalizationFailedCount: imageLocalizeFailed } : {}),
+      },
+    };
+  }
+
   async hydrateWechatChannelsTranscript(record, url, binding = null, title = '', options = {}) {
     url = normalizeWechatChannelsShareUrl(url);
     throwIfAborted(options.signal);
@@ -28439,11 +28507,12 @@ class WechatObsidianInboxPlugin extends Plugin {
     // Privacy and violation are final platform verdicts and are safe to stop
     // before any media request. A description-only feed is not classified yet:
     // a public-preview video can expose the same shape, so wait until the media
-    // prepare step proves there is no media.
+    // prepare step proves there is no media. Image-text posts are also not
+    // terminal: the media prepare step turns their picture list into a note.
     try {
       publicFeed = await this.fetchWechatChannelsFeedInfo(url);
       publicFeedKind = getWechatChannelsFeedKind(publicFeed);
-      if (['privacy', 'violation', 'unavailable', 'image-text'].includes(publicFeedKind)) {
+      if (['privacy', 'violation', 'unavailable'].includes(publicFeedKind)) {
         throw createWechatChannelsFeedKindError(publicFeedKind, publicFeed);
       }
     } catch (error) {
@@ -28502,6 +28571,11 @@ class WechatObsidianInboxPlugin extends Plugin {
           signal: options.signal || null, mediaResolutionDiagnostic: trace, noMediaError: status ? '视频号媒体解析服务暂不可用' : networkFailure ? '视频号媒体解析请求失败，未取得媒体地址' : '视频号解析未返回媒体地址',
         });
       }
+    }
+
+    if (preparedMedia && preparedMedia.kind === 'image-text'
+      && Array.isArray(preparedMedia.images) && preparedMedia.images.length > 0) {
+      return await this.buildWechatChannelsImageTextRecord(record, url, preparedMedia, title, options);
     }
 
     const mediaUrl = preparedMedia?.mediaUrl || '';
@@ -29063,7 +29137,7 @@ class WechatObsidianInboxPlugin extends Plugin {
 
     try {
       if (isWechatChannelsUrl(url)) {
-        return await this.hydrateWechatChannelsTranscript(record, url, binding, title, { signal });
+        return await this.hydrateWechatChannelsTranscript(record, url, binding, title, { signal, rootDir, dateFolder });
       }
       if (isFeishuLink) {
         let openApiError = null;
