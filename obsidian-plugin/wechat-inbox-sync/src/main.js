@@ -414,7 +414,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.54';
+const PLUGIN_RUNTIME_VERSION = '1.4.55';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -28445,6 +28445,17 @@ class WechatObsidianInboxPlugin extends Plugin {
     return normalizeWechatChannelsFeedPayload(body);
   }
 
+  // Attachment names feed an Obsidian wikilink, where "#" starts a heading and
+  // "[]^|" are link syntax. A shared post title full of hashtags would create
+  // files no note can point at, so the folder/file title is stripped of them.
+  buildChannelsImageFolderTitle(title) {
+    const text = String(title || '')
+      .replace(/[#\[\]^|]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return text || '视频号图文';
+  }
+
   // An image-text post has pictures and a description but no audio. Save it as
   // a picture note; never route it through the transcription path.
   async buildWechatChannelsImageTextRecord(record, url, prepared, title = '', options = {}) {
@@ -28466,7 +28477,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     let imageLocalizeFailed = 0;
     const rootDir = String(options.rootDir || '').trim();
     if (rootDir && typeof this.saveMarkdownRemoteImageAssets === 'function') {
-      markdown = await this.saveMarkdownRemoteImageAssets(markdown, rootDir, String(options.dateFolder || ''), noteTitle, {
+      markdown = await this.saveMarkdownRemoteImageAssets(markdown, rootDir, String(options.dateFolder || ''), this.buildChannelsImageFolderTitle(noteTitle), {
         sourceUrl: url,
         onError: () => { imageLocalizeFailed += 1; },
       });

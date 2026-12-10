@@ -77,6 +77,39 @@ async function run() {
   const { plugin, prepareCalls, transcriptionCalls } = createPlugin();
   const hydrated = await plugin.hydrateWebpageMarkdown(createRecord(), '', '', '视频号图文', { token: 'PRO-WECHAT-CHANNELS' });
 
+  // Hashtags in the shared title must not leak into attachment names: a "#" in
+  // a wikilink target starts a heading and makes the image unresolvable.
+  const sanitized = new PluginClass();
+  sanitized.settings = helpers.mergeSettings({ aiProvider: 'local' });
+  sanitized.fetchWechatChannelsFeedInfo = async () => { throw new Error('probe unavailable'); };
+  sanitized.requestJson = async () => ({
+    success: true,
+    data: {
+      kind: 'image-text',
+      images: ['https://finder.video.qq.com/251/20304/stodownload?encfilekey=a'],
+      imageCount: 1,
+      mediaUrl: '',
+      source: 'wechat-channels-provider-v1',
+      title: 'GPT-6教程 #豆包 #ai #降重',
+      author: '作者甲',
+      description: 'GPT-6教程 #豆包 #ai #降重',
+      tags: [],
+      coverUrl: '',
+    },
+  });
+  let capturedTitle = '';
+  let capturedMarkdown = '';
+  sanitized.saveMarkdownRemoteImageAssets = async (markdown, rootDir, dateFolder, title) => {
+    capturedTitle = title;
+    capturedMarkdown = markdown;
+    return markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, (match, offset) => `![[图片目录/${title}-image-01.jpg]]`);
+  };
+  const saved = await sanitized.hydrateWebpageMarkdown(createRecord(), '01临时收集', '2026-12-10', '视频号图文', { token: 'PRO-WECHAT-CHANNELS' });
+  assert.ok(capturedTitle, 'image localization must receive a folder title');
+  assert.ok(!/[#\[\]^|]/.test(capturedTitle), `attachment title must be link-safe: ${capturedTitle}`);
+  assert.match(capturedTitle, /GPT-6教程/);
+  assert.match(saved.metadata.markdown, /!\[\[图片目录\/GPT-6教程 豆包 ai 降重-image-01\.jpg\]\]/);
+
   assert.strictEqual(prepareCalls.length, 1, 'image-text must prepare exactly once');
   assert.strictEqual(prepareCalls[0].requestPath, '/media/prepare');
   assert.strictEqual(transcriptionCalls(), 0, 'image-text must never reach transcription');
