@@ -62,11 +62,30 @@ function createWechatChannelsServiceUnavailableError() {
   return Object.assign(new Error('视频号内容解析服务暂不可用，未能取得内容。'), {
     code: 'CHANNELS_SERVICE_UNAVAILABLE',
     retryable: true,
+    channelsTerminal: true,
   });
+}
+
+// The resolver reports a platform verdict in the HTTP error body. Keeping that
+// code is the difference between the user seeing "图文不支持" and a generic
+// "内容解析失败", so an explicit verdict must never be re-shaped downstream.
+const WECHAT_CHANNELS_FEED_KIND_BY_CODE = Object.freeze({
+  CHANNELS_PRIVACY_RESTRICTED: 'privacy',
+  CHANNELS_CONTENT_VIOLATION: 'violation',
+  CHANNELS_CONTENT_UNAVAILABLE: 'unavailable',
+  CHANNELS_IMAGE_TEXT_UNSUPPORTED: 'image-text',
+});
+
+function getWechatChannelsFeedKindForErrorCode(code) {
+  const normalized = String(code || '').trim().toUpperCase();
+  return Object.prototype.hasOwnProperty.call(WECHAT_CHANNELS_FEED_KIND_BY_CODE, normalized)
+    ? WECHAT_CHANNELS_FEED_KIND_BY_CODE[normalized]
+    : '';
 }
 
 module.exports = {
   getWechatChannelsFeedKind,
   createWechatChannelsFeedKindError,
   createWechatChannelsServiceUnavailableError,
+  getWechatChannelsFeedKindForErrorCode,
 };

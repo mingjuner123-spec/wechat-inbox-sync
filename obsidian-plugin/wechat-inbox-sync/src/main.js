@@ -7,7 +7,7 @@ const { cleanTranscriptionTail, formatTranscriptForReading, preserveHtmlReadingS
 const { membershipGuidance, setupError, isSetupRequired, setupSummary } = require('./transcription-setup-utils');
 const { getXiaohongshuRuntimeSnapshotExpression } = require('./xiaohongshu-runtime-snapshot');
 const { getWechatPlaceholderRecoveryUrl } = require('./wechat-placeholder-utils');
-const { getWechatChannelsFeedKind, createWechatChannelsFeedKindError, createWechatChannelsServiceUnavailableError } = require('./channels-feed-kind-utils');
+const { getWechatChannelsFeedKind, createWechatChannelsFeedKindError, createWechatChannelsServiceUnavailableError, getWechatChannelsFeedKindForErrorCode } = require('./channels-feed-kind-utils');
 const douyinBrowserSafety = require('./douyin-browser-safety');
 const xArticle = require('./x-article');
 const { buildEnglishAsrScript } = require('./asr-language-script-utils');
@@ -414,7 +414,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.52';
+const PLUGIN_RUNTIME_VERSION = '1.4.53';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -28467,6 +28467,11 @@ class WechatObsidianInboxPlugin extends Plugin {
       };
     } catch (error) {
       if (isAbortError(error) || options.signal?.aborted) throw createAbortError();
+      // The media service reports the platform's own verdict (privacy,
+      // violation, image-text, removed) in the HTTP error body. Keep that code
+      // instead of letting it collapse into a generic extraction failure.
+      const verdictKind = getWechatChannelsFeedKindForErrorCode(error?.code);
+      if (verdictKind) throw createWechatChannelsFeedKindError(verdictKind, publicFeed || {});
       // The media service has now confirmed there is no playable media. If the
       // public feed still describes text, this is an image-text post, not a
       // transient media failure; return a stable terminal verdict.
@@ -31796,6 +31801,10 @@ class WechatObsidianInboxPlugin extends Plugin {
       if (error && ['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error.code)) throw error;
       // Content extraction failure must reach the handoff before the generic
       if (error && error.code === 'DOUYIN_NOTE_TRANSCRIPTION_UNSUPPORTED') throw error;
+      // A Channels platform verdict (private, violation, image-text, removed)
+      // and a resolver outage are final: report the code itself instead of
+      // saving a generic failed record that the history page cannot explain.
+      if (error && error.channelsTerminal) throw error;
       // retryable-error exit. Only the original approved URL is sent; the
       // rejected redirect is never fetched locally or submitted to a worker.
       if (isXiaohongshuUrl(url) && isRetryableXiaohongshuContentError(error)) {
@@ -34449,6 +34458,7 @@ WechatObsidianInboxPlugin.__test = {
   normalizeWechatChannelsFeedPayload,
   getWechatChannelsFeedKind,
   createWechatChannelsFeedKindError,
+  getWechatChannelsFeedKindForErrorCode,
   normalizeWechatChannelsShareUrl,
   extractWechatChannelsProfilesFromText,
   generateWechatChannelsDecryptorBytes,

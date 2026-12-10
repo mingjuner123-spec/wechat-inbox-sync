@@ -2429,14 +2429,27 @@ var require_channels_feed_kind_utils = __commonJS({
     function createWechatChannelsServiceUnavailableError2() {
       return Object.assign(new Error("视频号内容解析服务暂不可用，未能取得内容。"), {
         code: "CHANNELS_SERVICE_UNAVAILABLE",
-        retryable: true
+        retryable: true,
+        channelsTerminal: true
       });
     }
     __name(createWechatChannelsServiceUnavailableError2, "createWechatChannelsServiceUnavailableError");
+    var WECHAT_CHANNELS_FEED_KIND_BY_CODE = Object.freeze({
+      CHANNELS_PRIVACY_RESTRICTED: "privacy",
+      CHANNELS_CONTENT_VIOLATION: "violation",
+      CHANNELS_CONTENT_UNAVAILABLE: "unavailable",
+      CHANNELS_IMAGE_TEXT_UNSUPPORTED: "image-text"
+    });
+    function getWechatChannelsFeedKindForErrorCode2(code) {
+      const normalized = String(code || "").trim().toUpperCase();
+      return Object.prototype.hasOwnProperty.call(WECHAT_CHANNELS_FEED_KIND_BY_CODE, normalized) ? WECHAT_CHANNELS_FEED_KIND_BY_CODE[normalized] : "";
+    }
+    __name(getWechatChannelsFeedKindForErrorCode2, "getWechatChannelsFeedKindForErrorCode");
     module2.exports = {
       getWechatChannelsFeedKind: getWechatChannelsFeedKind2,
       createWechatChannelsFeedKindError: createWechatChannelsFeedKindError2,
-      createWechatChannelsServiceUnavailableError: createWechatChannelsServiceUnavailableError2
+      createWechatChannelsServiceUnavailableError: createWechatChannelsServiceUnavailableError2,
+      getWechatChannelsFeedKindForErrorCode: getWechatChannelsFeedKindForErrorCode2
     };
   }
 });
@@ -25291,7 +25304,7 @@ var { cleanTranscriptionTail, formatTranscriptForReading, preserveHtmlReadingStr
 var { membershipGuidance, setupError, isSetupRequired, setupSummary } = require_transcription_setup_utils();
 var { getXiaohongshuRuntimeSnapshotExpression } = require_xiaohongshu_runtime_snapshot();
 var { getWechatPlaceholderRecoveryUrl } = require_wechat_placeholder_utils();
-var { getWechatChannelsFeedKind, createWechatChannelsFeedKindError, createWechatChannelsServiceUnavailableError } = require_channels_feed_kind_utils();
+var { getWechatChannelsFeedKind, createWechatChannelsFeedKindError, createWechatChannelsServiceUnavailableError, getWechatChannelsFeedKindForErrorCode } = require_channels_feed_kind_utils();
 var douyinBrowserSafety = require_douyin_browser_safety();
 var xArticle = require_x_article();
 var { buildEnglishAsrScript } = require_asr_language_script_utils();
@@ -25685,7 +25698,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.52";
+var PLUGIN_RUNTIME_VERSION = "1.4.53";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -50762,6 +50775,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       };
     } catch (error) {
       if (isAbortError(error) || ((_a = options.signal) == null ? void 0 : _a.aborted)) throw createAbortError();
+      const verdictKind = getWechatChannelsFeedKindForErrorCode(error == null ? void 0 : error.code);
+      if (verdictKind) throw createWechatChannelsFeedKindError(verdictKind, publicFeed || {});
       if ((error == null ? void 0 : error.code) === "MEDIA_PREPARE_EMPTY" && publicFeedKind === "image-text") {
         throw createWechatChannelsFeedKindError("image-text", publicFeed || {});
       }
@@ -53778,6 +53793,7 @@ ${finalized.markdown}
       }
       if (error && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error.code)) throw error;
       if (error && error.code === "DOUYIN_NOTE_TRANSCRIPTION_UNSUPPORTED") throw error;
+      if (error && error.channelsTerminal) throw error;
       if (isXiaohongshuUrl(url) && isRetryableXiaohongshuContentError(error)) {
         if (options.operatorNode !== true) {
           const fallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
@@ -56057,6 +56073,7 @@ WechatObsidianInboxPlugin.__test = {
   normalizeWechatChannelsFeedPayload,
   getWechatChannelsFeedKind,
   createWechatChannelsFeedKindError,
+  getWechatChannelsFeedKindForErrorCode,
   normalizeWechatChannelsShareUrl,
   extractWechatChannelsProfilesFromText,
   generateWechatChannelsDecryptorBytes,

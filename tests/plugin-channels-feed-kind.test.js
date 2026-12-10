@@ -5,6 +5,7 @@ const {
   getWechatChannelsFeedKind,
   createWechatChannelsFeedKindError,
   createWechatChannelsServiceUnavailableError,
+  getWechatChannelsFeedKindForErrorCode,
 } = require('../obsidian-plugin/wechat-inbox-sync/src/channels-feed-kind-utils');
 
 assert.strictEqual(getWechatChannelsFeedKind({ errMsgType: 3 }), 'privacy');
@@ -46,5 +47,17 @@ assert.match(serviceUnavailable.message, /内容解析服务暂不可用/);
 
 assert.strictEqual(createWechatChannelsFeedKindError('video', {}), null);
 assert.strictEqual(createWechatChannelsFeedKindError('empty', {}), null);
+
+// A platform verdict reported by the resolver in an HTTP error body must be
+// mapped back to its terminal kind instead of collapsing into a generic code.
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode('CHANNELS_IMAGE_TEXT_UNSUPPORTED'), 'image-text');
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode('channels_image_text_unsupported'), 'image-text');
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode('CHANNELS_PRIVACY_RESTRICTED'), 'privacy');
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode('CHANNELS_CONTENT_VIOLATION'), 'violation');
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode('CHANNELS_CONTENT_UNAVAILABLE'), 'unavailable');
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode('CHANNELS_SERVICE_UNAVAILABLE'), '');
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode('MEDIA_PREPARE_EMPTY'), '');
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode(''), '');
+assert.strictEqual(getWechatChannelsFeedKindForErrorCode(undefined), '');
 
 console.log('plugin channels feed kind tests passed');
