@@ -55,7 +55,9 @@ const FAILURE_DETAILS = Object.freeze({
   DOUYIN_BROWSER_COOLDOWN: ['抖音浏览器处理处于冷却状态。', '请等待冷却结束后再试，避免连续重复提交；这不等于未登录。'],
   DOUYIN_NO_MEDIA: ['未获得与这条抖音内容匹配的媒体。', '请确认原内容仍可打开；若可以，保留任务编号排查提取路径，不要仅因此重装转写组件。'],
   XIAOHONGSHU_CONTENT_UNAVAILABLE: ['未取得这条小红书内容。', '请确认原内容仍可打开；可正常打开时保留任务编号排查提取路径。'],
-  XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ['小红书短链接跳到了非小红书网站，已停止访问该地址。', '这不代表原笔记已删除；请保留任务编号排查，勿反复上传。'],
+  XIAOHONGSHU_LINK_UNAVAILABLE: ['小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期。', '请在小红书 App 中重新打开该笔记，点“分享 → 复制链接”后再同步；重试原链接不会成功。'],
+  XIAOHONGSHU_REDNOTE_REDIRECT: ['小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版小红书。', '请关闭代理或 VPN 后重试；若人在海外，请在插件设置中开启「云端兜底」，由云端节点解析这条链接。'],
+  XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ['小红书短链接跳转到了其他网站，已停止访问。', '请回到小红书 App 重新“分享 → 复制链接”；这不是本地组件问题，无需重装组件。'],
   WECHAT_ARTICLE_BODY_MISSING: ['未取得公众号文章正文。', '请确认原文可打开，并在插件中检查公众号访问验证；仍失败时保留任务编号。'],
   CHANNELS_OPERATION_FAILED: ['视频号处理操作未完成。', '请保留任务编号排查具体操作环节，不要反复重新提交。'],
   CHANNELS_PRIVACY_RESTRICTED: ['作者设置了隐私，暂时无法查看这条内容。', '这是平台限制，重试也无法获取；无需重装本地组件。'],
@@ -100,6 +102,21 @@ function selectFailureDetail(error = {}) {
   const candidates = [top, codeOf(diagnostic.errorCode), codeOf(diagnostic.failureCode),
     codeOf(diagnostic.code), codeOf(media.failureCode), codeOf(media.errorCode), codeOf(object(media.failure).code)];
   const primary = candidates.find(code => VERSION_CODES.has(code)) || candidates.find(code => DETAIL_CODES.has(code)) || '';
+  // A short link that only reached the Xiaohongshu homepage says more about
+  // the link than "content unavailable": the browser recovery failed, which
+  // usually means the note was deleted, made private, or the link expired.
+  if (primary === 'XIAOHONGSHU_CONTENT_UNAVAILABLE') {
+    const request = object(diagnostic.request || object(error.xiaohongshuDiagnostic).request);
+    const fromShortLink = /(^|\.)xhslink\.(com|cn)$/i.test(String(request.sourceHost || ''));
+    if (fromShortLink && (request.genericLanding === true || request.pageType === 'xiaohongshu-generic-landing')) {
+      return 'XIAOHONGSHU_LINK_UNAVAILABLE';
+    }
+  }
+  if (primary === 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED') {
+    const request = object(diagnostic.request || object(error.xiaohongshuDiagnostic).request);
+    const finalHost = String(request.finalHost || '').toLowerCase();
+    if (finalHost === 'rednote.com' || finalHost.endsWith('.rednote.com')) return 'XIAOHONGSHU_REDNOTE_REDIRECT';
+  }
   if (primary || /^CLOUD_/.test(top)) return primary;
   if (terminal.status === 'not_submitted' && terminal.stage === 'eligibility' && terminal.code === 'DOUYIN_LOGIN_REQUIRED') return 'DOUYIN_LOGIN_REQUIRED';
   return exactLegacy || (error.name === 'AggregateError' ? 'AGGREGATE_ERROR' : '');
@@ -122,10 +139,20 @@ function failureGuidance(code) {
   if (!detail) return null;
   return { reason: detail[0], nextStep: detail[1], reasonCode: `detail_${codeOf(code).toLowerCase()}`, evidenceSufficiency: 'observed' };
 }
+const LINK_LEVEL_CODES = new Set(['XIAOHONGSHU_LINK_UNAVAILABLE', 'XIAOHONGSHU_REDNOTE_REDIRECT', 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED']);
 function failureMessage(error) {
-  const guidance = failureGuidance(selectFailureDetail(error));
+  const code = selectFailureDetail(error);
+  const guidance = failureGuidance(code);
   const gateMessage = error && typeof error.cloudFallbackGateMessage === 'string' ? error.cloudFallbackGateMessage : '';
-  return guidance ? `${guidance.reason}${gateMessage || guidance.nextStep}` : '';
+  // A dead share link is not repaired by installing a local component; do not
+  // let "待安装组件" advice disguise the real reason. Other gate messages
+  // (for example Pro requirements) stay visible.
+  const hideComponentGate = LINK_LEVEL_CODES.has(codeOf(code))
+    && /^待安装组件/.test(String(gateMessage || '').trim());
+  const tail = ['XIAOHONGSHU_LINK_UNAVAILABLE', 'XIAOHONGSHU_REDNOTE_REDIRECT'].includes(codeOf(code)) || hideComponentGate
+    ? (guidance && guidance.nextStep)
+    : (gateMessage || (guidance && guidance.nextStep));
+  return guidance ? `${guidance.reason}${tail || ''}` : '';
 }
 
 // Legacy clients already attach this report. Read only its documented failure

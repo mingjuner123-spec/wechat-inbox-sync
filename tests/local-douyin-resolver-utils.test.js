@@ -70,3 +70,15 @@ assert.deepEqual(
   'yt-dlp JSON output must preserve all requested direct media URLs for download fallback',
 );
 assert.deepEqual(extractLocalDouyinResolverMediaUrls('{not-json'), []);
+
+// A blocked storage/CDN download must still try the official GitHub release;
+// only manifest-level authorization and bad bytes may stop the fallback.
+const { shouldAbortResolverSourceFallback, resolverError } = require('../obsidian-plugin/wechat-inbox-sync/src/local-douyin-resolver-utils');
+const blockedDownload = Object.assign(resolverError('HTTP_403', 'download', 'system', 'https://cdn.example/file'), { status: 403 });
+assert.equal(shouldAbortResolverSourceFallback(blockedDownload, 'download'), false, '403 during download falls back to GitHub');
+const blockedManifest = Object.assign(resolverError('HTTP_403', 'manifest', 'cloudbase'), { status: 403 });
+assert.equal(shouldAbortResolverSourceFallback(blockedManifest, 'manifest'), true, 'manifest denial still stops the fallback');
+assert.equal(shouldAbortResolverSourceFallback(resolverError('COMPONENT_DOWNLOAD_RATE_LIMITED', 'manifest', 'cloudbase'), 'manifest'), true);
+assert.equal(shouldAbortResolverSourceFallback(resolverError('HASH_MISMATCH', 'verify', 'github'), 'verify'), true);
+assert.equal(shouldAbortResolverSourceFallback(resolverError('DNS_LOOKUP_FAILED', 'download', 'system'), 'download'), false);
+console.log('resolver source fallback decision tests passed');

@@ -35,6 +35,12 @@ const SYNC_LIFECYCLE_FAILURE_MESSAGES = Object.freeze({
   DOUYIN_NO_MEDIA: '\u672a\u83b7\u5f97\u4e0e\u8fd9\u6761\u6296\u97f3\u5185\u5bb9\u5339\u914d\u7684\u5a92\u4f53',
   WECHAT_ARTICLE_BODY_MISSING: '\u672a\u83b7\u53d6\u516c\u4f17\u53f7\u6587\u7ae0\u6b63\u6587',
   XIAOHONGSHU_CONTENT_UNAVAILABLE: '\u672a\u83b7\u53d6\u8fd9\u6761\u5c0f\u7ea2\u4e66\u5185\u5bb9',
+  // Link-level Xiaohongshu verdicts must survive to the cloud record. Without
+  // them the history page would show the cloud-fallback gate ("component not
+  // ready") even though the link itself was the problem.
+  XIAOHONGSHU_REDNOTE_REDIRECT: '\u5c0f\u7ea2\u4e66\u77ed\u94fe\u63a5\u8df3\u8f6c\u5230\u4e86\u56fd\u9645\u7248 RedNote\uff08rednote.com\uff09\uff0c\u5f53\u524d\u53ea\u652f\u6301\u4e2d\u56fd\u5927\u9646\u7248\uff1b\u8bf7\u5173\u95ed\u4ee3\u7406\u6216 VPN \u540e\u91cd\u8bd5\u3002',
+  XIAOHONGSHU_LINK_UNAVAILABLE: '\u5c0f\u7ea2\u4e66\u77ed\u94fe\u63a5\u6253\u5f00\u540e\u53ea\u5230\u4e86\u5c0f\u7ea2\u4e66\u9996\u9875\uff0c\u539f\u7b14\u8bb0\u53ef\u80fd\u5df2\u5220\u9664\u3001\u8bbe\u4e3a\u79c1\u5bc6\u6216\u94fe\u63a5\u5df2\u8fc7\u671f\uff1b\u8bf7\u5728\u5c0f\u7ea2\u4e66 App \u4e2d\u91cd\u65b0\u590d\u5236\u94fe\u63a5\u3002',
+  XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: '\u5c0f\u7ea2\u4e66\u77ed\u94fe\u63a5\u8df3\u8f6c\u5230\u4e86\u5176\u4ed6\u7f51\u7ad9\uff0c\u5df2\u505c\u6b62\u8bbf\u95ee\uff1b\u8bf7\u56de\u5230\u5c0f\u7ea2\u4e66 App \u91cd\u65b0\u590d\u5236\u94fe\u63a5\u3002',
   UNSUPPORTED_PLATFORM: '\u6682\u4e0d\u652f\u6301\u6b64\u5e73\u53f0',
   NETWORK_FAILED: '\u7f51\u7edc\u8fde\u63a5\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u65b0\u540c\u6b65',
   EXTRACTION_FAILED: '\u5185\u5bb9\u89e3\u6790\u5931\u8d25\uff0c\u8bf7\u91cd\u65b0\u540c\u6b65',
@@ -58,9 +64,18 @@ function getSyncNoteTitleFromPath(filePath) {
   return sanitizeSyncNoteTitle(String(filePath || '').split(/[\\/]/).pop() || '');
 }
 
+const XIAOHONGSHU_LINK_VERDICT_CODES = new Set([
+  'XIAOHONGSHU_REDNOTE_REDIRECT',
+  'XIAOHONGSHU_LINK_UNAVAILABLE',
+  'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED',
+]);
+
 function categorizeSyncFailure(error) {
   const code = String(error && error.code || '').trim().toUpperCase();
   const message = String(error && error.message || error || '').trim().toUpperCase();
+  // A link verdict explains the failure better than the fallback gate that
+  // merely records why no cloud attempt was made. Report the verdict itself.
+  if (XIAOHONGSHU_LINK_VERDICT_CODES.has(code)) return code;
   const fallbackCode = error && error.diagnostic && error.diagnostic.cloudFallback && error.diagnostic.cloudFallback.code;
   if (fallbackCode && Object.prototype.hasOwnProperty.call(SYNC_LIFECYCLE_FAILURE_MESSAGES, fallbackCode)) return fallbackCode;
   if (Object.prototype.hasOwnProperty.call(SYNC_LIFECYCLE_FAILURE_MESSAGES, code)) return code;
