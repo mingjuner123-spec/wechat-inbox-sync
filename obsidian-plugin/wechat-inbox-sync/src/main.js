@@ -338,6 +338,7 @@ const { createDouyinMediaResolutionDiagnosticBuilder } = require('./social-media
 const {
   resolverError,
   isResolverAuthorizationError,
+  shouldAbortResolverSourceFallback,
   getVerifiedResolverStatus,
   downloadResolverViaSystem,
   downloadVerifiedResolverAsset,
@@ -414,7 +415,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.55';
+const PLUGIN_RUNTIME_VERSION = '1.4.56';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -3352,6 +3353,10 @@ function describeXiaohongshuContentFailure(diagnostic = {}) {
   if (request.loginLanding === true) {
     return '小红书要求登录后才能查看这条笔记，正文没有读到。请在小红书 App 里确认该笔记可以公开访问，重新“分享 → 复制链接”后再同步。';
   }
+  if ((request.genericLanding === true || request.pageType === 'xiaohongshu-generic-landing')
+    && /(^|\.)xhslink\.(com|cn)$/i.test(String(request.sourceHost || ''))) {
+    return '小红书短链接只跳到了小红书首页，未能恢复原笔记。原笔记可能已删除、设为私密或链接已过期；请在 App 中重新打开该笔记并“分享 → 复制链接”后再同步。';
+  }
   if (request.pageType === 'transport-failed') return '本机网络未能打开这条小红书笔记，尚未取得正文。';
   if (isExpiredXiaohongshuLinkDiagnostic(source)) {
     return '小红书链接已失效或笔记不可见（分享链接过期、笔记被删除或设为私密）。请在手机上重新打开该笔记，点“分享 → 复制链接”后重新同步；重试原链接不会成功。';
@@ -3370,7 +3375,7 @@ function createRetryableXiaohongshuContentError(diagnostic = {}) {
 }
 
 function isRetryableXiaohongshuContentError(error) {
-  return Boolean(error && ['XIAOHONGSHU_CONTENT_UNAVAILABLE', 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED'].includes(error.code));
+  return Boolean(error && ['XIAOHONGSHU_CONTENT_UNAVAILABLE', 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED', 'XIAOHONGSHU_REDNOTE_REDIRECT'].includes(error.code));
 }
 
 function createRetryableWechatArticleContentError(diagnostic = {}) {
@@ -22227,6 +22232,10 @@ class WechatObsidianInboxPlugin extends Plugin {
     title = '',
     localError = '',
     linkDiagnostic = null,
+    // A RedNote redirect never reached the media stage locally, so the local
+    // transcription component played no part in the failure. The cloud node
+    // does the whole job, exactly like the WeChat article handoff.
+    requireTranscriptionComponent = true,
   } = {}) {
     if (this.settings.cloudFallbackEnabled !== true) return { gateCode: 'CLOUD_FALLBACK_DISABLED', gateMessage: '本地提取失败；云端兜底未开启，请在插件设置中开启后重试。' };
     if (!binding || !binding.token) return { gateCode: 'CLOUD_FALLBACK_BINDING_REQUIRED', gateMessage: '云端兜底未提交：请先完成小程序绑定。' };
@@ -22265,6 +22274,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
     const gate = await this.evaluateCloudFallbackUserGate({
       binding,
+      requireTranscriptionComponent,
       featureName: '小红书云端兜底',
     });
     if (!gate.allowed) return { gateCode: gate.code, gateMessage: gate.message };
@@ -23590,8 +23600,9 @@ class WechatObsidianInboxPlugin extends Plugin {
       } catch (error) {
         const failure = resolverError(error.code, error.stage || stage, source);
         onStage({ stage: failure.stage, source, status: 'failed', code: failure.code });
-        // An upstream network outage may use the official source, but access denial or bad bytes may not.
-        if (isResolverAuthorizationError(error) || ['HASH_MISMATCH', 'INVALID_SIZE'].includes(error.code)) throw error;
+        // An upstream network outage or blocked storage download may use the
+        // official GitHub source; a manifest-level denial or bad bytes may not.
+        if (shouldAbortResolverSourceFallback(error, stage)) throw error;
         lastError = failure;
       }
     }
@@ -24973,7 +24984,9 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (fallbackSourceType
           && this.settings.cloudFallbackEnabled === true
           && options.binding
-          && !(error && (error.linkExpired === true || error.code === 'XIAOHONGSHU_LINK_UNAVAILABLE'))
+          && !(error && (error.linkExpired === true
+            || error.code === 'XIAOHONGSHU_LINK_UNAVAILABLE'
+            || error.code === 'XIAOHONGSHU_REDNOTE_REDIRECT'))
           && error && error.transcriptionSetupRequired !== true
           && error.channelsTerminal !== true
           && !isSetupRequired(error)
@@ -27868,9 +27881,15 @@ class WechatObsidianInboxPlugin extends Plugin {
       // A Windows preflight can stop a local run on a fully configured device.
       // Recheck the existing entitlement and component gates before handing off.
       const windowsPreflight = supportsNewFailureHandoff(record) && error.code === 'LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL';
+      // A short link that only reaches the Xiaohongshu homepage is terminal:
+      // no local component or cloud node can recover the deleted note. A
+      // genuinely unexpected host stays fallback-eligible because another
+      // network may resolve the original share link.
+      const linkLevelFailure = ['XIAOHONGSHU_LINK_UNAVAILABLE', 'XIAOHONGSHU_REDNOTE_REDIRECT'].includes(error.code);
       const fallbackGate = (this.settings.cloudFallbackEnabled === true
         && fallbackSourceType
         && binding
+        && !linkLevelFailure
         && error.channelsTerminal !== true
         && !isAbortError(error)
         && (windowsPreflight || (error.transcriptionSetupRequired !== true && !isSetupRequired(error)))
@@ -27928,7 +27947,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         }
       } else if (fallbackGate) {
         finalError = attachFallbackDecision(error, { gateCode: fallbackGate.code, gateMessage: fallbackGate.message });
-      } else if (fallbackSourceType && (windowsPreflight || !isSetupRequired(error)) && error.code !== 'TRANSCRIPTION_NO_SPEECH') {
+      } else if (fallbackSourceType && !linkLevelFailure && (windowsPreflight || !isSetupRequired(error)) && error.code !== 'TRANSCRIPTION_NO_SPEECH') {
         finalError = attachFallbackDecision(error, this.settings.cloudFallbackEnabled !== true
           ? { gateCode: 'CLOUD_FALLBACK_DISABLED', gateMessage: '云端兜底未开启，请在插件设置中开启。' }
           : { gateCode: 'CLOUD_FALLBACK_BINDING_REQUIRED', gateMessage: '尚未绑定，请先完成插件绑定。' });
@@ -29798,13 +29817,23 @@ class WechatObsidianInboxPlugin extends Plugin {
           throw new Error(`已阻止网页尝试打开外部应用协议：${new URL(resolvedUrl).protocol}`);
         }
         if (isXiaohongshuUrl(url) && !isXiaohongshuUrl(resolvedUrl)) {
-          const externalRedirectError = new Error('小红书短链接跳转到了非官方网站，已停止请求');
-          externalRedirectError.code = 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED';
+          let externalRedirectHost = '';
+          try { externalRedirectHost = new URL(resolvedUrl).hostname.toLowerCase(); } catch (_error) { /* keep empty */ }
+          const isRednoteRedirect = externalRedirectHost === 'rednote.com' || externalRedirectHost.endsWith('.rednote.com');
+          const externalRedirectError = new Error(isRednoteRedirect
+            ? '小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版小红书。'
+            : '小红书短链接跳转到了其他网站，已停止请求');
+          externalRedirectError.code = isRednoteRedirect
+            ? 'XIAOHONGSHU_REDNOTE_REDIRECT'
+            : 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED';
           // The rejection is only useful if the next report says where the
           // short link actually landed; host and scheme are safe to keep.
           try {
             const redirected = new URL(resolvedUrl);
             const original = new URL(url);
+            externalRedirectError.message = isRednoteRedirect
+              ? externalRedirectError.message
+              : `小红书短链接跳转到了其他网站（${redirected.hostname.slice(0, 80)}），已停止请求`;
             externalRedirectError.diagnostic = {
               request: {
                 sourceHost: original.hostname.slice(0, 80),
@@ -29814,6 +29843,28 @@ class WechatObsidianInboxPlugin extends Plugin {
               },
             };
           } catch (_error) { /* unparsable redirect keeps the plain error */ }
+          if (isRednoteRedirect && this.settings.cloudFallbackEnabled === true && binding) {
+            // An overseas or proxied network is routed to the international
+            // RedNote site, which this client cannot parse. The cloud nodes
+            // resolve the same share link from their own network, so hand the
+            // link over once before reporting the local verdict.
+            const fallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
+              url,
+              binding,
+              signal: options.signal || null,
+              title: title || metadata.title || '',
+              localError: externalRedirectError.message,
+              requireTranscriptionComponent: false,
+            });
+            if (fallback && fallback.record) return fallback.record;
+            if (fallback && fallback.gateCode) {
+              externalRedirectError.cloudFallback = {
+                status: 'not_submitted',
+                code: fallback.gateCode,
+                stage: fallback.gateStage || 'eligibility',
+              };
+            }
+          }
           throw externalRedirectError;
         }
         const headers = getSocialRequestHeaders(resolvedUrl);
@@ -31893,7 +31944,9 @@ class WechatObsidianInboxPlugin extends Plugin {
       // retryable-error exit. Only the original approved URL is sent; the
       // rejected redirect is never fetched locally or submitted to a worker.
       if (isXiaohongshuUrl(url) && isRetryableXiaohongshuContentError(error)) {
-        if (options.operatorNode !== true) {
+        // A RedNote redirect was already offered to the cloud nodes at the
+        // redirect guard; submitting again here would duplicate the paid job.
+        if (options.operatorNode !== true && error.code !== 'XIAOHONGSHU_REDNOTE_REDIRECT') {
           const fallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
             url, binding, signal, title: title || metadata.title || '',
             localError: String(error.message || '小红书内容提取失败'),

@@ -3665,7 +3665,9 @@ var require_failure_reason_utils = __commonJS({
       DOUYIN_BROWSER_COOLDOWN: ["抖音浏览器处理处于冷却状态。", "请等待冷却结束后再试，避免连续重复提交；这不等于未登录。"],
       DOUYIN_NO_MEDIA: ["未获得与这条抖音内容匹配的媒体。", "请确认原内容仍可打开；若可以，保留任务编号排查提取路径，不要仅因此重装转写组件。"],
       XIAOHONGSHU_CONTENT_UNAVAILABLE: ["未取得这条小红书内容。", "请确认原内容仍可打开；可正常打开时保留任务编号排查提取路径。"],
-      XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ["小红书短链接跳到了非小红书网站，已停止访问该地址。", "这不代表原笔记已删除；请保留任务编号排查，勿反复上传。"],
+      XIAOHONGSHU_LINK_UNAVAILABLE: ["小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期。", "请在小红书 App 中重新打开该笔记，点“分享 → 复制链接”后再同步；重试原链接不会成功。"],
+      XIAOHONGSHU_REDNOTE_REDIRECT: ["小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版小红书。", "请关闭代理或 VPN 后重试；若人在海外，请在插件设置中开启「云端兜底」，由云端节点解析这条链接。"],
+      XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ["小红书短链接跳转到了其他网站，已停止访问。", "请回到小红书 App 重新“分享 → 复制链接”；这不是本地组件问题，无需重装组件。"],
       WECHAT_ARTICLE_BODY_MISSING: ["未取得公众号文章正文。", "请确认原文可打开，并在插件中检查公众号访问验证；仍失败时保留任务编号。"],
       CHANNELS_OPERATION_FAILED: ["视频号处理操作未完成。", "请保留任务编号排查具体操作环节，不要反复重新提交。"],
       CHANNELS_PRIVACY_RESTRICTED: ["作者设置了隐私，暂时无法查看这条内容。", "这是平台限制，重试也无法获取；无需重装本地组件。"],
@@ -3715,6 +3717,18 @@ var require_failure_reason_utils = __commonJS({
         codeOf(object(media.failure).code)
       ];
       const primary = candidates.find((code) => VERSION_CODES.has(code)) || candidates.find((code) => DETAIL_CODES.has(code)) || "";
+      if (primary === "XIAOHONGSHU_CONTENT_UNAVAILABLE") {
+        const request = object(diagnostic.request || object(error.xiaohongshuDiagnostic).request);
+        const fromShortLink = /(^|\.)xhslink\.(com|cn)$/i.test(String(request.sourceHost || ""));
+        if (fromShortLink && (request.genericLanding === true || request.pageType === "xiaohongshu-generic-landing")) {
+          return "XIAOHONGSHU_LINK_UNAVAILABLE";
+        }
+      }
+      if (primary === "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED") {
+        const request = object(diagnostic.request || object(error.xiaohongshuDiagnostic).request);
+        const finalHost = String(request.finalHost || "").toLowerCase();
+        if (finalHost === "rednote.com" || finalHost.endsWith(".rednote.com")) return "XIAOHONGSHU_REDNOTE_REDIRECT";
+      }
       if (primary || /^CLOUD_/.test(top)) return primary;
       if (terminal.status === "not_submitted" && terminal.stage === "eligibility" && terminal.code === "DOUYIN_LOGIN_REQUIRED") return "DOUYIN_LOGIN_REQUIRED";
       return exactLegacy || (error.name === "AggregateError" ? "AGGREGATE_ERROR" : "");
@@ -3750,10 +3764,14 @@ var require_failure_reason_utils = __commonJS({
       return { reason: detail[0], nextStep: detail[1], reasonCode: `detail_${codeOf(code).toLowerCase()}`, evidenceSufficiency: "observed" };
     }
     __name(failureGuidance, "failureGuidance");
+    var LINK_LEVEL_CODES = /* @__PURE__ */ new Set(["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT", "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED"]);
     function failureMessage2(error) {
-      const guidance = failureGuidance(selectFailureDetail2(error));
+      const code = selectFailureDetail2(error);
+      const guidance = failureGuidance(code);
       const gateMessage = error && typeof error.cloudFallbackGateMessage === "string" ? error.cloudFallbackGateMessage : "";
-      return guidance ? `${guidance.reason}${gateMessage || guidance.nextStep}` : "";
+      const hideComponentGate = LINK_LEVEL_CODES.has(codeOf(code)) && /^待安装组件/.test(String(gateMessage || "").trim());
+      const tail = ["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT"].includes(codeOf(code)) || hideComponentGate ? guidance && guidance.nextStep : gateMessage || guidance && guidance.nextStep;
+      return guidance ? `${guidance.reason}${tail || ""}` : "";
     }
     __name(failureMessage2, "failureMessage");
     function reportedFailureDetail(event = {}) {
@@ -20474,6 +20492,12 @@ var require_sync_lifecycle_utils = __commonJS({
       DOUYIN_NO_MEDIA: "未获得与这条抖音内容匹配的媒体",
       WECHAT_ARTICLE_BODY_MISSING: "未获取公众号文章正文",
       XIAOHONGSHU_CONTENT_UNAVAILABLE: "未获取这条小红书内容",
+      // Link-level Xiaohongshu verdicts must survive to the cloud record. Without
+      // them the history page would show the cloud-fallback gate ("component not
+      // ready") even though the link itself was the problem.
+      XIAOHONGSHU_REDNOTE_REDIRECT: "小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版；请关闭代理或 VPN 后重试。",
+      XIAOHONGSHU_LINK_UNAVAILABLE: "小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期；请在小红书 App 中重新复制链接。",
+      XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: "小红书短链接跳转到了其他网站，已停止访问；请回到小红书 App 重新复制链接。",
       UNSUPPORTED_PLATFORM: "暂不支持此平台",
       NETWORK_FAILED: "网络连接失败，请稍后重新同步",
       EXTRACTION_FAILED: "内容解析失败，请重新同步",
@@ -20495,9 +20519,15 @@ var require_sync_lifecycle_utils = __commonJS({
       return sanitizeSyncNoteTitle2(String(filePath || "").split(/[\\/]/).pop() || "");
     }
     __name(getSyncNoteTitleFromPath2, "getSyncNoteTitleFromPath");
+    var XIAOHONGSHU_LINK_VERDICT_CODES = /* @__PURE__ */ new Set([
+      "XIAOHONGSHU_REDNOTE_REDIRECT",
+      "XIAOHONGSHU_LINK_UNAVAILABLE",
+      "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED"
+    ]);
     function categorizeSyncFailure2(error) {
       const code = String(error && error.code || "").trim().toUpperCase();
       const message = String(error && error.message || error || "").trim().toUpperCase();
+      if (XIAOHONGSHU_LINK_VERDICT_CODES.has(code)) return code;
       const fallbackCode = error && error.diagnostic && error.diagnostic.cloudFallback && error.diagnostic.cloudFallback.code;
       if (fallbackCode && Object.prototype.hasOwnProperty.call(SYNC_LIFECYCLE_FAILURE_MESSAGES, fallbackCode)) return fallbackCode;
       if (Object.prototype.hasOwnProperty.call(SYNC_LIFECYCLE_FAILURE_MESSAGES, code)) return code;
@@ -23617,6 +23647,13 @@ var require_local_douyin_resolver_utils = __commonJS({
       return [401, 403, 429].includes(Number(error && (error.status || error.statusCode))) || /^(PRO_REQUIRED|UNAUTHORIZED|FORBIDDEN|COMPONENT_DOWNLOAD_RATE_LIMITED|COMPONENT_CLIENT_UPGRADE_REQUIRED)$/.test(String(error && error.code || ""));
     }
     __name(isResolverAuthorizationError2, "isResolverAuthorizationError");
+    function shouldAbortResolverSourceFallback2(error, stage = "") {
+      const code = String(error && error.code || "");
+      if (code === "HASH_MISMATCH" || code === "INVALID_SIZE") return true;
+      const failedStage = String(error && error.stage || stage || "").toLowerCase();
+      return failedStage !== "download" && isResolverAuthorizationError2(error);
+    }
+    __name(shouldAbortResolverSourceFallback2, "shouldAbortResolverSourceFallback");
     function resolverReceiptPath(executablePath) {
       return `${executablePath}.verified.json`;
     }
@@ -24050,6 +24087,7 @@ var require_local_douyin_resolver_utils = __commonJS({
       MAX_RESOLVER_BYTES: MAX_RESOLVER_BYTES2,
       resolverError: resolverError2,
       isResolverAuthorizationError: isResolverAuthorizationError2,
+      shouldAbortResolverSourceFallback: shouldAbortResolverSourceFallback2,
       getVerifiedResolverStatus: getVerifiedResolverStatus2,
       downloadResolverViaSystem: downloadResolverViaSystem2,
       downloadVerifiedResolverAsset: downloadVerifiedResolverAsset2,
@@ -25636,6 +25674,7 @@ var { createDouyinMediaResolutionDiagnosticBuilder } = require_social_media_diag
 var {
   resolverError,
   isResolverAuthorizationError,
+  shouldAbortResolverSourceFallback,
   getVerifiedResolverStatus,
   downloadResolverViaSystem,
   downloadVerifiedResolverAsset,
@@ -25698,7 +25737,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.55";
+var PLUGIN_RUNTIME_VERSION = "1.4.56";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -28057,6 +28096,9 @@ function describeXiaohongshuContentFailure(diagnostic = {}) {
   if (request.loginLanding === true) {
     return "小红书要求登录后才能查看这条笔记，正文没有读到。请在小红书 App 里确认该笔记可以公开访问，重新“分享 → 复制链接”后再同步。";
   }
+  if ((request.genericLanding === true || request.pageType === "xiaohongshu-generic-landing") && /(^|\.)xhslink\.(com|cn)$/i.test(String(request.sourceHost || ""))) {
+    return "小红书短链接只跳到了小红书首页，未能恢复原笔记。原笔记可能已删除、设为私密或链接已过期；请在 App 中重新打开该笔记并“分享 → 复制链接”后再同步。";
+  }
   if (request.pageType === "transport-failed") return "本机网络未能打开这条小红书笔记，尚未取得正文。";
   if (isExpiredXiaohongshuLinkDiagnostic(source)) {
     return "小红书链接已失效或笔记不可见（分享链接过期、笔记被删除或设为私密）。请在手机上重新打开该笔记，点“分享 → 复制链接”后重新同步；重试原链接不会成功。";
@@ -28075,7 +28117,7 @@ function createRetryableXiaohongshuContentError(diagnostic = {}) {
 }
 __name(createRetryableXiaohongshuContentError, "createRetryableXiaohongshuContentError");
 function isRetryableXiaohongshuContentError(error) {
-  return Boolean(error && ["XIAOHONGSHU_CONTENT_UNAVAILABLE", "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED"].includes(error.code));
+  return Boolean(error && ["XIAOHONGSHU_CONTENT_UNAVAILABLE", "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED", "XIAOHONGSHU_REDNOTE_REDIRECT"].includes(error.code));
 }
 __name(isRetryableXiaohongshuContentError, "isRetryableXiaohongshuContentError");
 function createRetryableWechatArticleContentError(diagnostic = {}) {
@@ -44912,7 +44954,11 @@ ${installation}`, "sync-install-diagnostic.txt");
     signal = null,
     title = "",
     localError = "",
-    linkDiagnostic = null
+    linkDiagnostic = null,
+    // A RedNote redirect never reached the media stage locally, so the local
+    // transcription component played no part in the failure. The cloud node
+    // does the whole job, exactly like the WeChat article handoff.
+    requireTranscriptionComponent = true
   } = {}) {
     var _a;
     if (this.settings.cloudFallbackEnabled !== true) return { gateCode: "CLOUD_FALLBACK_DISABLED", gateMessage: "本地提取失败；云端兜底未开启，请在插件设置中开启后重试。" };
@@ -44946,6 +44992,7 @@ ${installation}`, "sync-install-diagnostic.txt");
     }
     const gate = await this.evaluateCloudFallbackUserGate({
       binding,
+      requireTranscriptionComponent,
       featureName: "小红书云端兜底"
     });
     if (!gate.allowed) return { gateCode: gate.code, gateMessage: gate.message };
@@ -46231,7 +46278,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       } catch (error) {
         const failure = resolverError(error.code, error.stage || stage, source);
         onStage({ stage: failure.stage, source, status: "failed", code: failure.code });
-        if (isResolverAuthorizationError(error) || ["HASH_MISMATCH", "INVALID_SIZE"].includes(error.code)) throw error;
+        if (shouldAbortResolverSourceFallback(error, stage)) throw error;
         lastError = failure;
       }
     }
@@ -47559,7 +47606,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         const isXiaohongshuFailure = isXiaohongshuUrl(xiaohongshuSourceUrl) || isXiaohongshuMediaUrl(audioUrl) || isRetryableXiaohongshuContentError(error);
         const sourceUrl = String(options.sourceUrl || "").trim();
         const fallbackSourceType = isDouyinUrl(sourceUrl) ? "douyin_url" : isXiaohongshuUrl(sourceUrl) ? "xiaohongshu_url" : isWechatChannelsUrl(sourceUrl) ? "wechat_channels_url" : isBilibiliUrl(sourceUrl) ? "bilibili_url" : isXiaoyuzhouUrl(sourceUrl) ? "xiaoyuzhou_url" : "";
-        if (fallbackSourceType && this.settings.cloudFallbackEnabled === true && options.binding && !(error && (error.linkExpired === true || error.code === "XIAOHONGSHU_LINK_UNAVAILABLE")) && error && error.transcriptionSetupRequired !== true && error.channelsTerminal !== true && !isSetupRequired(error) && error.code !== "TRANSCRIPTION_NO_SPEECH" && !(isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted))) {
+        if (fallbackSourceType && this.settings.cloudFallbackEnabled === true && options.binding && !(error && (error.linkExpired === true || error.code === "XIAOHONGSHU_LINK_UNAVAILABLE" || error.code === "XIAOHONGSHU_REDNOTE_REDIRECT")) && error && error.transcriptionSetupRequired !== true && error.channelsTerminal !== true && !isSetupRequired(error) && error.code !== "TRANSCRIPTION_NO_SPEECH" && !(isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted))) {
           const gate = await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding: options.binding, requireDouyinLogin: true, requireDouyinResolver: true, featureName: "抖音云端兜底" } : { binding: options.binding, featureName: "小红书云端兜底" });
           if (gate.allowed) {
             try {
@@ -50246,7 +50293,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
       let finalError = error;
       const windowsPreflight = supportsNewFailureHandoff(record) && error.code === "LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL";
-      const fallbackGate2 = this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding && error.channelsTerminal !== true && !isAbortError(error) && (windowsPreflight || error.transcriptionSetupRequired !== true && !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH" ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
+      const linkLevelFailure = ["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT"].includes(error.code);
+      const fallbackGate2 = this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding && !linkLevelFailure && error.channelsTerminal !== true && !isAbortError(error) && (windowsPreflight || error.transcriptionSetupRequired !== true && !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH" ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
       if (fallbackGate2 && fallbackGate2.allowed) {
         try {
           const job = await this.submitCloudFallbackJob({
@@ -50295,7 +50343,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         }
       } else if (fallbackGate2) {
         finalError = attachFallbackDecision(error, { gateCode: fallbackGate2.code, gateMessage: fallbackGate2.message });
-      } else if (fallbackSourceType && (windowsPreflight || !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH") {
+      } else if (fallbackSourceType && !linkLevelFailure && (windowsPreflight || !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH") {
         finalError = attachFallbackDecision(error, this.settings.cloudFallbackEnabled !== true ? { gateCode: "CLOUD_FALLBACK_DISABLED", gateMessage: "云端兜底未开启，请在插件设置中开启。" } : { gateCode: "CLOUD_FALLBACK_BINDING_REQUIRED", gateMessage: "尚未绑定，请先完成插件绑定。" });
       }
       const recoveryCandidate = platform === "视频号" && finalError.code === "TRANSCRIPTION_LOW_QUALITY" && finalError.qualityRecoveryCandidate && finalError.qualityRecoveryCandidate.fullAudioProcessed === true && getChannelsUnresolvedWindowCount(finalError.qualityRecoveryCandidate) > 0 && Number(finalError.qualityRecoveryCandidate.windowCount) > 0 ? String(finalError.qualityRecoveryCandidate.transcription || "").trim() : "";
@@ -52021,11 +52069,18 @@ ${finalized.markdown}
           throw new Error(`已阻止网页尝试打开外部应用协议：${new URL(resolvedUrl).protocol}`);
         }
         if (isXiaohongshuUrl(url) && !isXiaohongshuUrl(resolvedUrl)) {
-          const externalRedirectError = new Error("小红书短链接跳转到了非官方网站，已停止请求");
-          externalRedirectError.code = "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED";
+          let externalRedirectHost = "";
+          try {
+            externalRedirectHost = new URL(resolvedUrl).hostname.toLowerCase();
+          } catch (_error) {
+          }
+          const isRednoteRedirect = externalRedirectHost === "rednote.com" || externalRedirectHost.endsWith(".rednote.com");
+          const externalRedirectError = new Error(isRednoteRedirect ? "小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版小红书。" : "小红书短链接跳转到了其他网站，已停止请求");
+          externalRedirectError.code = isRednoteRedirect ? "XIAOHONGSHU_REDNOTE_REDIRECT" : "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED";
           try {
             const redirected = new URL(resolvedUrl);
             const original = new URL(url);
+            externalRedirectError.message = isRednoteRedirect ? externalRedirectError.message : `小红书短链接跳转到了其他网站（${redirected.hostname.slice(0, 80)}），已停止请求`;
             externalRedirectError.diagnostic = {
               request: {
                 sourceHost: original.hostname.slice(0, 80),
@@ -52035,6 +52090,24 @@ ${finalized.markdown}
               }
             };
           } catch (_error) {
+          }
+          if (isRednoteRedirect && this.settings.cloudFallbackEnabled === true && binding) {
+            const fallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
+              url,
+              binding,
+              signal: options.signal || null,
+              title: title || metadata.title || "",
+              localError: externalRedirectError.message,
+              requireTranscriptionComponent: false
+            });
+            if (fallback && fallback.record) return fallback.record;
+            if (fallback && fallback.gateCode) {
+              externalRedirectError.cloudFallback = {
+                status: "not_submitted",
+                code: fallback.gateCode,
+                stage: fallback.gateStage || "eligibility"
+              };
+            }
           }
           throw externalRedirectError;
         }
@@ -53869,7 +53942,7 @@ ${finalized.markdown}
       if (error && error.code === "DOUYIN_NOTE_TRANSCRIPTION_UNSUPPORTED") throw error;
       if (error && error.channelsTerminal) throw error;
       if (isXiaohongshuUrl(url) && isRetryableXiaohongshuContentError(error)) {
-        if (options.operatorNode !== true) {
+        if (options.operatorNode !== true && error.code !== "XIAOHONGSHU_REDNOTE_REDIRECT") {
           const fallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
             url,
             binding,

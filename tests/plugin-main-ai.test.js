@@ -12239,7 +12239,7 @@ async function runExpiredXiaohongshuShortlinkNeverDeletesTest() {
   assert.deepStrictEqual(result.skipped, []);
   assert.strictEqual(result.failed.length, 1);
   assert.strictEqual(result.failed[0].recordId, 'expired-xhs-delete-failed');
-  assert.strictEqual(result.failed[0].message, '未取得这条小红书内容。请确认原内容仍可打开；可正常打开时保留任务编号排查提取路径。');
+  assert.strictEqual(result.failed[0].message, '小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期。请在小红书 App 中重新打开该笔记，点“分享 → 复制链接”后再同步；重试原链接不会成功。');
   assert.deepStrictEqual(calls, [
     '/records?status=pending',
   ]);

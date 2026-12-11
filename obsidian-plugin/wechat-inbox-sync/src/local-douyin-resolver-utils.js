@@ -26,6 +26,18 @@ function isResolverAuthorizationError(error) {
     || /^(PRO_REQUIRED|UNAUTHORIZED|FORBIDDEN|COMPONENT_DOWNLOAD_RATE_LIMITED|COMPONENT_CLIENT_UPGRADE_REQUIRED)$/.test(String(error && error.code || ''));
 }
 
+// A blocked storage/CDN download (401/403/429) is not a decision about this
+// user: the official GitHub release serves the same file and its checksum is
+// verified against the release SHA2-256SUMS. Only manifest-stage authorization
+// failures and bad bytes stop the source fallback; a download-stage 403 must
+// still try GitHub, otherwise an overseas or proxied network can never install.
+function shouldAbortResolverSourceFallback(error, stage = '') {
+  const code = String(error && error.code || '');
+  if (code === 'HASH_MISMATCH' || code === 'INVALID_SIZE') return true;
+  const failedStage = String(error && error.stage || stage || '').toLowerCase();
+  return failedStage !== 'download' && isResolverAuthorizationError(error);
+}
+
 function resolverReceiptPath(executablePath) { return `${executablePath}.verified.json`; }
 
 // The reason matters to the user: "not installed" needs a download, while
@@ -421,6 +433,7 @@ module.exports = {
   MAX_RESOLVER_BYTES,
   resolverError,
   isResolverAuthorizationError,
+  shouldAbortResolverSourceFallback,
   getVerifiedResolverStatus,
   downloadResolverViaSystem,
   downloadVerifiedResolverAsset,

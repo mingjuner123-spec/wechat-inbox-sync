@@ -20,8 +20,36 @@ const nested = code => ({ code: 'EXTRACTION_FAILED', diagnostic: { source: 'douy
 const pro = queue(nested('PRO_REQUIRED'));
 const redirect = { code: 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED' };
 assert.equal(queue(redirect).errorCode, redirect.code);
-assert.match(failureMessage(redirect), /非小红书网站/);
+assert.match(failureMessage(redirect), /其他网站/);
 assert.doesNotMatch(failureMessage(redirect), /未取得这条/);
+const deadLink = { code: 'XIAOHONGSHU_LINK_UNAVAILABLE' };
+assert.match(failureMessage(deadLink), /只到了小红书首页/);
+assert.match(failureMessage(deadLink), /重新打开该笔记/);
+assert.doesNotMatch(failureMessage(deadLink), /安装|组件/);
+const componentGate = { code: 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED',
+  cloudFallbackGateMessage: '待安装组件：云端兜底只在本地转写组件已安装并实际尝试失败后使用。' };
+assert.doesNotMatch(failureMessage(componentGate), /待安装组件|安装组件/, 'a link failure never presents component setup as the reason');
+assert.match(failureMessage({ ...redirect, cloudFallbackGateMessage: 'Pro 权益校验未通过' }), /Pro 权益/, 'actionable membership gates stay visible');
+const genericLanding = { code: 'XIAOHONGSHU_CONTENT_UNAVAILABLE',
+  diagnostic: { request: { sourceHost: 'xhslink.com', genericLanding: true, pageType: 'xiaohongshu-generic-landing' } },
+  cloudFallbackGateMessage: '待安装组件：云端兜底只在本地转写组件已安装并实际尝试失败后使用。' };
+assert.equal(selectFailureDetail(genericLanding), 'XIAOHONGSHU_LINK_UNAVAILABLE', 'a homepage landing is reported as a link failure');
+assert.match(failureMessage(genericLanding), /只到了小红书首页/);
+assert.doesNotMatch(failureMessage(genericLanding), /待安装组件/, 'component setup is not shown for a dead share link');
+const rednote = { code: 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED',
+  diagnostic: { request: { sourceHost: 'xhslink.com', finalHost: 'www.rednote.com', redirected: true, pageType: 'unexpected-host' } },
+  cloudFallbackGateMessage: '待安装组件：云端兜底只在本地转写组件已安装并实际尝试失败后使用。' };
+assert.equal(selectFailureDetail(rednote), 'XIAOHONGSHU_REDNOTE_REDIRECT', 'RedNote international redirect is named explicitly');
+assert.match(failureMessage(rednote), /RedNote/);
+assert.doesNotMatch(failureMessage(rednote), /待安装组件/);
+// The failure code sent to the cloud must be the link verdict, not the
+// fallback gate, or the mini-program history shows "component not ready".
+const lifecycle = require('../obsidian-plugin/wechat-inbox-sync/src/sync-lifecycle-utils');
+const gate = { diagnostic: { cloudFallback: { code: 'LOCAL_COMPONENT_SETUP_REQUIRED', status: 'not_submitted', stage: 'eligibility' } } };
+assert.equal(lifecycle.categorizeSyncFailure({ ...gate, code: 'XIAOHONGSHU_REDNOTE_REDIRECT' }), 'XIAOHONGSHU_REDNOTE_REDIRECT');
+assert.equal(lifecycle.categorizeSyncFailure({ ...gate, code: 'XIAOHONGSHU_LINK_UNAVAILABLE' }), 'XIAOHONGSHU_LINK_UNAVAILABLE');
+assert.equal(lifecycle.categorizeSyncFailure({ ...gate, code: 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED' }), 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED');
+assert.equal(lifecycle.categorizeSyncFailure({ ...gate, code: 'EXTRACTION_FAILED' }), 'LOCAL_COMPONENT_SETUP_REQUIRED', 'other extraction failures still carry the fallback gate');
 assert.equal(pro.errorCode, 'PRO_REQUIRED'); assert.equal(pro.errorType, 'EXTRACTION_FAILED'); assert.equal(pro.stage, 'fetch');
 assert.match(failureMessage(nested('PRO_REQUIRED')), /不要重复购买/);
 assert.doesNotMatch(failureMessage(nested('PRO_REQUIRED')), /已过期|未开通/);
