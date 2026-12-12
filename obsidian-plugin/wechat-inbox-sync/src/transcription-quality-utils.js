@@ -10,12 +10,23 @@ const RECOGNIZED_NO_SPEECH_EVIDENCE = new Set([
   'cloud-confirmed-no-speech',
   'non-speech-markers',
   'full-decode-and-vad-no-speech-segments',
+  'empty-transcript-after-success',
 ]);
 
 function createNoSpeechTranscriptionError(text) {
   if (!hasOnlySoundAnnotations(text)) return null;
   return Object.assign(new Error(NO_SPEECH_MESSAGE), {
     code: 'TRANSCRIPTION_NO_SPEECH', noSpeechEvidence: 'non-speech-markers',
+  });
+}
+
+// The engine can finish cleanly on a video with no spoken words and write an
+// empty transcript. That is "nothing to transcribe", not a failed run: the
+// record must be saved with the no-speech marker instead of being retried as
+// a transcription failure (or sent to the cloud fallback lane).
+function createEmptyNoSpeechTranscriptionError() {
+  return Object.assign(new Error(NO_SPEECH_MESSAGE), {
+    code: 'TRANSCRIPTION_NO_SPEECH', noSpeechEvidence: 'empty-transcript-after-success',
   });
 }
 
@@ -138,6 +149,7 @@ module.exports = {
   NO_SPEECH_MESSAGE,
   NO_SPEECH_SAVED_MESSAGE,
   createNoSpeechTranscriptionError,
+  createEmptyNoSpeechTranscriptionError,
   isRecognizedNoSpeechMetadata,
   assertUsableTranscription,
   createTranscriptionQualityError,

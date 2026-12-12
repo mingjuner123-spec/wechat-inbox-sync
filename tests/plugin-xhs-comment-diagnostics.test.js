@@ -7,7 +7,7 @@ const vm = require('vm');
 const Module = require('module');
 const { EventEmitter } = require('events');
 const { sanitizeXiaohongshuCommentResult } = require('../obsidian-plugin/wechat-inbox-sync/src/xiaohongshu-markdown-utils');
-const url = 'https://www.xiaohongshu.com/explore/abcdef0123456789abcdef01';
+const url = 'https://www.xiaohongshu.com/explore/abcdef0123456789abcdef01?xsec_token=fixture-token';
 const html = `<html><head><link rel="canonical" href="${url}"><meta property="og:title" content="公开图文测试"><meta name="description" content="所有用户都应该取得这段公开正文以及完整图片。 #公开内容"><meta property="og:image" content="https://sns-webpic-qc.xhscdn.com/public-cover.jpg"></head><body></body></html>`;
 let responseHtml = html;
 const originalLoad = Module._load;

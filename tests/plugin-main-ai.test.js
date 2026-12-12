@@ -8504,7 +8504,7 @@ async function runAsyncHydrationTests() {
   assert.strictEqual(unavailableDouyinRecord.metadata.markdown.includes('小红书'), false);
 
   requestUrlMock = async ({ url }) => {
-    if (url === 'https://www.xiaohongshu.com/explore/6a4ccf88000000001101d145') {
+    if (url === 'https://www.xiaohongshu.com/explore/6a4ccf88000000001101d145?xsec_token=fixture-token') {
       return {
         text: [
           '<html><head>',
@@ -8602,8 +8602,8 @@ async function runAsyncHydrationTests() {
   await assert.rejects(
     () => plugin.hydrateWebpageMarkdown({
       type: 'webpage',
-      content: 'https://www.xiaohongshu.com/explore/6a4ccf88000000001101d145',
-      metadata: { url: 'https://www.xiaohongshu.com/explore/6a4ccf88000000001101d145' },
+      content: 'https://www.xiaohongshu.com/explore/6a4ccf88000000001101d145?xsec_token=fixture-token',
+      metadata: { url: 'https://www.xiaohongshu.com/explore/6a4ccf88000000001101d145?xsec_token=fixture-token' },
     }, '', '', '小红书视频'),
     (error) => error && error.code === 'XIAOHONGSHU_PRO_REQUIRED'
       && error.retryable === true
@@ -8652,8 +8652,8 @@ async function runAsyncHydrationTests() {
   try {
     const targetGraphicRecord = await targetGraphicPlugin.hydrateWebpageMarkdown({
       type: 'webpage',
-      content: `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}`,
-      metadata: { url: `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}` },
+      content: `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}?xsec_token=fixture-token`,
+      metadata: { url: `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}?xsec_token=fixture-token` },
     }, '', '', '目标图文');
     assert.strictEqual(targetGraphicTranscriptionCalls, 0);
     assert.strictEqual(targetGraphicRecord.metadata.contentCategory, '图文');
@@ -9105,16 +9105,16 @@ async function runAsyncHydrationTests() {
       await assert.rejects(
         () => bodyRedirectPlugin.hydrateWebpageMarkdown({
           type: 'webpage',
-          content: `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}`,
+          content: `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}?xsec_token=fixture-token`,
           metadata: {
-            url: `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}`,
+            url: `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}?xsec_token=fixture-token`,
             automaticWebpageExtraction,
           },
         }, '', '', '正文二次跳转防护'),
         (error) => error && error.code === 'XIAOHONGSHU_CONTENT_UNAVAILABLE',
       );
       assert.deepStrictEqual(bodyRedirectRequests, [
-        `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}`,
+        `https://www.xiaohongshu.com/explore/${targetGraphicNoteId}?xsec_token=fixture-token`,
       ]);
       assert.strictEqual(bodyRedirectRequestUrlCalls, 0);
       assert.ok(bodyRedirectBrowserCalls >= 1);

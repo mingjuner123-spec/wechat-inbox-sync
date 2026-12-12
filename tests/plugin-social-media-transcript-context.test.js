@@ -712,8 +712,8 @@ async function run() {
   };
   const xhsVideoWithoutStaticMediaRecord = await plugin.hydrateWebpageMarkdown({
     type: 'webpage',
-    content: `https://www.xiaohongshu.com/explore/${xhsVideoId}`,
-    metadata: { url: `https://www.xiaohongshu.com/explore/${xhsVideoId}` },
+    content: `https://www.xiaohongshu.com/explore/${xhsVideoId}?xsec_token=fixture-token`,
+    metadata: { url: `https://www.xiaohongshu.com/explore/${xhsVideoId}?xsec_token=fixture-token` },
   }, '', '', '小红书视频');
   assert.strictEqual(xhsVideoWithoutStaticMediaRecord.metadata.transcriptionStatus, 'success');
   assert.match(xhsVideoWithoutStaticMediaRecord.metadata.transcription, /小红书视频口播正文/);
