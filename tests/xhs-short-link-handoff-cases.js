@@ -84,6 +84,7 @@ async function runCase(item) {
       throw Object.assign(new Error('Synthetic cancellation'), { name: 'AbortError' });
     }
     if (item.status) throw Object.assign(new Error('Request failed, status ' + item.status), { status: item.status });
+    if (item.loginShell) return { url: 'https://www.xiaohongshu.com/explore', status: 200, text: '<html><title>小红书</title><body>打开APP查看</body></html>' };
     if (item.page) {
       const terminal = item.page === 'deleted';
       return {
@@ -155,6 +156,7 @@ const cases = [
   { name: 'redirect and page transports exhausted', redirect: 'offline' },
   { name: 'https short link', redirect: 'offline', scheme: 'https' },
   { name: 'official redirect followed by page network failure', redirect: 'canonical' },
+  { name: 'login shell stays recoverable', redirect: 'canonical', loginShell: true },
   { name: 'existing external redirect handoff', redirect: 'external' },
   { name: 'old record receives no new handoff', redirect: 'offline', date: old },
   { name: 'one millisecond before cutoff', redirect: 'offline', scheme: 'https', date: new Date(Date.parse(cutoff) - 1).toISOString() },

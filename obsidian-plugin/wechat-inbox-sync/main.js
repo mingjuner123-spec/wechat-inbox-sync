@@ -3674,7 +3674,7 @@ var require_failure_reason_utils = __commonJS({
       DOUYIN_BROWSER_COOLDOWN: ["抖音浏览器处理处于冷却状态。", "请等待冷却结束后再试，避免连续重复提交；这不等于未登录。"],
       DOUYIN_NO_MEDIA: ["未获得与这条抖音内容匹配的媒体。", "请确认原内容仍可打开；若可以，保留任务编号排查提取路径，不要仅因此重装转写组件。"],
       XIAOHONGSHU_CONTENT_UNAVAILABLE: ["未取得这条小红书内容。", "请确认原内容仍可打开；可正常打开时保留任务编号排查提取路径。"],
-      XIAOHONGSHU_LINK_UNAVAILABLE: ["小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期。", "请在小红书 App 中重新打开该笔记，点“分享 → 复制链接”后再同步；重试原链接不会成功。"],
+      XIAOHONGSHU_LINK_UNAVAILABLE: ["小红书链接已失效或笔记不可见，原笔记可能已删除、设为私密或链接已过期。", "请在小红书 App 中重新打开该笔记，点“分享 → 复制链接”后再同步；重试原链接不会成功。"],
       XIAOHONGSHU_SHARE_TOKEN_MISSING: ["这条小红书链接缺少分享令牌，通常是直接复制了网页地址栏里的链接。", "请在小红书里打开笔记，点“分享 → 复制链接”后重新同步；从地址栏复制的链接无法匿名读取。"],
       XIAOHONGSHU_REDNOTE_REDIRECT: ["小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版小红书。", "请关闭代理或 VPN 后重试；若人在海外，请在插件设置中开启「云端兜底」，由云端节点解析这条链接。"],
       XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ["小红书短链接跳转到了其他网站，已停止访问。", "请回到小红书 App 重新“分享 → 复制链接”；这不是本地组件问题，无需重装组件。"],
@@ -17844,7 +17844,7 @@ var require_operator_media_node = __commonJS({
               operatorNode: true
             });
           } catch (error) {
-            if (error && (error.code === "TRANSCRIPTION_NO_SPEECH" && ["full-decode-and-vad-no-speech-segments", "non-speech-markers"].includes(error.noSpeechEvidence) || error.code === "LOCAL_ASR_NO_SPEECH" && error.noSpeech === true && error.retryable === false)) {
+            if (error && (error.code === "TRANSCRIPTION_NO_SPEECH" && ["full-decode-and-vad-no-speech-segments", "non-speech-markers", "empty-transcript-after-success"].includes(error.noSpeechEvidence) || error.code === "LOCAL_ASR_NO_SPEECH" && error.noSpeech === true && error.retryable === false)) {
               stopHeartbeat();
               return await complete(job, { phase: "media", backend: "local_whisper_cpp", outcome: "no_speech" });
             }
@@ -20506,7 +20506,7 @@ var require_sync_lifecycle_utils = __commonJS({
       // them the history page would show the cloud-fallback gate ("component not
       // ready") even though the link itself was the problem.
       XIAOHONGSHU_REDNOTE_REDIRECT: "小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版；请关闭代理或 VPN 后重试。",
-      XIAOHONGSHU_LINK_UNAVAILABLE: "小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期；请在小红书 App 中重新复制链接。",
+      XIAOHONGSHU_LINK_UNAVAILABLE: "小红书链接已失效或笔记不可见，原笔记可能已删除、设为私密或链接已过期；请在小红书 App 中重新复制链接。",
       XIAOHONGSHU_SHARE_TOKEN_MISSING: "这条小红书链接缺少分享令牌，通常是直接复制了网页地址栏里的链接；请在小红书里点“分享 → 复制链接”后重新同步。",
       XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: "小红书短链接跳转到了其他网站，已停止访问；请回到小红书 App 重新复制链接。",
       UNSUPPORTED_PLATFORM: "暂不支持此平台",
@@ -25750,7 +25750,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.57";
+var PLUGIN_RUNTIME_VERSION = "1.4.58";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -28113,7 +28113,9 @@ function isDeadXiaohongshuShortLinkDiagnostic(diagnostic = {}) {
   const request = source.request && typeof source.request === "object" ? source.request : {};
   const extraction = source.extraction && typeof source.extraction === "object" ? source.extraction : {};
   if (!isXiaohongshuShortLinkHost(request.sourceHost)) return false;
-  if (Number(request.responseStatus) <= 0) return false;
+  if (request.loginLanding === true) return false;
+  const responseStatus = Number(request.responseStatus);
+  if (!Number.isFinite(responseStatus) || responseStatus <= 0) return false;
   if (isXiaohongshuShortLinkHost(request.finalHost)) return true;
   return extraction.genericLanding === true || String(request.pageType || "") === "xiaohongshu-generic-landing";
 }
@@ -50276,7 +50278,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           if (isAbortError(candidateError) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
           if (candidateError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(candidateError.code)) throw candidateError;
           lastError = candidateError;
-          if (candidateError.code === "TRANSCRIPTION_NO_SPEECH" && (candidateError.noSpeechEvidence === "non-speech-markers" || platform === "视频号" && candidateError.noSpeechEvidence === "full-decode-and-vad-no-speech-segments")) {
+          if (candidateError.code === "TRANSCRIPTION_NO_SPEECH" && (candidateError.noSpeechEvidence === "non-speech-markers" || candidateError.noSpeechEvidence === "empty-transcript-after-success" || platform === "视频号" && candidateError.noSpeechEvidence === "full-decode-and-vad-no-speech-segments")) {
             noSpeechCount += 1;
             continue;
           }
@@ -51154,7 +51156,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         try {
           result = await this.runOperatorLocalTranscription(tempPath, { signal });
         } catch (error) {
-          if (error.code === "TRANSCRIPTION_NO_SPEECH" && ["non-speech-markers", "full-decode-and-vad-no-speech-segments"].includes(error.noSpeechEvidence)) result = { status: "no_speech" };
+          if (error.code === "TRANSCRIPTION_NO_SPEECH" && ["non-speech-markers", "full-decode-and-vad-no-speech-segments", "empty-transcript-after-success"].includes(error.noSpeechEvidence)) result = { status: "no_speech" };
           else throw error;
         }
         const text = String(typeof result === "string" ? result : (result == null ? void 0 : result.transcription) || "").trim();
@@ -54015,18 +54017,11 @@ ${finalized.markdown}
       if (error && error.code === "DOUYIN_NOTE_TRANSCRIPTION_UNSUPPORTED") throw error;
       if (error && error.channelsTerminal) throw error;
       if (isXiaohongshuUrl(url)) {
-        const verdictDiagnostic = error && error.diagnostic && typeof error.diagnostic === "object" && error.diagnostic.request ? error.diagnostic : buildXiaohongshuFailureDiagnostic({
-          manifestVersion: this.manifest && this.manifest.version,
-          sourceUrl: url,
-          resolvedUrl: xiaohongshuResolvedUrl || url,
-          responseStatus: xiaohongshuResponseStatus,
-          requestError: error,
-          redirectDiagnostic: xiaohongshuRedirectDiagnostic
-        });
-        if (xiaohongshuBrowserDiagnostic) {
+        const verdictDiagnostic = error && error.diagnostic && typeof error.diagnostic === "object" && error.diagnostic.request ? error.diagnostic : null;
+        if (verdictDiagnostic && xiaohongshuBrowserDiagnostic) {
           verdictDiagnostic.browser = redactSensitiveObject(xiaohongshuBrowserDiagnostic);
         }
-        if (isXiaohongshuLinkLevelVerdict(verdictDiagnostic)) {
+        if (verdictDiagnostic && isXiaohongshuLinkLevelVerdict(verdictDiagnostic)) {
           const linkError = createRetryableXiaohongshuContentError(verdictDiagnostic);
           linkError.retryable = false;
           linkError.code = "XIAOHONGSHU_LINK_UNAVAILABLE";

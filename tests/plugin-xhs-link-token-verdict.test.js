@@ -41,7 +41,7 @@ assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
   extraction: { bodyCharacterCount: 0, imageCount: 0 },
 }), true);
 assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
-  request: { sourceHost: 'xhslink.com', finalHost: 'www.xiaohongshu.com', pageType: 'xiaohongshu-generic-landing' },
+  request: { sourceHost: 'xhslink.com', finalHost: 'www.xiaohongshu.com', pageType: 'xiaohongshu-generic-landing', responseStatus: 200 },
   extraction: { bodyCharacterCount: 0, imageCount: 0, genericLanding: true },
 }), true);
 // A transport failure is not a dead link: the short link was never resolved.
@@ -59,6 +59,22 @@ assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
 }), false);
 assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
   request: { sourceHost: 'www.xiaohongshu.com', finalHost: 'www.xiaohongshu.com', pageType: 'xiaohongshu-note' },
+  extraction: { bodyCharacterCount: 0, imageCount: 0 },
+}), false);
+
+// A login / app-only shell is access-limited, not dead: the cloud worker on
+// another network may still open the note.
+assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
+  request: { sourceHost: 'xhslink.com', finalHost: 'www.xiaohongshu.com', pageType: 'xiaohongshu-generic-landing', responseStatus: 200, loginLanding: true },
+  extraction: { bodyCharacterCount: 0, imageCount: 0, genericLanding: true },
+}), false);
+// Missing or non-numeric response status must not be read as "answered".
+assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
+  request: { sourceHost: 'xhslink.com', finalHost: 'xhslink.com', pageType: 'unexpected-host' },
+  extraction: { bodyCharacterCount: 0, imageCount: 0 },
+}), false);
+assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
+  request: { sourceHost: 'xhslink.com', finalHost: 'xhslink.com', pageType: 'unknown', responseStatus: 'not-a-number' },
   extraction: { bodyCharacterCount: 0, imageCount: 0 },
 }), false);
 

@@ -55,7 +55,7 @@ const FAILURE_DETAILS = Object.freeze({
   DOUYIN_BROWSER_COOLDOWN: ['抖音浏览器处理处于冷却状态。', '请等待冷却结束后再试，避免连续重复提交；这不等于未登录。'],
   DOUYIN_NO_MEDIA: ['未获得与这条抖音内容匹配的媒体。', '请确认原内容仍可打开；若可以，保留任务编号排查提取路径，不要仅因此重装转写组件。'],
   XIAOHONGSHU_CONTENT_UNAVAILABLE: ['未取得这条小红书内容。', '请确认原内容仍可打开；可正常打开时保留任务编号排查提取路径。'],
-  XIAOHONGSHU_LINK_UNAVAILABLE: ['小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期。', '请在小红书 App 中重新打开该笔记，点“分享 → 复制链接”后再同步；重试原链接不会成功。'],
+  XIAOHONGSHU_LINK_UNAVAILABLE: ['小红书链接已失效或笔记不可见，原笔记可能已删除、设为私密或链接已过期。', '请在小红书 App 中重新打开该笔记，点“分享 → 复制链接”后再同步；重试原链接不会成功。'],
   XIAOHONGSHU_SHARE_TOKEN_MISSING: ['这条小红书链接缺少分享令牌，通常是直接复制了网页地址栏里的链接。', '请在小红书里打开笔记，点“分享 → 复制链接”后重新同步；从地址栏复制的链接无法匿名读取。'],
   XIAOHONGSHU_REDNOTE_REDIRECT: ['小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版小红书。', '请关闭代理或 VPN 后重试；若人在海外，请在插件设置中开启「云端兜底」，由云端节点解析这条链接。'],
   XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ['小红书短链接跳转到了其他网站，已停止访问。', '请回到小红书 App 重新“分享 → 复制链接”；这不是本地组件问题，无需重装组件。'],

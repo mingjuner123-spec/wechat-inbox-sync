@@ -122,6 +122,11 @@ async function run() {
     assert.equal(mixed.metadata.transcriptionStatus, 'failed');
     assert.match(mixed.metadata.transcriptionError, /download failed/);
   }
+  p.runConfiguredTranscription = async () => { throw quality.createEmptyNoSpeechTranscriptionError(); };
+  const silentSaved = await p.buildTranscriptRecordFromMedia(record, media);
+  assert.equal(silentSaved.metadata.transcriptionStatus, 'no_speech');
+  assert.equal(silentSaved.metadata.conversionStatus, 'no_speech');
+  assert.equal(silentSaved.metadata.noSpeechEvidence, 'empty-transcript-after-success');
   p.runConfiguredTranscription = async () => { throw new Error('本地转写命令没有返回文本'); };
   const empty = await p.buildTranscriptRecordFromMedia(record, media);
   assert.equal(empty.metadata.transcriptionStatus, 'failed');
