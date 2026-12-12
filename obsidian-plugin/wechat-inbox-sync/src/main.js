@@ -110,6 +110,7 @@ const {
 } = require('./date-utils');
 const {
   assertUsableTranscription,
+  createEmptyNoSpeechTranscriptionError,
   createNoSpeechTranscriptionError,
   isRecognizedNoSpeechMetadata,
   createTranscriptionQualityError,
@@ -415,7 +416,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.56';
+const PLUGIN_RUNTIME_VERSION = '1.4.57';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -3347,6 +3348,28 @@ function isExpiredXiaohongshuLinkDiagnostic(diagnostic = {}) {
     && (Number(extraction.imageCount) || 0) <= 0;
 }
 
+function isXiaohongshuShortLinkHost(host) {
+  return /(^|\.)xhslink\.(com|cn)$/i.test(String(host || ''));
+}
+
+// A share short link that never leaves xhslink (or lands on the generic home
+// page) carries no note: the link expired or the note is gone. Retrying it or
+// handing it to a cloud node cannot succeed.
+function isDeadXiaohongshuShortLinkDiagnostic(diagnostic = {}) {
+  const source = diagnostic && typeof diagnostic === 'object' ? diagnostic : {};
+  const request = source.request && typeof source.request === 'object' ? source.request : {};
+  const extraction = source.extraction && typeof source.extraction === 'object' ? source.extraction : {};
+  if (!isXiaohongshuShortLinkHost(request.sourceHost)) return false;
+  if (isXiaohongshuShortLinkHost(request.finalHost)) return true;
+  return extraction.genericLanding === true
+    || String(request.pageType || '') === 'xiaohongshu-generic-landing';
+}
+
+function isXiaohongshuLinkLevelVerdict(diagnostic = {}) {
+  return isExpiredXiaohongshuLinkDiagnostic(diagnostic)
+    || isDeadXiaohongshuShortLinkDiagnostic(diagnostic);
+}
+
 function describeXiaohongshuContentFailure(diagnostic = {}) {
   const source = diagnostic && typeof diagnostic === 'object' ? diagnostic : {};
   const request = source.request && typeof source.request === 'object' ? source.request : {};
@@ -5157,6 +5180,36 @@ function isXiaohongshuShortLinkUrl(url) {
   return isHostnameWithinDomain(hostname, 'xhslink.com')
     || isHostnameWithinDomain(hostname, 'xhslink.cn');
 }
+
+function hasXiaohongshuShareToken(url) {
+  try {
+    const parsed = new URL(String(url || '').trim());
+    return Boolean(String(parsed.searchParams.get('xsec_token') || parsed.searchParams.get('xsecToken') || '').trim());
+  } catch (error) {
+    return false;
+  }
+}
+
+// A note URL copied from the browser address bar usually lost its xsec_token:
+// Xiaohongshu's security server answers anonymous requests to those URLs with
+// a /404/sec_* page, while the same note opens normally from a real share link
+// ("分享 → 复制链接") that carries the token. Short links are fine because the
+// token is embedded in the short code and recovered on redirect.
+function isXiaohongshuNoteUrlMissingShareToken(url) {
+  const value = String(url || '').trim();
+  if (!isXiaohongshuUrl(value) || isXiaohongshuShortLinkUrl(value)) return false;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch (error) {
+    return false;
+  }
+  if (!isHostnameWithinDomain(parsed.hostname, 'xiaohongshu.com')) return false;
+  if (!/^\/(?:explore|discovery\/item)\/[0-9a-f]{24}\/?$/i.test(parsed.pathname)) return false;
+  return !hasXiaohongshuShareToken(value);
+}
+
+const XIAOHONGSHU_SHARE_TOKEN_MISSING_MESSAGE = '这条小红书链接缺少分享令牌，通常是直接复制了网页地址栏里的链接。请在小红书里打开笔记，点“分享 → 复制链接”后重新同步。';
 
 function isTrustedXiaohongshuCookieUrl(url) {
   try {
@@ -25927,6 +25980,11 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (!cleanedTranscription) {
           const rejectedRawQuality = createTranscriptionQualityError(rawTranscription, '本地转写');
           if (rejectedRawQuality) throw rejectedRawQuality;
+          // The command exited cleanly but produced no text. A video with no
+          // spoken words lands here, so it is "no speech", not a failed run:
+          // save the note with the no-speech marker instead of retrying it in
+          // the cloud fallback lane.
+          throw createEmptyNoSpeechTranscriptionError();
         }
         return assertUsableTranscription(
           cleanedTranscription,
@@ -29867,6 +29925,25 @@ class WechatObsidianInboxPlugin extends Plugin {
           }
           throw externalRedirectError;
         }
+        if (isXiaohongshuNoteUrlMissingShareToken(url)) {
+          // Without the share token the public surface only answers with a
+          // security/404 page. A logged-in isolated session can still render
+          // the note; otherwise fail with the real reason instead of spending
+          // a cloud fallback job that would hit the same wall.
+          let loggedIn = false;
+          try {
+            loggedIn = await checkXiaohongshuLoginStatus();
+          } catch (_error) {
+            loggedIn = false;
+          }
+          if (!loggedIn) {
+            const tokenError = new Error(XIAOHONGSHU_SHARE_TOKEN_MISSING_MESSAGE);
+            tokenError.code = 'XIAOHONGSHU_SHARE_TOKEN_MISSING';
+            tokenError.retryable = false;
+            tokenError.linkLevel = true;
+            throw tokenError;
+          }
+        }
         const headers = getSocialRequestHeaders(resolvedUrl);
         let renderedXiaohongshuPage = null;
         let renderedXiaohongshuUrl = '';
@@ -31918,6 +31995,9 @@ class WechatObsidianInboxPlugin extends Plugin {
         updateCommentResult({ status: isAbortError(error) ? 'aborted' : 'not_attempted', reason: 'content_failed', errorCode: getXiaohongshuCommentErrorCode(error) });
       }
       if (isAbortError(error)) throw error;
+      // A missing share token is a link-level verdict: the public surface and
+      // the cloud nodes would both be rejected, so no fallback is submitted.
+      if (error && error.code === 'XIAOHONGSHU_SHARE_TOKEN_MISSING') throw error;
       // A platform rate limit is a network-side refusal, not a dead link, so the
       // record is still recoverable from a different network. Hand it to the
       // cloud nodes first; only the records that stay local keep the batch-stop
@@ -31988,6 +32068,22 @@ class WechatObsidianInboxPlugin extends Plugin {
         });
         if (xiaohongshuBrowserDiagnostic) {
           failureDiagnostic.browser = redactSensitiveObject(xiaohongshuBrowserDiagnostic);
+        }
+        const tokenMissing = isXiaohongshuNoteUrlMissingShareToken(url);
+        if (tokenMissing || isXiaohongshuLinkLevelVerdict(failureDiagnostic)) {
+          // Link-level verdict: neither the local client nor a cloud node can
+          // recover a tokenless, expired or dead link. Report it as-is instead
+          // of spending a fallback job that would fail the same way.
+          const linkError = createRetryableXiaohongshuContentError(failureDiagnostic);
+          linkError.retryable = false;
+          if (tokenMissing) {
+            linkError.code = 'XIAOHONGSHU_SHARE_TOKEN_MISSING';
+            linkError.message = XIAOHONGSHU_SHARE_TOKEN_MISSING_MESSAGE;
+          } else {
+            linkError.code = 'XIAOHONGSHU_LINK_UNAVAILABLE';
+            linkError.message = describeXiaohongshuContentFailure(failureDiagnostic);
+          }
+          throw linkError;
         }
         const cloudFallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
           url,
@@ -34466,6 +34562,8 @@ WechatObsidianInboxPlugin.__test = {
   getDurablyResolvedFailureRecordIds,
   buildDouyinFallbackMarkdown,
   buildXiaohongshuFallbackMarkdown,
+  isXiaohongshuNoteUrlMissingShareToken,
+  isDeadXiaohongshuShortLinkDiagnostic,
   buildWechatChannelsUnavailableMarkdown,
   buildWechatChannelsSourceMarkdown,
   categorizeSyncFailure,

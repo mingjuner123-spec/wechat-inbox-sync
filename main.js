@@ -1061,7 +1061,8 @@ var require_transcription_quality_utils = __commonJS({
     var RECOGNIZED_NO_SPEECH_EVIDENCE = /* @__PURE__ */ new Set([
       "cloud-confirmed-no-speech",
       "non-speech-markers",
-      "full-decode-and-vad-no-speech-segments"
+      "full-decode-and-vad-no-speech-segments",
+      "empty-transcript-after-success"
     ]);
     function createNoSpeechTranscriptionError2(text) {
       if (!hasOnlySoundAnnotations(text)) return null;
@@ -1071,6 +1072,13 @@ var require_transcription_quality_utils = __commonJS({
       });
     }
     __name(createNoSpeechTranscriptionError2, "createNoSpeechTranscriptionError");
+    function createEmptyNoSpeechTranscriptionError2() {
+      return Object.assign(new Error(NO_SPEECH_MESSAGE), {
+        code: "TRANSCRIPTION_NO_SPEECH",
+        noSpeechEvidence: "empty-transcript-after-success"
+      });
+    }
+    __name(createEmptyNoSpeechTranscriptionError2, "createEmptyNoSpeechTranscriptionError");
     function isRecognizedNoSpeechMetadata2(metadata = {}) {
       return metadata.transcriptionStatus === "no_speech" && metadata.conversionStatus === "no_speech" && RECOGNIZED_NO_SPEECH_EVIDENCE.has(metadata.noSpeechEvidence) && !String(metadata.transcription || "").trim() && !metadata.transcriptionError && !metadata.conversionError;
     }
@@ -1166,6 +1174,7 @@ var require_transcription_quality_utils = __commonJS({
       NO_SPEECH_MESSAGE,
       NO_SPEECH_SAVED_MESSAGE,
       createNoSpeechTranscriptionError: createNoSpeechTranscriptionError2,
+      createEmptyNoSpeechTranscriptionError: createEmptyNoSpeechTranscriptionError2,
       isRecognizedNoSpeechMetadata: isRecognizedNoSpeechMetadata2,
       assertUsableTranscription: assertUsableTranscription2,
       createTranscriptionQualityError: createTranscriptionQualityError2,
@@ -3666,6 +3675,7 @@ var require_failure_reason_utils = __commonJS({
       DOUYIN_NO_MEDIA: ["未获得与这条抖音内容匹配的媒体。", "请确认原内容仍可打开；若可以，保留任务编号排查提取路径，不要仅因此重装转写组件。"],
       XIAOHONGSHU_CONTENT_UNAVAILABLE: ["未取得这条小红书内容。", "请确认原内容仍可打开；可正常打开时保留任务编号排查提取路径。"],
       XIAOHONGSHU_LINK_UNAVAILABLE: ["小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期。", "请在小红书 App 中重新打开该笔记，点“分享 → 复制链接”后再同步；重试原链接不会成功。"],
+      XIAOHONGSHU_SHARE_TOKEN_MISSING: ["这条小红书链接缺少分享令牌，通常是直接复制了网页地址栏里的链接。", "请在小红书里打开笔记，点“分享 → 复制链接”后重新同步；从地址栏复制的链接无法匿名读取。"],
       XIAOHONGSHU_REDNOTE_REDIRECT: ["小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版小红书。", "请关闭代理或 VPN 后重试；若人在海外，请在插件设置中开启「云端兜底」，由云端节点解析这条链接。"],
       XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: ["小红书短链接跳转到了其他网站，已停止访问。", "请回到小红书 App 重新“分享 → 复制链接”；这不是本地组件问题，无需重装组件。"],
       WECHAT_ARTICLE_BODY_MISSING: ["未取得公众号文章正文。", "请确认原文可打开，并在插件中检查公众号访问验证；仍失败时保留任务编号。"],
@@ -3764,13 +3774,13 @@ var require_failure_reason_utils = __commonJS({
       return { reason: detail[0], nextStep: detail[1], reasonCode: `detail_${codeOf(code).toLowerCase()}`, evidenceSufficiency: "observed" };
     }
     __name(failureGuidance, "failureGuidance");
-    var LINK_LEVEL_CODES = /* @__PURE__ */ new Set(["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT", "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED"]);
+    var LINK_LEVEL_CODES = /* @__PURE__ */ new Set(["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT", "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED", "XIAOHONGSHU_SHARE_TOKEN_MISSING"]);
     function failureMessage2(error) {
       const code = selectFailureDetail2(error);
       const guidance = failureGuidance(code);
       const gateMessage = error && typeof error.cloudFallbackGateMessage === "string" ? error.cloudFallbackGateMessage : "";
       const hideComponentGate = LINK_LEVEL_CODES.has(codeOf(code)) && /^待安装组件/.test(String(gateMessage || "").trim());
-      const tail = ["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT"].includes(codeOf(code)) || hideComponentGate ? guidance && guidance.nextStep : gateMessage || guidance && guidance.nextStep;
+      const tail = ["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT", "XIAOHONGSHU_SHARE_TOKEN_MISSING"].includes(codeOf(code)) || hideComponentGate ? guidance && guidance.nextStep : gateMessage || guidance && guidance.nextStep;
       return guidance ? `${guidance.reason}${tail || ""}` : "";
     }
     __name(failureMessage2, "failureMessage");
@@ -20497,6 +20507,7 @@ var require_sync_lifecycle_utils = __commonJS({
       // ready") even though the link itself was the problem.
       XIAOHONGSHU_REDNOTE_REDIRECT: "小红书短链接跳转到了国际版 RedNote（rednote.com），当前只支持中国大陆版；请关闭代理或 VPN 后重试。",
       XIAOHONGSHU_LINK_UNAVAILABLE: "小红书短链接打开后只到了小红书首页，原笔记可能已删除、设为私密或链接已过期；请在小红书 App 中重新复制链接。",
+      XIAOHONGSHU_SHARE_TOKEN_MISSING: "这条小红书链接缺少分享令牌，通常是直接复制了网页地址栏里的链接；请在小红书里点“分享 → 复制链接”后重新同步。",
       XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED: "小红书短链接跳转到了其他网站，已停止访问；请回到小红书 App 重新复制链接。",
       UNSUPPORTED_PLATFORM: "暂不支持此平台",
       NETWORK_FAILED: "网络连接失败，请稍后重新同步",
@@ -20522,7 +20533,8 @@ var require_sync_lifecycle_utils = __commonJS({
     var XIAOHONGSHU_LINK_VERDICT_CODES = /* @__PURE__ */ new Set([
       "XIAOHONGSHU_REDNOTE_REDIRECT",
       "XIAOHONGSHU_LINK_UNAVAILABLE",
-      "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED"
+      "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED",
+      "XIAOHONGSHU_SHARE_TOKEN_MISSING"
     ]);
     function categorizeSyncFailure2(error) {
       const code = String(error && error.code || "").trim().toUpperCase();
@@ -25447,6 +25459,7 @@ var {
 } = require_date_utils();
 var {
   assertUsableTranscription,
+  createEmptyNoSpeechTranscriptionError,
   createNoSpeechTranscriptionError,
   isRecognizedNoSpeechMetadata,
   createTranscriptionQualityError,
@@ -25737,7 +25750,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.56";
+var PLUGIN_RUNTIME_VERSION = "1.4.57";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -28090,6 +28103,23 @@ function isExpiredXiaohongshuLinkDiagnostic(diagnostic = {}) {
   return (Number(extraction.bodyCharacterCount) || 0) <= 0 && (Number(extraction.imageCount) || 0) <= 0;
 }
 __name(isExpiredXiaohongshuLinkDiagnostic, "isExpiredXiaohongshuLinkDiagnostic");
+function isXiaohongshuShortLinkHost(host) {
+  return /(^|\.)xhslink\.(com|cn)$/i.test(String(host || ""));
+}
+__name(isXiaohongshuShortLinkHost, "isXiaohongshuShortLinkHost");
+function isDeadXiaohongshuShortLinkDiagnostic(diagnostic = {}) {
+  const source = diagnostic && typeof diagnostic === "object" ? diagnostic : {};
+  const request = source.request && typeof source.request === "object" ? source.request : {};
+  const extraction = source.extraction && typeof source.extraction === "object" ? source.extraction : {};
+  if (!isXiaohongshuShortLinkHost(request.sourceHost)) return false;
+  if (isXiaohongshuShortLinkHost(request.finalHost)) return true;
+  return extraction.genericLanding === true || String(request.pageType || "") === "xiaohongshu-generic-landing";
+}
+__name(isDeadXiaohongshuShortLinkDiagnostic, "isDeadXiaohongshuShortLinkDiagnostic");
+function isXiaohongshuLinkLevelVerdict(diagnostic = {}) {
+  return isExpiredXiaohongshuLinkDiagnostic(diagnostic) || isDeadXiaohongshuShortLinkDiagnostic(diagnostic);
+}
+__name(isXiaohongshuLinkLevelVerdict, "isXiaohongshuLinkLevelVerdict");
 function describeXiaohongshuContentFailure(diagnostic = {}) {
   const source = diagnostic && typeof diagnostic === "object" ? diagnostic : {};
   const request = source.request && typeof source.request === "object" ? source.request : {};
@@ -29646,6 +29676,30 @@ function isXiaohongshuShortLinkUrl(url) {
   return isHostnameWithinDomain(hostname, "xhslink.com") || isHostnameWithinDomain(hostname, "xhslink.cn");
 }
 __name(isXiaohongshuShortLinkUrl, "isXiaohongshuShortLinkUrl");
+function hasXiaohongshuShareToken(url) {
+  try {
+    const parsed = new URL(String(url || "").trim());
+    return Boolean(String(parsed.searchParams.get("xsec_token") || parsed.searchParams.get("xsecToken") || "").trim());
+  } catch (error) {
+    return false;
+  }
+}
+__name(hasXiaohongshuShareToken, "hasXiaohongshuShareToken");
+function isXiaohongshuNoteUrlMissingShareToken(url) {
+  const value = String(url || "").trim();
+  if (!isXiaohongshuUrl(value) || isXiaohongshuShortLinkUrl(value)) return false;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch (error) {
+    return false;
+  }
+  if (!isHostnameWithinDomain(parsed.hostname, "xiaohongshu.com")) return false;
+  if (!/^\/(?:explore|discovery\/item)\/[0-9a-f]{24}\/?$/i.test(parsed.pathname)) return false;
+  return !hasXiaohongshuShareToken(value);
+}
+__name(isXiaohongshuNoteUrlMissingShareToken, "isXiaohongshuNoteUrlMissingShareToken");
+var XIAOHONGSHU_SHARE_TOKEN_MISSING_MESSAGE = "这条小红书链接缺少分享令牌，通常是直接复制了网页地址栏里的链接。请在小红书里打开笔记，点“分享 → 复制链接”后重新同步。";
 function isTrustedXiaohongshuCookieUrl(url) {
   try {
     const parsed = new URL(String(url || "").trim());
@@ -48475,6 +48529,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         if (!cleanedTranscription) {
           const rejectedRawQuality = createTranscriptionQualityError(rawTranscription, "本地转写");
           if (rejectedRawQuality) throw rejectedRawQuality;
+          throw createEmptyNoSpeechTranscriptionError();
         }
         return assertUsableTranscription(
           cleanedTranscription,
@@ -52111,6 +52166,21 @@ ${finalized.markdown}
           }
           throw externalRedirectError;
         }
+        if (isXiaohongshuNoteUrlMissingShareToken(url)) {
+          let loggedIn = false;
+          try {
+            loggedIn = await checkXiaohongshuLoginStatus();
+          } catch (_error) {
+            loggedIn = false;
+          }
+          if (!loggedIn) {
+            const tokenError = new Error(XIAOHONGSHU_SHARE_TOKEN_MISSING_MESSAGE);
+            tokenError.code = "XIAOHONGSHU_SHARE_TOKEN_MISSING";
+            tokenError.retryable = false;
+            tokenError.linkLevel = true;
+            throw tokenError;
+          }
+        }
         const headers = getSocialRequestHeaders(resolvedUrl);
         let renderedXiaohongshuPage = null;
         let renderedXiaohongshuUrl = "";
@@ -53926,6 +53996,7 @@ ${finalized.markdown}
         updateCommentResult({ status: isAbortError(error) ? "aborted" : "not_attempted", reason: "content_failed", errorCode: getXiaohongshuCommentErrorCode(error) });
       }
       if (isAbortError(error)) throw error;
+      if (error && error.code === "XIAOHONGSHU_SHARE_TOKEN_MISSING") throw error;
       if (isXiaohongshuRateLimitError(error)) {
         const rateLimitedFallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
           url,
@@ -53983,6 +54054,19 @@ ${finalized.markdown}
         });
         if (xiaohongshuBrowserDiagnostic) {
           failureDiagnostic.browser = redactSensitiveObject(xiaohongshuBrowserDiagnostic);
+        }
+        const tokenMissing = isXiaohongshuNoteUrlMissingShareToken(url);
+        if (tokenMissing || isXiaohongshuLinkLevelVerdict(failureDiagnostic)) {
+          const linkError = createRetryableXiaohongshuContentError(failureDiagnostic);
+          linkError.retryable = false;
+          if (tokenMissing) {
+            linkError.code = "XIAOHONGSHU_SHARE_TOKEN_MISSING";
+            linkError.message = XIAOHONGSHU_SHARE_TOKEN_MISSING_MESSAGE;
+          } else {
+            linkError.code = "XIAOHONGSHU_LINK_UNAVAILABLE";
+            linkError.message = describeXiaohongshuContentFailure(failureDiagnostic);
+          }
+          throw linkError;
         }
         const cloudFallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
           url,
@@ -56090,6 +56174,8 @@ WechatObsidianInboxPlugin.__test = {
   getDurablyResolvedFailureRecordIds,
   buildDouyinFallbackMarkdown,
   buildXiaohongshuFallbackMarkdown,
+  isXiaohongshuNoteUrlMissingShareToken,
+  isDeadXiaohongshuShortLinkDiagnostic,
   buildWechatChannelsUnavailableMarkdown,
   buildWechatChannelsSourceMarkdown,
   categorizeSyncFailure,

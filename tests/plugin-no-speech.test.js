@@ -65,7 +65,10 @@ async function run() {
   try {
     await assert.rejects(local.runLocalTranscription(media.mediaUrl), { code: 'TRANSCRIPTION_NO_SPEECH' });
     raw = '';
-    await assert.rejects(local.runLocalTranscription(media.mediaUrl), e => e.code !== 'TRANSCRIPTION_NO_SPEECH' && /没有返回文本/.test(e.message));
+    await assert.rejects(
+      local.runLocalTranscription(media.mediaUrl),
+      e => e.code === 'TRANSCRIPTION_NO_SPEECH' && e.noSpeechEvidence === 'empty-transcript-after-success',
+    );
     raw = '(音樂)\n(音樂)'; nativeError = Object.assign(new Error('native crash'), { code: 1 });
     await assert.rejects(local.runLocalTranscription(media.mediaUrl), e => e.code !== 'TRANSCRIPTION_NO_SPEECH' && /native crash/.test(e.message));
   } finally { childProcess.exec = exec; }
