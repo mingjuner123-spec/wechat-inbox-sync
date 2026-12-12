@@ -23,7 +23,7 @@ assert.equal(queue(redirect).errorCode, redirect.code);
 assert.match(failureMessage(redirect), /其他网站/);
 assert.doesNotMatch(failureMessage(redirect), /未取得这条/);
 const deadLink = { code: 'XIAOHONGSHU_LINK_UNAVAILABLE' };
-assert.match(failureMessage(deadLink), /只到了小红书首页/);
+assert.match(failureMessage(deadLink), /链接已失效或笔记不可见/);
 assert.match(failureMessage(deadLink), /重新打开该笔记/);
 assert.doesNotMatch(failureMessage(deadLink), /安装|组件/);
 const componentGate = { code: 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED',
@@ -34,7 +34,7 @@ const genericLanding = { code: 'XIAOHONGSHU_CONTENT_UNAVAILABLE',
   diagnostic: { request: { sourceHost: 'xhslink.com', genericLanding: true, pageType: 'xiaohongshu-generic-landing' } },
   cloudFallbackGateMessage: '待安装组件：云端兜底只在本地转写组件已安装并实际尝试失败后使用。' };
 assert.equal(selectFailureDetail(genericLanding), 'XIAOHONGSHU_LINK_UNAVAILABLE', 'a homepage landing is reported as a link failure');
-assert.match(failureMessage(genericLanding), /只到了小红书首页/);
+assert.match(failureMessage(genericLanding), /链接已失效或笔记不可见/);
 assert.doesNotMatch(failureMessage(genericLanding), /待安装组件/, 'component setup is not shown for a dead share link');
 const rednote = { code: 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED',
   diagnostic: { request: { sourceHost: 'xhslink.com', finalHost: 'www.rednote.com', redirected: true, pageType: 'unexpected-host' } },

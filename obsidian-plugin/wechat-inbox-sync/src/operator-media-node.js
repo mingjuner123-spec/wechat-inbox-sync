@@ -494,7 +494,7 @@ function createSingleOperatorMediaNode({
         operatorNode: true,
       }); } catch (error) {
         if (error && ((error.code === 'TRANSCRIPTION_NO_SPEECH'
-          && ['full-decode-and-vad-no-speech-segments', 'non-speech-markers'].includes(error.noSpeechEvidence))
+          && ['full-decode-and-vad-no-speech-segments', 'non-speech-markers', 'empty-transcript-after-success'].includes(error.noSpeechEvidence))
           || (error.code === 'LOCAL_ASR_NO_SPEECH' && error.noSpeech === true && error.retryable === false))) {
           stopHeartbeat();
           return await complete(job, { phase: 'media', backend: 'local_whisper_cpp', outcome: 'no_speech' });

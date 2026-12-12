@@ -416,7 +416,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.57';
+const PLUGIN_RUNTIME_VERSION = '1.4.58';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -3363,12 +3363,16 @@ function isDeadXiaohongshuShortLinkDiagnostic(diagnostic = {}) {
   const request = source.request && typeof source.request === 'object' ? source.request : {};
   const extraction = source.extraction && typeof source.extraction === 'object' ? source.extraction : {};
   if (!isXiaohongshuShortLinkHost(request.sourceHost)) return false;
+  // A login/app-only shell is not a dead link: the note may exist, and another
+  // network or the cloud worker can still open it.
+  if (request.loginLanding === true) return false;
   // A request that never completed proves nothing about the link: the URL was
   // simply not resolved, so keep it retryable instead of declaring it dead.
   // The response status is the signal that the short link actually answered;
   // a later browser/render error must not turn a transport failure into a
   // terminal verdict.
-  if (Number(request.responseStatus) <= 0) return false;
+  const responseStatus = Number(request.responseStatus);
+  if (!Number.isFinite(responseStatus) || responseStatus <= 0) return false;
   if (isXiaohongshuShortLinkHost(request.finalHost)) return true;
   return extraction.genericLanding === true
     || String(request.pageType || '') === 'xiaohongshu-generic-landing';
@@ -27874,6 +27878,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           lastError = candidateError;
           if (candidateError.code === 'TRANSCRIPTION_NO_SPEECH'
             && (candidateError.noSpeechEvidence === 'non-speech-markers'
+              || candidateError.noSpeechEvidence === 'empty-transcript-after-success'
               || (platform === '视频号'
                 && candidateError.noSpeechEvidence === 'full-decode-and-vad-no-speech-segments'))) {
             noSpeechCount += 1;
@@ -28842,7 +28847,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         let result;
         try { result = await this.runOperatorLocalTranscription(tempPath, { signal }); }
         catch (error) {
-          if (error.code === 'TRANSCRIPTION_NO_SPEECH' && ['non-speech-markers', 'full-decode-and-vad-no-speech-segments'].includes(error.noSpeechEvidence)) result = { status: 'no_speech' };
+          if (error.code === 'TRANSCRIPTION_NO_SPEECH' && ['non-speech-markers', 'full-decode-and-vad-no-speech-segments', 'empty-transcript-after-success'].includes(error.noSpeechEvidence)) result = { status: 'no_speech' };
           else throw error;
         }
         const text = String(typeof result === 'string' ? result : result?.transcription || '').trim();
@@ -32037,23 +32042,19 @@ class WechatObsidianInboxPlugin extends Plugin {
         // The extraction layer already built a diagnostic for its own failure;
         // prefer it over rebuilding from outer-scope values that may not have
         // been reached yet.
+        // Without a diagnostic from the extraction layer there is no page
+        // evidence to judge; keep the failure retryable instead of rebuilding
+        // one whose empty extraction looks like a generic landing.
         const verdictDiagnostic = (error && error.diagnostic && typeof error.diagnostic === 'object' && error.diagnostic.request)
           ? error.diagnostic
-          : buildXiaohongshuFailureDiagnostic({
-            manifestVersion: this.manifest && this.manifest.version,
-            sourceUrl: url,
-            resolvedUrl: xiaohongshuResolvedUrl || url,
-            responseStatus: xiaohongshuResponseStatus,
-            requestError: error,
-            redirectDiagnostic: xiaohongshuRedirectDiagnostic,
-          });
-        if (xiaohongshuBrowserDiagnostic) {
+          : null;
+        if (verdictDiagnostic && xiaohongshuBrowserDiagnostic) {
           verdictDiagnostic.browser = redactSensitiveObject(xiaohongshuBrowserDiagnostic);
         }
         // A tokenless link that the logged-in session did open is not a token
         // problem: only the pre-fetch check (no login at all) reports that
         // reason, so a downstream failure is not relabelled here.
-        if (isXiaohongshuLinkLevelVerdict(verdictDiagnostic)) {
+        if (verdictDiagnostic && isXiaohongshuLinkLevelVerdict(verdictDiagnostic)) {
           const linkError = createRetryableXiaohongshuContentError(verdictDiagnostic);
           linkError.retryable = false;
           linkError.code = 'XIAOHONGSHU_LINK_UNAVAILABLE';
