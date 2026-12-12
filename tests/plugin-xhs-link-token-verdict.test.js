@@ -37,13 +37,22 @@ assert.equal(h.isXiaohongshuNoteUrlMissingShareToken('https://www.douyin.com/vid
 // A share short link that never leaves xhslink, or lands on the generic home
 // page, is a dead link: no extraction and no cloud fallback can recover it.
 assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
-  request: { sourceHost: 'xhslink.com', finalHost: 'xhslink.com', pageType: 'unknown' },
+  request: { sourceHost: 'xhslink.com', finalHost: 'xhslink.com', pageType: 'unknown', responseStatus: 200 },
   extraction: { bodyCharacterCount: 0, imageCount: 0 },
 }), true);
 assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
   request: { sourceHost: 'xhslink.com', finalHost: 'www.xiaohongshu.com', pageType: 'xiaohongshu-generic-landing' },
   extraction: { bodyCharacterCount: 0, imageCount: 0, genericLanding: true },
 }), true);
+// A transport failure is not a dead link: the short link was never resolved.
+assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
+  request: { sourceHost: 'xhslink.com', finalHost: 'xhslink.com', pageType: 'transport-failed', responseStatus: 0, requestFailed: true },
+  extraction: { bodyCharacterCount: 0, imageCount: 0 },
+}), false);
+assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
+  request: { sourceHost: 'xhslink.com', finalHost: 'xhslink.com', pageType: 'unknown', responseStatus: 0, browserTimedOut: true },
+  extraction: { bodyCharacterCount: 0, imageCount: 0 },
+}), false);
 assert.equal(h.isDeadXiaohongshuShortLinkDiagnostic({
   request: { sourceHost: 'xhslink.com', finalHost: 'www.xiaohongshu.com', pageType: 'xiaohongshu-note' },
   extraction: { bodyCharacterCount: 120, imageCount: 3, genericLanding: false },

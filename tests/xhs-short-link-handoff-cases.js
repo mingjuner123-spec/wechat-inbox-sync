@@ -13,6 +13,7 @@ const recent = '2026-11-16T01:00:00Z';
 const old = '2026-11-14T01:00:00Z';
 const cutoff = '2026-11-15T19:00:00Z';
 const unavailable = 'XIAOHONGSHU_CONTENT_UNAVAILABLE';
+const linkUnavailable = 'XIAOHONGSHU_LINK_UNAVAILABLE';
 const queued = 'CLOUD_FALLBACK_QUEUED';
 const uncertain = 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
 function networkFailure() {
@@ -134,7 +135,7 @@ async function runCase(item) {
   const recentRecord = Date.parse(record.createdAt) >= Date.parse(cutoff);
   const handoff = item.redirect === 'external' ? mode !== 'old' : mode === 'after' && recentRecord && !item.page && !item.status && !item.cancel;
   const submissions = Number(handoff && !item.deny);
-  const expected = item.cancel ? 'AbortError' : submissions ? (item.uncertain ? uncertain : queued) : unavailable;
+  const expected = item.cancel ? 'AbortError' : submissions ? (item.uncertain ? uncertain : queued) : (item.page ? linkUnavailable : unavailable);
   assert.equal(calls.posts.length, submissions);
   for (const post of calls.posts) {
     assert.equal(post.route, '/transcriptions/fallback/jobs');
@@ -147,7 +148,7 @@ async function runCase(item) {
     assert.equal(post.binding, binding);
   }
   assert.deepEqual({ outcome, gates: calls.gates, submissions: calls.submissions.length, writes: calls.writes },
-    { outcome: expected, gates: Number(handoff), submissions, writes: 0 });
+    { outcome: expected, gates: Number(handoff), submissions, writes: 0 }, item.name);
 }
 
 const cases = [

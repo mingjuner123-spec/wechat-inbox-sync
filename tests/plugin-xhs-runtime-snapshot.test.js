@@ -7,7 +7,7 @@ const { EventEmitter } = require('node:events');
 const { getXiaohongshuRuntimeSnapshotExpression: expression } = require('../obsidian-plugin/wechat-inbox-sync/src/xiaohongshu-runtime-snapshot');
 const id = 'abcdef0123456789abcdef01';
 const otherId = '111111112222222233333333';
-const url = `https://www.xiaohongshu.com/explore/${id}`;
+const url = `https://www.xiaohongshu.com/explore/${id}?xsec_token=fixture-token`;
 const media = 'https://sns-video-v6.xhscdn.com/stream/synthetic-target.mp4';
 const note = (extra = {}) => ({ noteId: id, title: '目标视频', desc: '这是真正目标笔记的正文', ...extra });
 const state = value => ({ note: { noteDetailMap: { [id]: { note: value } } }, user: { token: 'DO_NOT_EXPORT_ACCOUNT' }, feed: [{ noteId: otherId, videoUrl: 'https://example.com/recommend.mp4' }] });

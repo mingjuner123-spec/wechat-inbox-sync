@@ -3344,6 +3344,9 @@ function isExpiredXiaohongshuLinkDiagnostic(diagnostic = {}) {
   const pageType = String(request.pageType || '');
   const unavailable = extraction.unavailablePage === true || pageType === 'xiaohongshu-unavailable';
   if (!unavailable) return false;
+  // A 404 from the note surface is terminal even though the error page carries
+  // a short "page is gone" notice, so the body count is not zero there.
+  if (Number(request.responseStatus) === 404) return true;
   return (Number(extraction.bodyCharacterCount) || 0) <= 0
     && (Number(extraction.imageCount) || 0) <= 0;
 }
@@ -3360,6 +3363,12 @@ function isDeadXiaohongshuShortLinkDiagnostic(diagnostic = {}) {
   const request = source.request && typeof source.request === 'object' ? source.request : {};
   const extraction = source.extraction && typeof source.extraction === 'object' ? source.extraction : {};
   if (!isXiaohongshuShortLinkHost(request.sourceHost)) return false;
+  // A request that never completed proves nothing about the link: the URL was
+  // simply not resolved, so keep it retryable instead of declaring it dead.
+  // The response status is the signal that the short link actually answered;
+  // a later browser/render error must not turn a transport failure into a
+  // terminal verdict.
+  if (Number(request.responseStatus) <= 0) return false;
   if (isXiaohongshuShortLinkHost(request.finalHost)) return true;
   return extraction.genericLanding === true
     || String(request.pageType || '') === 'xiaohongshu-generic-landing';
@@ -32021,6 +32030,38 @@ class WechatObsidianInboxPlugin extends Plugin {
       // and a resolver outage are final: report the code itself instead of
       // saving a generic failed record that the history page cannot explain.
       if (error && error.channelsTerminal) throw error;
+      // Link-level verdicts (tokenless share links, dead short links) must be
+      // decided before the retryable path submits a cloud fallback job; a
+      // worker on another network cannot recover either kind of link.
+      if (isXiaohongshuUrl(url)) {
+        // The extraction layer already built a diagnostic for its own failure;
+        // prefer it over rebuilding from outer-scope values that may not have
+        // been reached yet.
+        const verdictDiagnostic = (error && error.diagnostic && typeof error.diagnostic === 'object' && error.diagnostic.request)
+          ? error.diagnostic
+          : buildXiaohongshuFailureDiagnostic({
+            manifestVersion: this.manifest && this.manifest.version,
+            sourceUrl: url,
+            resolvedUrl: xiaohongshuResolvedUrl || url,
+            responseStatus: xiaohongshuResponseStatus,
+            requestError: error,
+            redirectDiagnostic: xiaohongshuRedirectDiagnostic,
+          });
+        if (xiaohongshuBrowserDiagnostic) {
+          verdictDiagnostic.browser = redactSensitiveObject(xiaohongshuBrowserDiagnostic);
+        }
+        // A tokenless link that the logged-in session did open is not a token
+        // problem: only the pre-fetch check (no login at all) reports that
+        // reason, so a downstream failure is not relabelled here.
+        if (isXiaohongshuLinkLevelVerdict(verdictDiagnostic)) {
+          const linkError = createRetryableXiaohongshuContentError(verdictDiagnostic);
+          linkError.retryable = false;
+          linkError.code = 'XIAOHONGSHU_LINK_UNAVAILABLE';
+          linkError.message = describeXiaohongshuContentFailure(verdictDiagnostic);
+          throw linkError;
+        }
+      }
+
       // retryable-error exit. Only the original approved URL is sent; the
       // rejected redirect is never fetched locally or submitted to a worker.
       if (isXiaohongshuUrl(url) && isRetryableXiaohongshuContentError(error)) {
@@ -32069,22 +32110,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (xiaohongshuBrowserDiagnostic) {
           failureDiagnostic.browser = redactSensitiveObject(xiaohongshuBrowserDiagnostic);
         }
-        const tokenMissing = isXiaohongshuNoteUrlMissingShareToken(url);
-        if (tokenMissing || isXiaohongshuLinkLevelVerdict(failureDiagnostic)) {
-          // Link-level verdict: neither the local client nor a cloud node can
-          // recover a tokenless, expired or dead link. Report it as-is instead
-          // of spending a fallback job that would fail the same way.
-          const linkError = createRetryableXiaohongshuContentError(failureDiagnostic);
-          linkError.retryable = false;
-          if (tokenMissing) {
-            linkError.code = 'XIAOHONGSHU_SHARE_TOKEN_MISSING';
-            linkError.message = XIAOHONGSHU_SHARE_TOKEN_MISSING_MESSAGE;
-          } else {
-            linkError.code = 'XIAOHONGSHU_LINK_UNAVAILABLE';
-            linkError.message = describeXiaohongshuContentFailure(failureDiagnostic);
-          }
-          throw linkError;
-        }
+        // Link-level verdicts were already decided before the retryable path.
         const cloudFallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
           url,
           binding,

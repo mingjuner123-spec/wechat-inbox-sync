@@ -28100,6 +28100,7 @@ function isExpiredXiaohongshuLinkDiagnostic(diagnostic = {}) {
   const pageType = String(request.pageType || "");
   const unavailable = extraction.unavailablePage === true || pageType === "xiaohongshu-unavailable";
   if (!unavailable) return false;
+  if (Number(request.responseStatus) === 404) return true;
   return (Number(extraction.bodyCharacterCount) || 0) <= 0 && (Number(extraction.imageCount) || 0) <= 0;
 }
 __name(isExpiredXiaohongshuLinkDiagnostic, "isExpiredXiaohongshuLinkDiagnostic");
@@ -28112,6 +28113,7 @@ function isDeadXiaohongshuShortLinkDiagnostic(diagnostic = {}) {
   const request = source.request && typeof source.request === "object" ? source.request : {};
   const extraction = source.extraction && typeof source.extraction === "object" ? source.extraction : {};
   if (!isXiaohongshuShortLinkHost(request.sourceHost)) return false;
+  if (Number(request.responseStatus) <= 0) return false;
   if (isXiaohongshuShortLinkHost(request.finalHost)) return true;
   return extraction.genericLanding === true || String(request.pageType || "") === "xiaohongshu-generic-landing";
 }
@@ -54012,6 +54014,26 @@ ${finalized.markdown}
       if (error && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error.code)) throw error;
       if (error && error.code === "DOUYIN_NOTE_TRANSCRIPTION_UNSUPPORTED") throw error;
       if (error && error.channelsTerminal) throw error;
+      if (isXiaohongshuUrl(url)) {
+        const verdictDiagnostic = error && error.diagnostic && typeof error.diagnostic === "object" && error.diagnostic.request ? error.diagnostic : buildXiaohongshuFailureDiagnostic({
+          manifestVersion: this.manifest && this.manifest.version,
+          sourceUrl: url,
+          resolvedUrl: xiaohongshuResolvedUrl || url,
+          responseStatus: xiaohongshuResponseStatus,
+          requestError: error,
+          redirectDiagnostic: xiaohongshuRedirectDiagnostic
+        });
+        if (xiaohongshuBrowserDiagnostic) {
+          verdictDiagnostic.browser = redactSensitiveObject(xiaohongshuBrowserDiagnostic);
+        }
+        if (isXiaohongshuLinkLevelVerdict(verdictDiagnostic)) {
+          const linkError = createRetryableXiaohongshuContentError(verdictDiagnostic);
+          linkError.retryable = false;
+          linkError.code = "XIAOHONGSHU_LINK_UNAVAILABLE";
+          linkError.message = describeXiaohongshuContentFailure(verdictDiagnostic);
+          throw linkError;
+        }
+      }
       if (isXiaohongshuUrl(url) && isRetryableXiaohongshuContentError(error)) {
         if (options.operatorNode !== true && error.code !== "XIAOHONGSHU_REDNOTE_REDIRECT") {
           const fallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
@@ -54054,19 +54076,6 @@ ${finalized.markdown}
         });
         if (xiaohongshuBrowserDiagnostic) {
           failureDiagnostic.browser = redactSensitiveObject(xiaohongshuBrowserDiagnostic);
-        }
-        const tokenMissing = isXiaohongshuNoteUrlMissingShareToken(url);
-        if (tokenMissing || isXiaohongshuLinkLevelVerdict(failureDiagnostic)) {
-          const linkError = createRetryableXiaohongshuContentError(failureDiagnostic);
-          linkError.retryable = false;
-          if (tokenMissing) {
-            linkError.code = "XIAOHONGSHU_SHARE_TOKEN_MISSING";
-            linkError.message = XIAOHONGSHU_SHARE_TOKEN_MISSING_MESSAGE;
-          } else {
-            linkError.code = "XIAOHONGSHU_LINK_UNAVAILABLE";
-            linkError.message = describeXiaohongshuContentFailure(failureDiagnostic);
-          }
-          throw linkError;
         }
         const cloudFallback = await this.maybeSubmitXiaohongshuCloudFallback(record, {
           url,
