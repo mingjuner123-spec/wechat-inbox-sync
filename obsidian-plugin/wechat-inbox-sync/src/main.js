@@ -1,4 +1,5 @@
 const xVideoDownload = require('./x-video-download');
+const { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require('./article-transport-diagnostic');
 const { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require('./cloud-cost-poll-policy');
 const { articleFailureKind, recoverMediaUpload } = require('./operator-recovery');
 const { runOperatorDoubaoTask, parseOperatorDoubaoState } = require('./operator-doubao-task');
@@ -24255,7 +24256,6 @@ class WechatObsidianInboxPlugin extends Plugin {
    * captcha, never as a generic failure.
    */
   async acquireOperatorWechatArticleContent(sourceUrl, { signal = null } = {}) {
-    const { captureArticleTransportFailure } = require('./article-transport-diagnostic');
     const articleTransportDiagnostic = {};
     const pageUrl = String(sourceUrl || '').trim();
     if (!/^https:\/\/mp\.weixin\.qq\.com\//i.test(pageUrl)) {
@@ -24347,7 +24347,6 @@ class WechatObsidianInboxPlugin extends Plugin {
       throw error;
     }
     throwIfAborted(signal);
-    const { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require('./article-transport-diagnostic');
     const transport = {};
     let rendered = null;
     try {
