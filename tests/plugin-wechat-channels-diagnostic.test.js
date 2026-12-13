@@ -56,7 +56,13 @@ async function run(){
   const ok=await p.hydrateWebpageMarkdown(record(),'','','',null);assert.equal(calls,1,'stale placeholder must not bypass a fresh attempt');assert.equal(ok.metadata.transcriptionStatus,'success');assert.ok(!ok.metadata.conversionError);cases++;
   calls=0;const untrusted=await p.buildTranscriptRecordFromMedia(record(),{url,platform:'视频号',mediaUrl:media(1).data.mediaUrl});assert.equal(untrusted.metadata.transcriptionStatus,'failed');assert.equal(calls,0,'only explicit prepared candidates bypass filename heuristics');cases++;
   p=make();p.requestJson=async()=>{throw Object.assign(new Error('prepare timed out https://host.test/?token=secret'),{code:'MEDIA_RESOLVE_TIMEOUT',status:504,requestId:'trace-fixture'});};p.runConfiguredTranscription=async()=>{throw Error('must not transcribe');};
-  const resolved=await p.hydrateWechatChannelsTranscript(record(),url);let outcome=life.getSyncLifecycleOutcomeError(resolved);assert.equal(outcome.code,'EXTRACTION_FAILED');assert.equal(outcome.diagnostic.failure.status,504);assert.equal(outcome.diagnostic.failure.code,'MEDIA_RESOLVE_TIMEOUT');assert.equal(outcome.diagnostic.failure.stage,'prepare');assert.ok(!JSON.stringify(outcome.diagnostic).includes('secret'));const evidence=outcome.diagnostic;cases++;
+  let outcome;
+  await assert.rejects(p.hydrateWechatChannelsTranscript(record(), url), error => {
+    outcome = error;
+    return error.code === 'CHANNELS_SERVICE_UNAVAILABLE';
+  });
+  assert.deepEqual(Object.keys(outcome.diagnostic.failure).sort(), ['code','stage','status']);
+  assert.equal(outcome.diagnostic.failure.status,504);assert.equal(outcome.diagnostic.failure.code,'MEDIA_RESOLVE_TIMEOUT');assert.equal(outcome.diagnostic.failure.stage,'prepare');assert.ok(!JSON.stringify(outcome.diagnostic).includes('secret'));const evidence=outcome.diagnostic;cases++;
   p=make();p.requestJson=async()=>media(1);p.runConfiguredTranscription=async()=>{throw Object.assign(new Error('native engine failed'),{exitCode:1,channelsStage:'transcribe'});};
   const failed=await p.hydrateWechatChannelsTranscript(record(),url);outcome=life.getSyncLifecycleOutcomeError(failed);assert.equal(outcome.code,'TRANSCRIPTION_FAILED');assert.equal(life.categorizeSyncFailure(outcome),'TRANSCRIPTION_FAILED');assert.ok(!outcome.message.includes('不支持'));assert.equal(outcome.diagnostic.failure.exitCode,1);assert.ok(!failed.metadata.conversionError);cases++;
   assert.equal(life.categorizeSyncFailure({code:'TRANSCRIPTION_FAILED',message:'旧暂不支持此平台'}),'TRANSCRIPTION_FAILED');assert.equal(life.categorizeSyncFailure({code:'UNSUPPORTED_PLATFORM',message:'unsupported'}),'UNSUPPORTED_PLATFORM');cases++;

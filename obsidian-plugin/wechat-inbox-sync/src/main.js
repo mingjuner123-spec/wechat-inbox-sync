@@ -1,4 +1,5 @@
 const xVideoDownload = require('./x-video-download');
+const { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require('./article-transport-diagnostic');
 const { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require('./cloud-cost-poll-policy');
 const { articleFailureKind, recoverMediaUpload } = require('./operator-recovery');
 const { runOperatorDoubaoTask, parseOperatorDoubaoState } = require('./operator-doubao-task');
@@ -416,7 +417,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.58';
+const PLUGIN_RUNTIME_VERSION = '1.4.59';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -24255,7 +24256,6 @@ class WechatObsidianInboxPlugin extends Plugin {
    * captcha, never as a generic failure.
    */
   async acquireOperatorWechatArticleContent(sourceUrl, { signal = null } = {}) {
-    const { captureArticleTransportFailure } = require('./article-transport-diagnostic');
     const articleTransportDiagnostic = {};
     const pageUrl = String(sourceUrl || '').trim();
     if (!/^https:\/\/mp\.weixin\.qq\.com\//i.test(pageUrl)) {
@@ -24347,11 +24347,13 @@ class WechatObsidianInboxPlugin extends Plugin {
       throw error;
     }
     throwIfAborted(signal);
+    const transport = {};
     let rendered = null;
     try {
       rendered = await renderPlatformArticleWithElectron(pageUrl);
     } catch (error) {
       if (isAbortError(error) || signal && signal.aborted) throw createAbortError();
+      transport.browser = captureArticleTransportFailure(error);
     }
     throwIfAborted(signal);
     const renderedMarkdown = String(rendered && rendered.markdown || '').trim();
@@ -24393,6 +24395,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (!shortLink) html = fallbackHtml;
       } catch (nodeError) {
         if (isAbortError(nodeError) || signal && signal.aborted) throw createAbortError();
+        transport.node = captureArticleTransportFailure(nodeError);
       }
     }
     throwIfAborted(signal);
@@ -24426,6 +24429,9 @@ class WechatObsidianInboxPlugin extends Plugin {
     error.code = rendered && rendered.appWall ? 'OPERATOR_TOUTIAO_APP_WALL'
       : rendered && rendered.needsLogin ? 'OPERATOR_TOUTIAO_LOGIN_REQUIRED'
         : blocked ? 'OPERATOR_TOUTIAO_ACCESS_BLOCKED' : !html ? 'OPERATOR_TOUTIAO_FETCH_FAILED' : 'OPERATOR_TOUTIAO_ARTICLE_EMPTY';
+    // requestUrl is a different transport. Do not attribute its status to the browser or Node.
+    const transportFailure = sanitizeArticleTransportDiagnostic(transport);
+    if (transportFailure) error.articleTransportDiagnostic = transportFailure;
     error.retryable = httpStatus !== 404 && httpStatus !== 410;
     error.diagnostic = sanitizePlatformArticleDiagnostic({
       source: 'platform-article', platform: 'toutiao', stage: 'operator-capture',
@@ -28662,16 +28668,22 @@ class WechatObsidianInboxPlugin extends Plugin {
       );
       const networkHandoffEligible = networkFailure
         && Date.parse(record?.createdAt) >= Date.UTC(2026, 11, 2, 3);
-      // Our feed probe or media service failed before the content was ever
-      // inspected: report the service state, not a content/parsing failure.
-      const serviceUnavailable = (status >= 500 && status <= 599) || networkFailure || feedProbeFailed;
-      if (serviceUnavailable) throw createWechatChannelsServiceUnavailableError();
-      const unavailable = error?.code === 'MEDIA_PREPARE_EMPTY' || (status >= 500 && status <= 599) || networkHandoffEligible;
+      // A worker can obtain direct feed media before it needs the preview resolver.
+      // A failed probe alone cannot override a refusal from the media service.
+      const serverFailure = status >= 500 && status <= 599;
+      const empty = error?.code === 'MEDIA_PREPARE_EMPTY' && !(status >= 400 && status < 500);
+      const unavailable = empty || serverFailure || networkHandoffEligible;
       if (unavailable && this.isNewPreMediaHandoff(record, binding, options)) {
         return this.buildTranscriptRecordFromMedia(record, {
           url, platform: '视频号', source: 'wechat-channels-media-prepare', binding, title,
           signal: options.signal || null, mediaResolutionDiagnostic: trace, noMediaError: status ? '视频号媒体解析服务暂不可用' : networkFailure ? '视频号媒体解析请求失败，未取得媒体地址' : '视频号解析未返回媒体地址',
         });
+      }
+      if (serverFailure || networkFailure || feedProbeFailed) {
+        const unavailableError = createWechatChannelsServiceUnavailableError();
+        const { stage, code, status: failureStatus } = diagnostic.failure;
+        unavailableError.diagnostic = { source: 'wechat-channels', stage, failure: { stage, code, status: failureStatus } };
+        throw unavailableError;
       }
     }
 

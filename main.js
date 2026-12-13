@@ -516,6 +516,73 @@ var require_x_video_download = __commonJS({
   }
 });
 
+// src/article-transport-diagnostic.js
+var require_article_transport_diagnostic = __commonJS({
+  "src/article-transport-diagnostic.js"(exports2, module2) {
+    "use strict";
+    var ARTICLE_TRANSPORT_CODES = /* @__PURE__ */ new Set([
+      "ECONNRESET",
+      "ECONNREFUSED",
+      "ENOTFOUND",
+      "EAI_AGAIN",
+      "ETIMEDOUT",
+      "EPIPE",
+      "ENETUNREACH",
+      "EHOSTUNREACH",
+      "NODE_HTTP_TIMEOUT",
+      "ERR_CONNECTION_RESET",
+      "ERR_CONNECTION_CLOSED",
+      "ERR_CONNECTION_REFUSED",
+      "ERR_TIMED_OUT",
+      "ERR_NAME_NOT_RESOLVED",
+      "ERR_CERT_AUTHORITY_INVALID",
+      "ERR_CERT_DATE_INVALID",
+      "ERR_SSL_PROTOCOL_ERROR",
+      "ERR_HTTP2_PROTOCOL_ERROR",
+      "ERR_ABORTED",
+      "WECHAT_ACCESS_PAUSED",
+      "WECHAT_VERIFICATION_REQUIRED",
+      "BROWSER_UNAVAILABLE",
+      "RESPONSE_TOO_LARGE",
+      "REDIRECT_REJECTED",
+      "TYPE_ERROR",
+      "REFERENCE_ERROR"
+    ]);
+    function sanitizeArticleTransportDiagnostic2(value) {
+      if (!value || typeof value !== "object") return null;
+      const result = {};
+      for (const stage of ["node", "browser"]) {
+        const item = value[stage];
+        if (!item || typeof item !== "object") continue;
+        const out = {};
+        if (ARTICLE_TRANSPORT_CODES.has(item.code)) out.code = item.code;
+        if (Number.isInteger(item.httpStatus) && item.httpStatus >= 100 && item.httpStatus <= 599) out.httpStatus = item.httpStatus;
+        if (Object.keys(out).length) result[stage] = out;
+      }
+      return Object.keys(result).length ? result : null;
+    }
+    __name(sanitizeArticleTransportDiagnostic2, "sanitizeArticleTransportDiagnostic");
+    function captureArticleTransportFailure2(error) {
+      var _a, _b, _c, _d, _e;
+      const message = String((error == null ? void 0 : error.message) || "");
+      let code = ARTICLE_TRANSPORT_CODES.has(error == null ? void 0 : error.code) ? error.code : ARTICLE_TRANSPORT_CODES.has((_a = error == null ? void 0 : error.cause) == null ? void 0 : _a.code) ? error.cause.code : "";
+      if (!code) {
+        const embedded = (_b = /\b(?:net::)?(ERR_[A-Z_]+|ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT)\b/.exec(message)) == null ? void 0 : _b[1];
+        if (ARTICLE_TRANSPORT_CODES.has(embedded)) code = embedded;
+        else if (message === "当前 Obsidian 环境不支持隐藏浏览器渲染") code = "BROWSER_UNAVAILABLE";
+        else if (message === "manifest too large") code = "RESPONSE_TOO_LARGE";
+        else if (message === "invalid manifest redirect") code = "REDIRECT_REJECTED";
+        else if ((error == null ? void 0 : error.name) === "TypeError") code = "TYPE_ERROR";
+        else if ((error == null ? void 0 : error.name) === "ReferenceError") code = "REFERENCE_ERROR";
+      }
+      const httpStatus = Number((error == null ? void 0 : error.status) || (error == null ? void 0 : error.statusCode) || ((_c = error == null ? void 0 : error.response) == null ? void 0 : _c.status) || ((_d = /\b(?:HTTP|status(?: code)?)\s*[:=]?\s*(\d{3})\b/i.exec(message)) == null ? void 0 : _d[1]));
+      return ((_e = sanitizeArticleTransportDiagnostic2({ node: { code, httpStatus } })) == null ? void 0 : _e.node) || {};
+    }
+    __name(captureArticleTransportFailure2, "captureArticleTransportFailure");
+    module2.exports = { sanitizeArticleTransportDiagnostic: sanitizeArticleTransportDiagnostic2, captureArticleTransportFailure: captureArticleTransportFailure2 };
+  }
+});
+
 // src/cloud-cost-poll-policy.js
 var require_cloud_cost_poll_policy = __commonJS({
   "src/cloud-cost-poll-policy.js"(exports2, module2) {
@@ -17312,80 +17379,13 @@ Content-Type: ${String(contentType || "audio/mpeg").replace(/[\r\n]/g, "")}\r
   }
 });
 
-// src/article-transport-diagnostic.js
-var require_article_transport_diagnostic = __commonJS({
-  "src/article-transport-diagnostic.js"(exports2, module2) {
-    "use strict";
-    var ARTICLE_TRANSPORT_CODES = /* @__PURE__ */ new Set([
-      "ECONNRESET",
-      "ECONNREFUSED",
-      "ENOTFOUND",
-      "EAI_AGAIN",
-      "ETIMEDOUT",
-      "EPIPE",
-      "ENETUNREACH",
-      "EHOSTUNREACH",
-      "NODE_HTTP_TIMEOUT",
-      "ERR_CONNECTION_RESET",
-      "ERR_CONNECTION_CLOSED",
-      "ERR_CONNECTION_REFUSED",
-      "ERR_TIMED_OUT",
-      "ERR_NAME_NOT_RESOLVED",
-      "ERR_CERT_AUTHORITY_INVALID",
-      "ERR_CERT_DATE_INVALID",
-      "ERR_SSL_PROTOCOL_ERROR",
-      "ERR_HTTP2_PROTOCOL_ERROR",
-      "ERR_ABORTED",
-      "WECHAT_ACCESS_PAUSED",
-      "WECHAT_VERIFICATION_REQUIRED",
-      "BROWSER_UNAVAILABLE",
-      "RESPONSE_TOO_LARGE",
-      "REDIRECT_REJECTED",
-      "TYPE_ERROR",
-      "REFERENCE_ERROR"
-    ]);
-    function sanitizeArticleTransportDiagnostic(value) {
-      if (!value || typeof value !== "object") return null;
-      const result = {};
-      for (const stage of ["node", "browser"]) {
-        const item = value[stage];
-        if (!item || typeof item !== "object") continue;
-        const out = {};
-        if (ARTICLE_TRANSPORT_CODES.has(item.code)) out.code = item.code;
-        if (Number.isInteger(item.httpStatus) && item.httpStatus >= 100 && item.httpStatus <= 599) out.httpStatus = item.httpStatus;
-        if (Object.keys(out).length) result[stage] = out;
-      }
-      return Object.keys(result).length ? result : null;
-    }
-    __name(sanitizeArticleTransportDiagnostic, "sanitizeArticleTransportDiagnostic");
-    function captureArticleTransportFailure(error) {
-      var _a, _b, _c, _d, _e;
-      const message = String((error == null ? void 0 : error.message) || "");
-      let code = ARTICLE_TRANSPORT_CODES.has(error == null ? void 0 : error.code) ? error.code : ARTICLE_TRANSPORT_CODES.has((_a = error == null ? void 0 : error.cause) == null ? void 0 : _a.code) ? error.cause.code : "";
-      if (!code) {
-        const embedded = (_b = /\b(?:net::)?(ERR_[A-Z_]+|ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT)\b/.exec(message)) == null ? void 0 : _b[1];
-        if (ARTICLE_TRANSPORT_CODES.has(embedded)) code = embedded;
-        else if (message === "当前 Obsidian 环境不支持隐藏浏览器渲染") code = "BROWSER_UNAVAILABLE";
-        else if (message === "manifest too large") code = "RESPONSE_TOO_LARGE";
-        else if (message === "invalid manifest redirect") code = "REDIRECT_REJECTED";
-        else if ((error == null ? void 0 : error.name) === "TypeError") code = "TYPE_ERROR";
-        else if ((error == null ? void 0 : error.name) === "ReferenceError") code = "REFERENCE_ERROR";
-      }
-      const httpStatus = Number((error == null ? void 0 : error.status) || (error == null ? void 0 : error.statusCode) || ((_c = error == null ? void 0 : error.response) == null ? void 0 : _c.status) || ((_d = /\b(?:HTTP|status(?: code)?)\s*[:=]?\s*(\d{3})\b/i.exec(message)) == null ? void 0 : _d[1]));
-      return ((_e = sanitizeArticleTransportDiagnostic({ node: { code, httpStatus } })) == null ? void 0 : _e.node) || {};
-    }
-    __name(captureArticleTransportFailure, "captureArticleTransportFailure");
-    module2.exports = { sanitizeArticleTransportDiagnostic, captureArticleTransportFailure };
-  }
-});
-
 // src/operator-media-node.js
 var require_operator_media_node = __commonJS({
   "src/operator-media-node.js"(exports2, module2) {
     var xArticle2 = require_x_article();
     var { reconcileOperatorDoubaoTasks } = require_operator_doubao_task();
     var bilibiliDiagnostic2 = require_bilibili_diagnostic_utils();
-    var { sanitizeArticleTransportDiagnostic } = require_article_transport_diagnostic();
+    var { sanitizeArticleTransportDiagnostic: sanitizeArticleTransportDiagnostic2 } = require_article_transport_diagnostic();
     var fs2 = require("fs");
     var http2 = require("http");
     var https2 = require("https");
@@ -17467,7 +17467,7 @@ var require_operator_media_node = __commonJS({
         ...totalBytes !== null ? { totalBytes } : {},
         ...elapsedMs !== null ? { elapsedMs } : {},
         ...safeMediaResolutionDiagnostic ? { mediaResolutionDiagnostic: safeMediaResolutionDiagnostic } : {},
-        ...sanitizeArticleTransportDiagnostic(error && error.articleTransportDiagnostic) ? { articleTransportDiagnostic: sanitizeArticleTransportDiagnostic(error.articleTransportDiagnostic) } : {}
+        ...sanitizeArticleTransportDiagnostic2(error && error.articleTransportDiagnostic) ? { articleTransportDiagnostic: sanitizeArticleTransportDiagnostic2(error.articleTransportDiagnostic) } : {}
       };
     }
     __name(redactError, "redactError");
@@ -25346,6 +25346,7 @@ var require_xiaohongshu_operator_redirect = __commonJS({
 
 // src/main.js
 var xVideoDownload = require_x_video_download();
+var { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require_article_transport_diagnostic();
 var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require_cloud_cost_poll_policy();
 var { articleFailureKind, recoverMediaUpload } = require_operator_recovery();
 var { runOperatorDoubaoTask, parseOperatorDoubaoState } = require_operator_doubao_task();
@@ -25750,7 +25751,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.58";
+var PLUGIN_RUNTIME_VERSION = "1.4.59";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -46939,7 +46940,6 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
    * captcha, never as a generic failure.
    */
   async acquireOperatorWechatArticleContent(sourceUrl, { signal = null } = {}) {
-    const { captureArticleTransportFailure } = require_article_transport_diagnostic();
     const articleTransportDiagnostic = {};
     const pageUrl = String(sourceUrl || "").trim();
     if (!/^https:\/\/mp\.weixin\.qq\.com\//i.test(pageUrl)) {
@@ -47023,11 +47023,13 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error2;
     }
     throwIfAborted(signal);
+    const transport = {};
     let rendered = null;
     try {
       rendered = await renderPlatformArticleWithElectron(pageUrl);
     } catch (error2) {
       if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
+      transport.browser = captureArticleTransportFailure(error2);
     }
     throwIfAborted(signal);
     const renderedMarkdown = String(rendered && rendered.markdown || "").trim();
@@ -47063,6 +47065,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         if (!shortLink) html = fallbackHtml;
       } catch (nodeError) {
         if (isAbortError(nodeError) || signal && signal.aborted) throw createAbortError();
+        transport.node = captureArticleTransportFailure(nodeError);
       }
     }
     throwIfAborted(signal);
@@ -47095,6 +47098,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const blocked = Boolean(rendered && rendered.blocked) || httpStatus === 403 || httpStatus === 429;
     const error = new Error(rendered && rendered.appWall ? "今日头条页面要求在 App 打开，云端节点也未取得文章正文" : rendered && rendered.needsLogin ? "今日头条要求登录，云端节点未取得文章正文" : blocked ? "今日头条限制了当前访问，云端节点未取得文章正文" : "运营节点未提取到与目标链接匹配的今日头条正文");
     error.code = rendered && rendered.appWall ? "OPERATOR_TOUTIAO_APP_WALL" : rendered && rendered.needsLogin ? "OPERATOR_TOUTIAO_LOGIN_REQUIRED" : blocked ? "OPERATOR_TOUTIAO_ACCESS_BLOCKED" : !html ? "OPERATOR_TOUTIAO_FETCH_FAILED" : "OPERATOR_TOUTIAO_ARTICLE_EMPTY";
+    const transportFailure = sanitizeArticleTransportDiagnostic(transport);
+    if (transportFailure) error.articleTransportDiagnostic = transportFailure;
     error.retryable = httpStatus !== 404 && httpStatus !== 410;
     error.diagnostic = sanitizePlatformArticleDiagnostic({
       source: "platform-article",
@@ -50964,9 +50969,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       const transport = getTransportErrorDiagnostic(error);
       const networkFailure = !status && (/^(?:NODE_HTTP_TIMEOUT|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE)$/.test(transport.code) || isRequestUrlTransportError(transport.message));
       const networkHandoffEligible = networkFailure && Date.parse(record == null ? void 0 : record.createdAt) >= Date.UTC(2026, 11, 2, 3);
-      const serviceUnavailable = status >= 500 && status <= 599 || networkFailure || feedProbeFailed;
-      if (serviceUnavailable) throw createWechatChannelsServiceUnavailableError();
-      const unavailable = (error == null ? void 0 : error.code) === "MEDIA_PREPARE_EMPTY" || status >= 500 && status <= 599 || networkHandoffEligible;
+      const serverFailure = status >= 500 && status <= 599;
+      const empty = (error == null ? void 0 : error.code) === "MEDIA_PREPARE_EMPTY" && !(status >= 400 && status < 500);
+      const unavailable = empty || serverFailure || networkHandoffEligible;
       if (unavailable && this.isNewPreMediaHandoff(record, binding, options)) {
         return this.buildTranscriptRecordFromMedia(record, {
           url,
@@ -50978,6 +50983,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           mediaResolutionDiagnostic: trace,
           noMediaError: status ? "视频号媒体解析服务暂不可用" : networkFailure ? "视频号媒体解析请求失败，未取得媒体地址" : "视频号解析未返回媒体地址"
         });
+      }
+      if (serverFailure || networkFailure || feedProbeFailed) {
+        const unavailableError = createWechatChannelsServiceUnavailableError();
+        const { stage, code, status: failureStatus } = diagnostic.failure;
+        unavailableError.diagnostic = { source: "wechat-channels", stage, failure: { stage, code, status: failureStatus } };
+        throw unavailableError;
       }
     }
     if (preparedMedia && preparedMedia.kind === "image-text" && Array.isArray(preparedMedia.images) && preparedMedia.images.length > 0) {
