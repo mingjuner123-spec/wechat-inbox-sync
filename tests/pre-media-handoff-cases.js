@@ -159,24 +159,20 @@ function cases() {
   add('podcast','empty','deny',true,failed);
   add('podcast','empty','uncertain',true,uncertain);
   add('podcast','empty','allow',true,queued,oldCreatedAt);
-  // A Channels service failure (5xx, timeout, transport) is reported directly as
-  // CHANNELS_SERVICE_UNAVAILABLE; it must not be handed to cloud fallback,
-  // because that path depends on the same media service.
+  // Eligible workers can fetch direct feed media before using the preview resolver.
   const service = 'CHANNELS_SERVICE_UNAVAILABLE';
   add('channels','503-recovered','allow',true,queued);
   add('channels','503-recovered','deny',true,failed);
   for (const status of ['500','503','503-text']) {
     for (const decision of ['allow','deny','uncertain']) {
-      list.push({ platform:'channels', response:status, decision, outcome:service,
-        createdAt:newCreatedAt, gates:0, submits:0, checkSignal:true });
+      add('channels', status, decision, true, decision === 'allow' ? queued : decision === 'deny' ? failed : uncertain, newCreatedAt);
     }
   }
   list.push({ platform:'channels', response:'500', decision:'allow', outcome:service,
     createdAt:oldCreatedAt, gates:0, submits:0, checkSignal:true });
   for (const response of ['transport','node-timeout']) {
     for (const decision of ['allow','deny','uncertain']) {
-      list.push({ platform:'channels', response, decision, outcome:service,
-        createdAt:'2026-12-03T00:00:00Z', gates:0, submits:0, checkSignal:true });
+      add('channels', response, decision, true, decision === 'allow' ? queued : decision === 'deny' ? failed : uncertain, '2026-12-03T00:00:00Z');
     }
     list.push({ platform:'channels', response, decision:'allow', outcome:service,
       createdAt:oldCreatedAt, gates:0, submits:0, checkSignal:true });

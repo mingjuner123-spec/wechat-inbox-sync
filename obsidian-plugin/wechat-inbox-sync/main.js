@@ -47023,11 +47023,14 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error2;
     }
     throwIfAborted(signal);
+    const { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require_article_transport_diagnostic();
+    const transport = {};
     let rendered = null;
     try {
       rendered = await renderPlatformArticleWithElectron(pageUrl);
     } catch (error2) {
       if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
+      transport.browser = captureArticleTransportFailure(error2);
     }
     throwIfAborted(signal);
     const renderedMarkdown = String(rendered && rendered.markdown || "").trim();
@@ -47063,6 +47066,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         if (!shortLink) html = fallbackHtml;
       } catch (nodeError) {
         if (isAbortError(nodeError) || signal && signal.aborted) throw createAbortError();
+        transport.node = captureArticleTransportFailure(nodeError);
       }
     }
     throwIfAborted(signal);
@@ -47095,6 +47099,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const blocked = Boolean(rendered && rendered.blocked) || httpStatus === 403 || httpStatus === 429;
     const error = new Error(rendered && rendered.appWall ? "今日头条页面要求在 App 打开，云端节点也未取得文章正文" : rendered && rendered.needsLogin ? "今日头条要求登录，云端节点未取得文章正文" : blocked ? "今日头条限制了当前访问，云端节点未取得文章正文" : "运营节点未提取到与目标链接匹配的今日头条正文");
     error.code = rendered && rendered.appWall ? "OPERATOR_TOUTIAO_APP_WALL" : rendered && rendered.needsLogin ? "OPERATOR_TOUTIAO_LOGIN_REQUIRED" : blocked ? "OPERATOR_TOUTIAO_ACCESS_BLOCKED" : !html ? "OPERATOR_TOUTIAO_FETCH_FAILED" : "OPERATOR_TOUTIAO_ARTICLE_EMPTY";
+    const transportFailure = sanitizeArticleTransportDiagnostic(transport);
+    if (transportFailure) error.articleTransportDiagnostic = transportFailure;
     error.retryable = httpStatus !== 404 && httpStatus !== 410;
     error.diagnostic = sanitizePlatformArticleDiagnostic({
       source: "platform-article",
@@ -50964,9 +50970,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       const transport = getTransportErrorDiagnostic(error);
       const networkFailure = !status && (/^(?:NODE_HTTP_TIMEOUT|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE)$/.test(transport.code) || isRequestUrlTransportError(transport.message));
       const networkHandoffEligible = networkFailure && Date.parse(record == null ? void 0 : record.createdAt) >= Date.UTC(2026, 11, 2, 3);
-      const serviceUnavailable = status >= 500 && status <= 599 || networkFailure || feedProbeFailed;
-      if (serviceUnavailable) throw createWechatChannelsServiceUnavailableError();
-      const unavailable = (error == null ? void 0 : error.code) === "MEDIA_PREPARE_EMPTY" || status >= 500 && status <= 599 || networkHandoffEligible;
+      const serverFailure = status >= 500 && status <= 599;
+      const empty = (error == null ? void 0 : error.code) === "MEDIA_PREPARE_EMPTY" && !(status >= 400 && status < 500);
+      const unavailable = empty || serverFailure || networkHandoffEligible;
       if (unavailable && this.isNewPreMediaHandoff(record, binding, options)) {
         return this.buildTranscriptRecordFromMedia(record, {
           url,
@@ -50979,6 +50985,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           noMediaError: status ? "视频号媒体解析服务暂不可用" : networkFailure ? "视频号媒体解析请求失败，未取得媒体地址" : "视频号解析未返回媒体地址"
         });
       }
+      if (serverFailure || networkFailure || feedProbeFailed) throw createWechatChannelsServiceUnavailableError();
     }
     if (preparedMedia && preparedMedia.kind === "image-text" && Array.isArray(preparedMedia.images) && preparedMedia.images.length > 0) {
       return await this.buildWechatChannelsImageTextRecord(record, url, preparedMedia, title, options);

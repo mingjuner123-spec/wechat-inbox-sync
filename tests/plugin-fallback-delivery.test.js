@@ -365,5 +365,21 @@ async function test(name, run) { await run(); count++; console.log(`PASS ${name}
     const node=require('../obsidian-plugin/wechat-inbox-sync/src/operator-media-node');
     assert.deepEqual(node.redactError(failure).articleTransportDiagnostic,failure.articleTransportDiagnostic);
   });
+  await test('Toutiao preserves sanitized node and browser errors through the worker envelope', async () => {
+    const p = plugin();
+    const url = 'https://www.toutiao.com/article/7490000000000000000/';
+    const { redactError } = require('../obsidian-plugin/wechat-inbox-sync/src/operator-media-node');
+    p.downloadWebpageHtmlViaNode = async () => { throw Object.assign(Error('private'), {code: 'ECONNRESET'}); };
+    await assert.rejects(p.acquireOperatorToutiaoArticleContent(url), error => {
+      assert.equal(error.code, 'OPERATOR_TOUTIAO_FETCH_FAILED');
+      const safe = redactError(error);
+      assert.deepEqual(safe.articleTransportDiagnostic, { browser:{code:'BROWSER_UNAVAILABLE'}, node:{code:'ECONNRESET'} });
+      assert.ok(!JSON.stringify(safe).includes('private'));
+      return true;
+    });
+    const abort = new AbortController();
+    abort.abort();
+    await assert.rejects(p.acquireOperatorToutiaoArticleContent(url, {signal:abort.signal}), {name:'AbortError'});
+  });
   console.log(`plugin fallback delivery: ${count} behavioral cases passed`);
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
