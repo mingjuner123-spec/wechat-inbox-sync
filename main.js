@@ -50985,7 +50985,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           noMediaError: status ? "视频号媒体解析服务暂不可用" : networkFailure ? "视频号媒体解析请求失败，未取得媒体地址" : "视频号解析未返回媒体地址"
         });
       }
-      if (serverFailure || networkFailure || feedProbeFailed) throw createWechatChannelsServiceUnavailableError();
+      if (serverFailure || networkFailure || feedProbeFailed) {
+        const unavailableError = createWechatChannelsServiceUnavailableError();
+        const { stage, code, status: failureStatus } = diagnostic.failure;
+        unavailableError.diagnostic = { source: "wechat-channels", stage, failure: { stage, code, status: failureStatus } };
+        throw unavailableError;
+      }
     }
     if (preparedMedia && preparedMedia.kind === "image-text" && Array.isArray(preparedMedia.images) && preparedMedia.images.length > 0) {
       return await this.buildWechatChannelsImageTextRecord(record, url, preparedMedia, title, options);
