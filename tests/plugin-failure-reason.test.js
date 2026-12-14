@@ -118,3 +118,28 @@ const unsafePdf=technicalBuilder.buildFailureTechnicalReport({error:{code:'EXTRA
 assert.equal(JSON.parse(unsafePdf.text).failure.diagnostic,undefined);
 assert.ok(!unsafePdf.text.includes('PRIVATE-PDF-TEXT'));
 console.log('PDF cause pipeline and privacy PASS');
+
+{
+  const { classifyFailureReason, redactError } = require('../obsidian-plugin/wechat-inbox-sync/src/operator-media-node');
+  const terminal = (code, status = 'failed') => ({
+    code: 'CLOUD_FALLBACK_FAILED', diagnostic: { cloudFallback: { code, status, stage: 'acquiring' } },
+  });
+  const timeout = terminal('LOCAL_ASR_TIMEOUT');
+  const expected = '云端节点识别语音超时，未能完成转写。请保留任务编号反馈，无需重装本地转写组件。';
+  assert.equal(failureMessage(timeout), expected);
+  assert.equal(classifyFailureReason({ code: 'LOCAL_ASR_TIMEOUT', message: 'network' }), 'transcription');
+  assert.equal(redactError({ code: 'LOCAL_ASR_TIMEOUT' }).code, 'LOCAL_ASR_TIMEOUT');
+  assert.equal(classifyFailureReason({ code: 'ETIMEDOUT' }), 'network');
+  assert.equal(classifyFailureReason({ code: 'ECONNRESET' }), 'network');
+  assert.equal(classifyFailureReason({ code: 'WORKER_OPERATION_TIMEOUT' }), 'worker-timeout');
+  assert.equal(selectFailureDetail(timeout), 'CLOUD_FALLBACK_FAILED');
+  assert.equal(queue(timeout).errorCode, 'CLOUD_FALLBACK_FAILED');
+  for (const status of ['succeeded', 'no_speech', 'cancelled', 'queued', 'not_submitted'])
+    assert.notEqual(failureMessage(terminal('LOCAL_ASR_TIMEOUT', status)), expected);
+  for (const code of ['ETIMEDOUT', 'LOCAL_ASR_TIMEOUT_EXTRA', 'OPERATOR_NODE_FAILED', '', undefined])
+    assert.notEqual(failureMessage(terminal(code)), expected);
+  for (const code of ['SYNC_FAILED', 'PRO_REQUIRED', 'CLOUD_FALLBACK_CANCELLED', 'CLOUD_FALLBACK_NO_SPEECH'])
+    assert.notEqual(failureMessage({ ...timeout, code }), expected);
+  assert.doesNotMatch(failureMessage({ code:'LOCAL_ASR_TIMEOUT' }), /云端节点/);
+  assert.match(failureMessage(terminal('CLOUD_MEDIA_UPLOAD_TIMEOUT')), /上传|发送媒体/);
+}

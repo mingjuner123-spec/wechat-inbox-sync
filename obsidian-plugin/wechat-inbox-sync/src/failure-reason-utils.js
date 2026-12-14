@@ -142,6 +142,12 @@ function failureGuidance(code) {
 }
 const LINK_LEVEL_CODES = new Set(['XIAOHONGSHU_LINK_UNAVAILABLE', 'XIAOHONGSHU_REDNOTE_REDIRECT', 'XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED', 'XIAOHONGSHU_SHARE_TOKEN_MISSING']);
 function failureMessage(error) {
+  // Use the original terminal job error for display only. Keep the diagnostic wire contract unchanged.
+  const fallback = error?.diagnostic?.cloudFallback;
+  if (error?.code === 'CLOUD_FALLBACK_FAILED' && fallback?.status === 'failed'
+    && fallback.code === 'LOCAL_ASR_TIMEOUT') {
+    return '云端节点识别语音超时，未能完成转写。请保留任务编号反馈，无需重装本地转写组件。';
+  }
   const code = selectFailureDetail(error);
   const guidance = failureGuidance(code);
   const gateMessage = error && typeof error.cloudFallbackGateMessage === 'string' ? error.cloudFallbackGateMessage : '';

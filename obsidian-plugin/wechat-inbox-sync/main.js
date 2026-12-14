@@ -3843,6 +3843,11 @@ var require_failure_reason_utils = __commonJS({
     __name(failureGuidance, "failureGuidance");
     var LINK_LEVEL_CODES = /* @__PURE__ */ new Set(["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT", "XIAOHONGSHU_EXTERNAL_REDIRECT_BLOCKED", "XIAOHONGSHU_SHARE_TOKEN_MISSING"]);
     function failureMessage2(error) {
+      var _a;
+      const fallback = (_a = error == null ? void 0 : error.diagnostic) == null ? void 0 : _a.cloudFallback;
+      if ((error == null ? void 0 : error.code) === "CLOUD_FALLBACK_FAILED" && (fallback == null ? void 0 : fallback.status) === "failed" && fallback.code === "LOCAL_ASR_TIMEOUT") {
+        return "云端节点识别语音超时，未能完成转写。请保留任务编号反馈，无需重装本地转写组件。";
+      }
       const code = selectFailureDetail2(error);
       const guidance = failureGuidance(code);
       const gateMessage = error && typeof error.cloudFallbackGateMessage === "string" ? error.cloudFallbackGateMessage : "";
@@ -17487,6 +17492,7 @@ var require_operator_media_node = __commonJS({
       [/ASR|WHISPER|TRANSCRIB/i, "transcription"]
     ];
     function classifyFailureReason(error) {
+      if ((error == null ? void 0 : error.code) === "LOCAL_ASR_TIMEOUT") return "transcription";
       const text = `${String(error && error.code || "")} ${String(error && error.name || "")} ${String(error && error.message || "")}`;
       const match = FAILURE_REASON_PATTERNS.find(([pattern]) => pattern.test(text));
       return match ? match[1] : "unknown";
