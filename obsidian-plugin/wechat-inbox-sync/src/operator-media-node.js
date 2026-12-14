@@ -129,6 +129,8 @@ const FAILURE_REASON_PATTERNS = [
 ];
 
 function classifyFailureReason(error) {
+  // The worker deadline identifies recognition, not the transport.
+  if (error?.code === 'LOCAL_ASR_TIMEOUT') return 'transcription';
   const text = `${String(error && error.code || '')} ${String(error && error.name || '')} ${String(error && error.message || '')}`;
   const match = FAILURE_REASON_PATTERNS.find(([pattern]) => pattern.test(text));
   return match ? match[1] : 'unknown';
