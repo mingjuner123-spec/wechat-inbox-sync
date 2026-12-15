@@ -290,6 +290,112 @@ var __commonJS = (cb, mod) => function __require() {
   }
 };
 
+// src/image-ocr.js
+var require_image_ocr = __commonJS({
+  "src/image-ocr.js"(exports2, module2) {
+    "use strict";
+    var crypto2 = require("crypto");
+    var fs2 = require("fs");
+    var os2 = require("os");
+    var path2 = require("path");
+    var MAX_IMAGES = 30;
+    var MAX_REMOTE_BYTES = 5 * 1024 * 1024;
+    var MAX_LOCAL_BYTES = 20 * 1024 * 1024;
+    function enabled(settings) {
+      return (settings == null ? void 0 : settings.xiaohongshuImageOcrEnabled) === true && settings.xiaohongshuImageOcrConsentVersion === 1;
+    }
+    __name(enabled, "enabled");
+    function imageFormat(bytes) {
+      if (bytes.length < 12) return "";
+      const header = bytes.toString("latin1", 0, 12);
+      if (header.startsWith("PNG\r\n\n")) return "png";
+      if (header.startsWith("ÿØÿ")) return "jpg";
+      if (/^GIF8[79]a/.test(header)) return "gif";
+      if (header.startsWith("RIFF") && header.endsWith("WEBP")) return "webp";
+      if (header.startsWith("BM")) return "bmp";
+      if (/^ftyp(?:heic|heix|hevc|hevx|mif1|avif)$/.test(header.slice(4))) return "heif";
+      return "";
+    }
+    __name(imageFormat, "imageFormat");
+    function renderText(results, multiple) {
+      const sections = [];
+      let previous = [];
+      for (const item of results) {
+        if (item.status !== "ok" || !item.text) continue;
+        const lines = item.text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        let overlap = Math.min(previous.length, lines.length, 8);
+        while (overlap && !previous.slice(-overlap).every((line, i) => line === lines[i])) overlap--;
+        previous = lines;
+        const text = lines.slice(overlap).map((line) => line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/([\\[\]!\x60*_~|])/g, "\\$1").replace(/^([#>+\-=])/g, "\\$1")).join("  \n");
+        if (text) sections.push(multiple ? "### 第 " + item.index + " 张\n\n" + text : text);
+      }
+      return sections.length ? "## 图片文字\n\n" + sections.join("\n\n") : "";
+    }
+    __name(renderText, "renderText");
+    async function recognizePictures(plugin, pictures, signal) {
+      if (!(pictures == null ? void 0 : pictures.length) || !enabled(plugin.settings) || (signal == null ? void 0 : signal.aborted)) return "";
+      let dir;
+      try {
+        if (!await plugin.hasProFeatureAccess()) return "";
+        await plugin.ensureLocalComponentReadyForUse("图片 OCR", {
+          reason: "first-use",
+          requireAsr: false,
+          requireOcr: true
+        });
+        if (!enabled(plugin.settings) || (signal == null ? void 0 : signal.aborted)) return "";
+        dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), "wechat-inbox-pictures-"));
+        const entries = [], seen = /* @__PURE__ */ new Set();
+        const deadline = Date.now() + 9e4;
+        for (const [position, picture] of pictures.slice(0, MAX_IMAGES).entries()) {
+          if ((signal == null ? void 0 : signal.aborted) || !enabled(plugin.settings)) return "";
+          try {
+            const { platform, url, allowUrl } = picture;
+            if (platform !== "upload" && !(allowUrl == null ? void 0 : allowUrl(url))) continue;
+            let bytes = picture.buffer;
+            if (!bytes && !picture.attempted && allowUrl) {
+              picture.attempted = true;
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) continue;
+              bytes = Buffer.from(await plugin.downloadArrayBuffer(url, {}, {
+                signal,
+                maxBytes: MAX_REMOTE_BYTES,
+                totalTimeoutMs: Math.min(12e3, remaining),
+                allowRedirect: allowUrl
+              }));
+            }
+            if (!bytes || bytes.length > (platform === "upload" ? MAX_LOCAL_BYTES : MAX_REMOTE_BYTES)) continue;
+            const ext = imageFormat(bytes);
+            if (!ext) continue;
+            const hash = crypto2.createHash("sha256").update(bytes).digest("hex");
+            if (seen.has(hash)) continue;
+            const index = position + 1, id = "image-" + index;
+            const imagePath = path2.join(dir, id + "." + ext);
+            fs2.writeFileSync(imagePath, bytes);
+            seen.add(hash);
+            entries.push({ id, index, imagePath });
+          } catch (_) {
+          }
+        }
+        if (!entries.length || (signal == null ? void 0 : signal.aborted) || !enabled(plugin.settings)) return "";
+        const results = await plugin.runLocalImageOcrBatch(entries);
+        if (!enabled(plugin.settings) || (signal == null ? void 0 : signal.aborted) || results.length !== entries.length || !results.every((item, i) => item.id === entries[i].id && item.index === entries[i].index)) return "";
+        return renderText(results, pictures.length > 1);
+      } catch (_) {
+        return "";
+      } finally {
+        if (dir) {
+          try {
+            fs2.rmSync(dir, { recursive: true, force: true });
+          } catch (_) {
+          }
+        }
+      }
+    }
+    __name(recognizePictures, "recognizePictures");
+    module2.exports = { enabled, recognizePictures, MAX_REMOTE_BYTES, MAX_LOCAL_BYTES };
+  }
+});
+
 // src/operator-zhihu-deadline.js
 var require_operator_zhihu_deadline = __commonJS({
   "src/operator-zhihu-deadline.js"(exports2, module2) {
@@ -21552,7 +21658,7 @@ var require_note_output_plan_utils = __commonJS({
         return buildFrontmatter(lines);
       }
       __name(buildRecordFrontmatter2, "buildRecordFrontmatter");
-      function buildMarkdownForRecord2({ record, title, syncedAt, propertyFields = defaultNotePropertyFields }) {
+      function buildMarkdownForRecord2({ record, title, syncedAt, propertyFields = defaultNotePropertyFields, imageText = "" }) {
         const type = String(record.type || "").toLowerCase();
         const metadata = record.metadata || {};
         const audioFileName = metadata.audioFileName || `${title}.mp3`;
@@ -21567,6 +21673,7 @@ var require_note_output_plan_utils = __commonJS({
           body = [pageTitle, "", "## 正文快照", "", snapshot || fallback, ""].join("\n");
         } else if (type === "webpage") {
           body = helpers.buildWebpageMarkdownBody(record, title);
+          if (imageText) body = body.trimEnd() + "\n\n" + imageText + "\n";
         } else if (type === "voice") {
           const errorText = metadata.transcriptionError || metadata.aiError || "";
           const rawTranscription = formatTranscriptForReading2(toSimplifiedChinese(metadata.transcription || ""));
@@ -21584,7 +21691,7 @@ var require_note_output_plan_utils = __commonJS({
             ""
           ].filter((line) => line !== "").join("\n");
         } else if (type === "file") {
-          body = helpers.buildFileMarkdownBody(record);
+          body = helpers.buildFileMarkdownBody(record, imageText);
         } else {
           throw new Error(`Unsupported record type: ${record.type}`);
         }
@@ -21982,7 +22089,7 @@ ${NO_SPEECH_SAVED_MESSAGE}
         ].join("\n");
       }
       __name(buildWebpageMarkdownBody2, "buildWebpageMarkdownBody");
-      function buildFileMarkdownBody2(record) {
+      function buildFileMarkdownBody2(record, imageText = "") {
         const metadata = record.metadata || {};
         const fileName = metadata.fileName || record.content || "upload-file";
         const fileID = metadata.fileID || "";
@@ -22020,9 +22127,10 @@ ${NO_SPEECH_SAVED_MESSAGE}
           attachmentLine,
           fileID ? `云端文件：${fileID}` : "",
           "",
-          "## Markdown 内容",
+          imageText && !converted ? "" : "## Markdown 内容",
           "",
-          converted || fallback,
+          converted || (imageText ? "" : fallback),
+          imageText ? "\n" + imageText : "",
           ""
         ].filter((line) => line !== "").join("\n");
       }
@@ -25820,6 +25928,7 @@ var require_xiaohongshu_operator_redirect = __commonJS({
 });
 
 // src/main.js
+var imageOcr = require_image_ocr();
 var { createZhihuDeadline, requestZhihuOnce } = require_operator_zhihu_deadline();
 var xVideoDownload = require_x_video_download();
 var { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require_article_transport_diagnostic();
@@ -26228,7 +26337,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.61";
+var PLUGIN_RUNTIME_VERSION = "1.4.62";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -30292,6 +30401,15 @@ function getDouyinImageIdentity(value) {
   }
 }
 __name(getDouyinImageIdentity, "getDouyinImageIdentity");
+function isDouyinPictureUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password && !url.port && Boolean(getDouyinImageIdentity(url.href));
+  } catch (_) {
+    return false;
+  }
+}
+__name(isDouyinPictureUrl, "isDouyinPictureUrl");
 function collectDouyinNoteImageUrls(detail) {
   const urls = [];
   const seen = /* @__PURE__ */ new Map();
@@ -50127,7 +50245,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       metadata: nextMetadata
     };
   }
-  async writeFileAttachment(record, rootDir, dateFolder, title, binding = null, progress = {}) {
+  async writeFileAttachment(record, rootDir, dateFolder, title, binding = null, progress = {}, pictures = null) {
     rootDir = normalizeConfiguredVaultPath(rootDir);
     const metadata = record.metadata || {};
     const fileName = metadata.fileName || record.content || `${title}.bin`;
@@ -50135,7 +50253,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const safeFileName = sanitizeAttachmentName(fileName, `${title}${fileExt ? `.${fileExt}` : ""}`);
     const fileRootDir = `${rootDir}/文件附件`;
     const fileDayDir = `${fileRootDir}/${dateFolder}`;
-    const filePath = `${fileDayDir}/${title}-${safeFileName}`;
+    const leaf = `${title}-${safeFileName}`;
+    const safeLeaf = isImageAttachmentExt(fileExt) && /[#\[\]^\r\n]/.test(leaf) ? crypto.createHash("sha256").update(leaf).digest("hex").slice(0, 10) + "-" + leaf.replace(/[#\[\]^\r\n]/g, "-") : leaf;
+    const filePath = `${fileDayDir}/${safeLeaf}`;
     let byteLength = 0;
     if (!metadata.fileID) {
       return {
@@ -50168,6 +50288,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       await this.ensureFolder(fileRootDir);
       await this.ensureFolder(fileDayDir);
       await this.app.vault.adapter.writeBinary(normalizeVaultPath(filePath), fileBuffer);
+      if (pictures && isImageAttachmentExt(fileExt)) pictures.push({ platform: "upload", buffer: nodeBuffer });
       const nextMetadata = {
         ...metadata,
         fileName,
@@ -50417,6 +50538,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     );
   }
   async saveMarkdownRemoteImageAssets(markdown, rootDir, dateFolder, title, options = {}) {
+    var _a;
     rootDir = normalizeConfiguredVaultPath(rootDir);
     if (!markdown || !this.app || !this.app.vault || !this.app.vault.adapter || typeof this.app.vault.adapter.writeBinary !== "function") {
       return markdown;
@@ -50452,13 +50574,29 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     for (const match of imageMatches) {
       const imageUrl = String(match[2] || "").trim();
       if (!imageUrl || downloadedByUrl.has(imageUrl)) continue;
+      const picture = (_a = options.pictureInputs) == null ? void 0 : _a.get(imageUrl);
+      if (picture == null ? void 0 : picture.attempted) continue;
+      if (picture) {
+        picture.attempted = true;
+        throwIfAborted(options.signal);
+      }
       try {
         const imageHeaders = isXiaohongshuSource ? await getXiaohongshuRequestHeaders(sourceUrl) : isWechatArticleSource ? { ...getSocialRequestHeaders(sourceUrl), Referer: sourceUrl } : isFeishuSource ? { ...getSocialRequestHeaders(sourceUrl), Referer: sourceUrl } : isPlatformArticleSource ? getSocialRequestHeaders(sourceUrl) : {};
         let arrayBuffer;
         try {
-          arrayBuffer = await this.downloadArrayBuffer(imageUrl, imageHeaders);
+          if (picture) {
+            if (!picture.allowUrl(imageUrl)) throw new Error("图片地址不在授权来源内");
+            arrayBuffer = await this.downloadArrayBuffer(imageUrl, {}, {
+              allowRedirect: picture.allowUrl,
+              signal: options.signal,
+              maxBytes: imageOcr.MAX_LOCAL_BYTES,
+              totalTimeoutMs: 12e3
+            });
+          } else {
+            arrayBuffer = await this.downloadArrayBuffer(imageUrl, imageHeaders);
+          }
         } catch (downloadError) {
-          if (!isSessionBackedSource || typeof this.downloadMediaArrayBufferWithSession !== "function") throw downloadError;
+          if (picture || !isSessionBackedSource || typeof this.downloadMediaArrayBufferWithSession !== "function") throw downloadError;
           try {
             arrayBuffer = await this.downloadMediaArrayBufferWithSession(imageUrl, imageHeaders);
           } catch (sessionError) {
@@ -50471,6 +50609,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         }
         const buffer = Buffer.from(arrayBuffer || []);
         if (!buffer.length) throw new Error("图片下载结果为空");
+        if (picture && buffer.length <= imageOcr.MAX_REMOTE_BYTES) picture.buffer = buffer;
         const ext = getImageExtFromBuffer(buffer, imageUrl);
         downloadedByUrl.set(imageUrl, {
           imageUrl,
@@ -51462,6 +51601,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         kind: "image-text",
         images: imageUrls,
         imageCount: imageUrls.length,
+        hasPlayableMedia: Boolean(data.mediaUrl || data.videoUrl || data.audioUrl),
         mediaUrl: "",
         source: String(data.source || "wechat-channels-media-prepare"),
         title: String(data.title || ""),
@@ -51540,6 +51680,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const author = String(prepared.author || "").trim();
     const noteTitle = String(prepared.title || title || metadata.title || "视频号图文").trim() || "视频号图文";
     const images = (Array.isArray(prepared.images) ? prepared.images : []).map((item) => String(item || "").trim()).filter((item) => /^https?:\/\//i.test(item)).slice(0, 30);
+    const pictureInputs = options.pictures && !prepared.mediaUrl && !prepared.hasPlayableMedia ? new Map(images.map((imageUrl) => [imageUrl, { platform: "channels", url: imageUrl, allowUrl: isChannelsProviderMediaUrl }])) : null;
+    if (pictureInputs) options.pictures.push(...images.map((imageUrl) => pictureInputs.get(imageUrl)));
     const lines = ["## 视频号图文", ""];
     images.forEach((imageUrl, index) => {
       lines.push(`![图片${index + 1}](${imageUrl})`, "");
@@ -51552,6 +51694,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     if (rootDir && typeof this.saveMarkdownRemoteImageAssets === "function") {
       markdown = await this.saveMarkdownRemoteImageAssets(markdown, rootDir, String(options.dateFolder || ""), this.buildChannelsImageFolderTitle(noteTitle), {
         sourceUrl: url,
+        pictureInputs,
+        signal: options.signal,
         onError: /* @__PURE__ */ __name(() => {
           imageLocalizeFailed += 1;
         }, "onError")
@@ -52256,7 +52400,7 @@ ${finalized.markdown}
     }
     try {
       if (isWechatChannelsUrl(url)) {
-        return await this.hydrateWechatChannelsTranscript(record, url, binding, title, { signal, rootDir, dateFolder });
+        return await this.hydrateWechatChannelsTranscript(record, url, binding, title, { signal, rootDir, dateFolder, pictures: options.pictures });
       }
       if (isFeishuLink) {
         let openApiError = null;
@@ -52694,6 +52838,9 @@ ${finalized.markdown}
             }
           }
           if (noteContent) {
+            if (options.pictures) {
+              options.pictures.push(...noteContent.imageUrls.map((imageUrl) => ({ platform: "douyin", url: imageUrl, allowUrl: isDouyinPictureUrl })));
+            }
             return {
               ...record,
               metadata: {
@@ -55129,6 +55276,7 @@ ${finalized.markdown}
     await this.ensureFolder(noteDir);
     let title = await this.nextRecordTitle(noteDir, record);
     let localizedImageFolderTitle = title;
+    const pictures = imageOcr.enabled(this.settings) ? [] : null;
     let recordForMarkdown = record;
     const recordType = String(record.type || "").toLowerCase();
     const linkAsWebpage = recordType === "link" && shouldHydrateLinkAsWebpage(record.metadata && record.metadata.url || record.content || "");
@@ -55151,7 +55299,7 @@ ${finalized.markdown}
     } else if (recordType === "voice") {
       recordForMarkdown = await this.writeVoiceAttachment(record, rootDir, dateFolder, title, binding, progress);
     } else if (recordType === "file") {
-      recordForMarkdown = await this.writeFileAttachment(record, rootDir, dateFolder, title, binding, progress);
+      recordForMarkdown = await this.writeFileAttachment(record, rootDir, dateFolder, title, binding, progress, pictures);
     } else if (recordType === "webpage" || linkAsWebpage || textAsWebpage) {
       this.showSyncProgress({ ...progress, stage: "processing", title: progressTitle });
       if (cloudFallbackCompleted) {
@@ -55185,7 +55333,7 @@ ${finalized.markdown}
           dateFolder,
           title,
           binding,
-          { signal, onVerifiedArticle: /* @__PURE__ */ __name((url, article) => {
+          { signal, pictures, onVerifiedArticle: /* @__PURE__ */ __name((url, article) => {
             verifiedArticleLease = { url, article };
           }, "onVerifiedArticle") }
         );
@@ -55288,16 +55436,6 @@ ${finalized.markdown}
       fileTitle
     });
     recordForMarkdown = alignedImageFolder.record;
-    let markdown = buildMarkdownForRecord({
-      record: recordForMarkdown,
-      title: displayTitle,
-      syncedAt,
-      propertyFields: this.settings.notePropertyFields
-    });
-    if (qualityRejectedPartial) markdown = addQualityPartialMarker(markdown);
-    if (alignedImageFolder.sourceImagePath && alignedImageFolder.targetImagePath) {
-      markdown = markdown.split(alignedImageFolder.sourceImagePath).join(alignedImageFolder.targetImagePath);
-    }
     const targetNoteDir = usePerNoteFolder ? normalizeVaultPath(`${noteDir}/${alignedImageFolder.folderName}`) : noteDir;
     if (usePerNoteFolder) await this.ensureFolder(targetNoteDir);
     let filePath = normalizeVaultPath(`${targetNoteDir}/${fileTitle}.md`);
@@ -55322,6 +55460,19 @@ ${finalized.markdown}
       }
       fileTitle = await this.nextTitle(targetNoteDir, fileTitle);
       filePath = normalizeVaultPath(`${targetNoteDir}/${fileTitle}.md`);
+    }
+    const imageText = (pictures == null ? void 0 : pictures.length) && !qualityRejectedPartial ? await imageOcr.recognizePictures(this, pictures, signal) : "";
+    throwIfAborted(signal);
+    let markdown = buildMarkdownForRecord({
+      record: recordForMarkdown,
+      imageText,
+      title: displayTitle,
+      syncedAt,
+      propertyFields: this.settings.notePropertyFields
+    });
+    if (qualityRejectedPartial) markdown = addQualityPartialMarker(markdown);
+    if (alignedImageFolder.sourceImagePath && alignedImageFolder.targetImagePath) {
+      markdown = markdown.split(alignedImageFolder.sourceImagePath).join(alignedImageFolder.targetImagePath);
     }
     if (!qualityRejectedPartial) markdown = await this.appendAdvancedAi(markdown, recordForMarkdown, { signal });
     if (!qualityRejectedPartial) markdown = markFallbackDelivery(markdown, record);
@@ -56712,7 +56863,7 @@ var _WechatInboxSettingTab = class _WechatInboxSettingTab extends PluginSettingT
         this.display();
       }
     }));
-    new Setting(proPanel).setName("启用小红书图片 OCR").setDesc("Pro 功能，默认关闭。开启后，后续同步的小红书图文会识别图片中的文字；关闭时仍会保存正文和图片，不会启动 OCR。").addToggle((toggle) => toggle.setValue(this.plugin.settings.xiaohongshuImageOcrEnabled === true).onChange(async (value) => {
+    new Setting(proPanel).setName("启用图片 OCR").setDesc("Pro 功能，默认关闭。开启后，用本地组件识别新同步的小红书、抖音、视频号图文及上传图片，按顺序将文字写入笔记。原文和图片照常保留。").addToggle((toggle) => toggle.setValue(this.plugin.settings.xiaohongshuImageOcrEnabled === true).onChange(async (value) => {
       if (!value) {
         await this.plugin.saveSettings({
           ...this.plugin.settings,
@@ -56722,7 +56873,7 @@ var _WechatInboxSettingTab = class _WechatInboxSettingTab extends PluginSettingT
         return;
       }
       try {
-        await this.plugin.ensureProFeatureAccess("小红书图片 OCR", { forceRefresh: true, localTranscriptionSetup: true });
+        await this.plugin.ensureProFeatureAccess("图片 OCR", { forceRefresh: true, localTranscriptionSetup: true });
         await this.plugin.saveSettings({
           ...this.plugin.settings,
           xiaohongshuImageOcrEnabled: true,
@@ -56739,7 +56890,7 @@ var _WechatInboxSettingTab = class _WechatInboxSettingTab extends PluginSettingT
       }
     }));
     proPanel.createDiv({
-      text: "AI 简介与关键词自动生成：已默认开启。小红书图片 OCR 默认关闭，按需手动开启。",
+      text: "AI 简介与关键词自动生成：已默认开启。图片 OCR 默认关闭，按需手动开启。",
       cls: "wechat-inbox-sync-muted"
     });
     const proComponentReadiness = this.plugin.getLocalTranscriptionComponentReadiness();

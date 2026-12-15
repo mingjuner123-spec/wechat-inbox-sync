@@ -118,6 +118,11 @@ const helpers = PluginClass.__test;
     {},
     'ABC-123',
   ], [
+    '/transcriptions/fallback/jobs/recover',
+    'POST',
+    { cursor: '', recoveryPolicy: 'active-v1' },
+    'ABC-123',
+  ], [
     '/records/new-xhs-record/synced',
     'POST',
     { noteTitle: '重复保存的小红书笔记' },

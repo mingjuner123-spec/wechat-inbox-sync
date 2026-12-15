@@ -1,3 +1,4 @@
+const imageOcr = require('./image-ocr');
 const { createZhihuDeadline, requestZhihuOnce } = require('./operator-zhihu-deadline');
 const xVideoDownload = require('./x-video-download');
 const { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require('./article-transport-diagnostic');
@@ -419,7 +420,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.61';
+const PLUGIN_RUNTIME_VERSION = '1.4.62';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -5361,6 +5362,14 @@ function getDouyinImageIdentity(value) {
   } catch (_) {
     return '';
   }
+}
+
+function isDouyinPictureUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port
+      && Boolean(getDouyinImageIdentity(url.href));
+  } catch (_) { return false; }
 }
 
 function collectDouyinNoteImageUrls(detail) {
@@ -27134,7 +27143,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     };
   }
 
-  async writeFileAttachment(record, rootDir, dateFolder, title, binding = null, progress = {}) {
+  async writeFileAttachment(record, rootDir, dateFolder, title, binding = null, progress = {}, pictures = null) {
     rootDir = normalizeConfiguredVaultPath(rootDir);
     const metadata = record.metadata || {};
     const fileName = metadata.fileName || record.content || `${title}.bin`;
@@ -27142,7 +27151,13 @@ class WechatObsidianInboxPlugin extends Plugin {
     const safeFileName = sanitizeAttachmentName(fileName, `${title}${fileExt ? `.${fileExt}` : ''}`);
     const fileRootDir = `${rootDir}/文件附件`;
     const fileDayDir = `${fileRootDir}/${dateFolder}`;
-    const filePath = `${fileDayDir}/${title}-${safeFileName}`;
+    // Wiki-link fragments and closing brackets would hide the attachment
+    // from both Obsidian and the existing-file receipt check on retry.
+    const leaf = `${title}-${safeFileName}`;
+    const safeLeaf = isImageAttachmentExt(fileExt) && /[#\[\]^\r\n]/.test(leaf)
+      ? crypto.createHash('sha256').update(leaf).digest('hex').slice(0, 10) + '-' + leaf.replace(/[#\[\]^\r\n]/g, '-')
+      : leaf;
+    const filePath = `${fileDayDir}/${safeLeaf}`;
     let byteLength = 0;
     if (!metadata.fileID) {
       return {
@@ -27178,6 +27193,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       await this.ensureFolder(fileRootDir);
       await this.ensureFolder(fileDayDir);
       await this.app.vault.adapter.writeBinary(normalizeVaultPath(filePath), fileBuffer);
+      if (pictures && isImageAttachmentExt(fileExt)) pictures.push({ platform: 'upload', buffer: nodeBuffer });
 
       const nextMetadata = {
         ...metadata,
@@ -27504,6 +27520,12 @@ class WechatObsidianInboxPlugin extends Plugin {
     for (const match of imageMatches) {
       const imageUrl = String(match[2] || '').trim();
       if (!imageUrl || downloadedByUrl.has(imageUrl)) continue;
+      const picture = options.pictureInputs?.get(imageUrl);
+      if (picture?.attempted) continue;
+      if (picture) {
+        picture.attempted = true;
+        throwIfAborted(options.signal);
+      }
       try {
         const imageHeaders = isXiaohongshuSource
           ? await getXiaohongshuRequestHeaders(sourceUrl)
@@ -27516,10 +27538,19 @@ class WechatObsidianInboxPlugin extends Plugin {
                 : {};
         let arrayBuffer;
         try {
-          // eslint-disable-next-line no-await-in-loop
-          arrayBuffer = await this.downloadArrayBuffer(imageUrl, imageHeaders);
+          if (picture) {
+            // The first download supplies BOTH the attachment and local OCR.
+            // Do not follow an unchecked redirect or retry with a user session.
+            if (!picture.allowUrl(imageUrl)) throw new Error('图片地址不在授权来源内');
+            arrayBuffer = await this.downloadArrayBuffer(imageUrl, {}, {
+              allowRedirect: picture.allowUrl, signal: options.signal,
+              maxBytes: imageOcr.MAX_LOCAL_BYTES, totalTimeoutMs: 12000,
+            });
+          } else {
+            arrayBuffer = await this.downloadArrayBuffer(imageUrl, imageHeaders);
+          }
         } catch (downloadError) {
-          if (!isSessionBackedSource || typeof this.downloadMediaArrayBufferWithSession !== 'function') throw downloadError;
+          if (picture || !isSessionBackedSource || typeof this.downloadMediaArrayBufferWithSession !== 'function') throw downloadError;
           // Feishu temporary image URLs may require the same authenticated browser session
           // that rendered the document. Retry through that session before reporting a miss.
           // eslint-disable-next-line no-await-in-loop
@@ -27541,6 +27572,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         }
         const buffer = Buffer.from(arrayBuffer || []);
         if (!buffer.length) throw new Error('图片下载结果为空');
+        if (picture && buffer.length <= imageOcr.MAX_REMOTE_BYTES) picture.buffer = buffer;
         const ext = getImageExtFromBuffer(buffer, imageUrl);
         downloadedByUrl.set(imageUrl, {
           imageUrl,
@@ -28652,6 +28684,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         kind: 'image-text',
         images: imageUrls,
         imageCount: imageUrls.length,
+        hasPlayableMedia: Boolean(data.mediaUrl || data.videoUrl || data.audioUrl),
         mediaUrl: '',
         source: String(data.source || 'wechat-channels-media-prepare'),
         title: String(data.title || ''),
@@ -28743,6 +28776,10 @@ class WechatObsidianInboxPlugin extends Plugin {
       .map((item) => String(item || '').trim())
       .filter((item) => /^https?:\/\//i.test(item))
       .slice(0, 30);
+    const pictureInputs = options.pictures && !prepared.mediaUrl && !prepared.hasPlayableMedia
+      ? new Map(images.map(imageUrl => [imageUrl, { platform: 'channels', url: imageUrl, allowUrl: isChannelsProviderMediaUrl }]))
+      : null;
+    if (pictureInputs) options.pictures.push(...images.map(imageUrl => pictureInputs.get(imageUrl)));
     const lines = ['## 视频号图文', ''];
     images.forEach((imageUrl, index) => {
       lines.push(`![图片${index + 1}](${imageUrl})`, '');
@@ -28755,6 +28792,8 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (rootDir && typeof this.saveMarkdownRemoteImageAssets === 'function') {
       markdown = await this.saveMarkdownRemoteImageAssets(markdown, rootDir, String(options.dateFolder || ''), this.buildChannelsImageFolderTitle(noteTitle), {
         sourceUrl: url,
+        pictureInputs,
+        signal: options.signal,
         onError: () => { imageLocalizeFailed += 1; },
       });
     }
@@ -29436,7 +29475,7 @@ class WechatObsidianInboxPlugin extends Plugin {
 
     try {
       if (isWechatChannelsUrl(url)) {
-        return await this.hydrateWechatChannelsTranscript(record, url, binding, title, { signal, rootDir, dateFolder });
+        return await this.hydrateWechatChannelsTranscript(record, url, binding, title, { signal, rootDir, dateFolder, pictures: options.pictures });
       }
       if (isFeishuLink) {
         let openApiError = null;
@@ -29965,6 +30004,9 @@ class WechatObsidianInboxPlugin extends Plugin {
             }
           }
           if (noteContent) {
+            if (options.pictures) {
+              options.pictures.push(...noteContent.imageUrls.map(imageUrl => ({ platform: 'douyin', url: imageUrl, allowUrl: isDouyinPictureUrl })));
+            }
             return {
               ...record,
               metadata: {
@@ -32684,6 +32726,7 @@ class WechatObsidianInboxPlugin extends Plugin {
 
     let title = await this.nextRecordTitle(noteDir, record);
     let localizedImageFolderTitle = title;
+    const pictures = imageOcr.enabled(this.settings) ? [] : null;
     let recordForMarkdown = record;
     const recordType = String(record.type || '').toLowerCase();
     const linkAsWebpage = recordType === 'link' && shouldHydrateLinkAsWebpage((record.metadata && record.metadata.url) || record.content || '');
@@ -32708,7 +32751,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     } else if (recordType === 'voice') {
       recordForMarkdown = await this.writeVoiceAttachment(record, rootDir, dateFolder, title, binding, progress);
     } else if (recordType === 'file') {
-      recordForMarkdown = await this.writeFileAttachment(record, rootDir, dateFolder, title, binding, progress);
+      recordForMarkdown = await this.writeFileAttachment(record, rootDir, dateFolder, title, binding, progress, pictures);
     } else if (recordType === 'webpage' || linkAsWebpage || textAsWebpage) {
       this.showSyncProgress({ ...progress, stage: 'processing', title: progressTitle });
       if (cloudFallbackCompleted) {
@@ -32751,7 +32794,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           dateFolder,
           title,
           binding,
-          { signal, onVerifiedArticle: (url, article) => { verifiedArticleLease = { url, article }; } },
+          { signal, pictures, onVerifiedArticle: (url, article) => { verifiedArticleLease = { url, article }; } },
         );
         throwIfAborted(signal);
         if (textAsWebpage && !isAutomaticWebpageHydrationSuccessful(recordForMarkdown)) {
@@ -32872,16 +32915,6 @@ class WechatObsidianInboxPlugin extends Plugin {
       fileTitle,
     });
     recordForMarkdown = alignedImageFolder.record;
-    let markdown = buildMarkdownForRecord({
-      record: recordForMarkdown,
-      title: displayTitle,
-      syncedAt,
-      propertyFields: this.settings.notePropertyFields,
-    });
-    if (qualityRejectedPartial) markdown = addQualityPartialMarker(markdown);
-    if (alignedImageFolder.sourceImagePath && alignedImageFolder.targetImagePath) {
-      markdown = markdown.split(alignedImageFolder.sourceImagePath).join(alignedImageFolder.targetImagePath);
-    }
     const targetNoteDir = usePerNoteFolder
       ? normalizeVaultPath(`${noteDir}/${alignedImageFolder.folderName}`)
       : noteDir;
@@ -32919,6 +32952,20 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
       fileTitle = await this.nextTitle(targetNoteDir, fileTitle);
       filePath = normalizeVaultPath(`${targetNoteDir}/${fileTitle}.md`);
+    }
+    const imageText = pictures?.length && !qualityRejectedPartial
+      ? await imageOcr.recognizePictures(this, pictures, signal) : '';
+    throwIfAborted(signal);
+    let markdown = buildMarkdownForRecord({
+      record: recordForMarkdown,
+      imageText,
+      title: displayTitle,
+      syncedAt,
+      propertyFields: this.settings.notePropertyFields,
+    });
+    if (qualityRejectedPartial) markdown = addQualityPartialMarker(markdown);
+    if (alignedImageFolder.sourceImagePath && alignedImageFolder.targetImagePath) {
+      markdown = markdown.split(alignedImageFolder.sourceImagePath).join(alignedImageFolder.targetImagePath);
     }
     if (!qualityRejectedPartial) markdown = await this.appendAdvancedAi(markdown, recordForMarkdown, { signal });
     if (!qualityRejectedPartial) markdown = markFallbackDelivery(markdown, record);
@@ -34596,8 +34643,8 @@ class WechatInboxSettingTab extends PluginSettingTab {
         }));
 
     new Setting(proPanel)
-      .setName('启用小红书图片 OCR')
-      .setDesc('Pro 功能，默认关闭。开启后，后续同步的小红书图文会识别图片中的文字；关闭时仍会保存正文和图片，不会启动 OCR。')
+      .setName('启用图片 OCR')
+      .setDesc('Pro 功能，默认关闭。开启后，用本地组件识别新同步的小红书、抖音、视频号图文及上传图片，按顺序将文字写入笔记。原文和图片照常保留。')
       .addToggle((toggle) => toggle
         .setValue(this.plugin.settings.xiaohongshuImageOcrEnabled === true)
         .onChange(async (value) => {
@@ -34610,7 +34657,7 @@ class WechatInboxSettingTab extends PluginSettingTab {
             return;
           }
           try {
-            await this.plugin.ensureProFeatureAccess('小红书图片 OCR', { forceRefresh: true, localTranscriptionSetup: true });
+            await this.plugin.ensureProFeatureAccess('图片 OCR', { forceRefresh: true, localTranscriptionSetup: true });
             await this.plugin.saveSettings({
               ...this.plugin.settings,
               xiaohongshuImageOcrEnabled: true,
@@ -34628,7 +34675,7 @@ class WechatInboxSettingTab extends PluginSettingTab {
         }));
 
     proPanel.createDiv({
-      text: 'AI 简介与关键词自动生成：已默认开启。小红书图片 OCR 默认关闭，按需手动开启。',
+      text: 'AI 简介与关键词自动生成：已默认开启。图片 OCR 默认关闭，按需手动开启。',
       cls: 'wechat-inbox-sync-muted',
     });
     const proComponentReadiness = this.plugin.getLocalTranscriptionComponentReadiness();
