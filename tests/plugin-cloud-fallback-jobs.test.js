@@ -196,6 +196,150 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
 }
 
 (async () => {
+  // Real request parsing, hashing, persistence and client gates. No external API.
+  const quotaRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'plugin-limit-fixture-'));
+  try {
+    const media = path.join(quotaRoot, 'sample.mp3');
+    const refused = { status: 409, json: { success: false, errCode: 'FALLBACK_DAILY_LIMIT', errMsg: 'fixture' } };
+    const limited = e => e.code === 'FALLBACK_DAILY_LIMIT' && e.retryable === false
+      && e.diagnostic.cloudFallback.stage === 'eligibility' && /本地/.test(e.message);
+    const prepared = [];
+    const p = makePlugin();
+    const binding = p.settings.bindings[0];
+    let encodes = 0;
+    p.transcodeCloudFallbackMediaToMp3 = async () => {
+      encodes++;
+      fs.writeFileSync(media, 'fixture');
+      return { path: media, owned: true };
+    };
+    feedRequest = options => {
+      assert.equal(options.throw, false);
+      assert.ok(options.url.endsWith('/media/prepare'));
+      prepared.push(JSON.parse(options.body));
+      return refused;
+    };
+    const upload = { recordId: '  fixture-record  ', binding };
+    await assert.rejects(p.uploadLocalMediaForCloudFallback('unused', upload), limited);
+    assert.equal(prepared[0].recordId, 'fixture-record');
+    assert.deepEqual(Object.keys(prepared[0]).sort(), ['format', 'recordId', 'sha256', 'size']);
+    assert.equal(fs.existsSync(media), false);
+    assert.equal(p.settings.autoSyncStoppedRecords, undefined);
+    assert.equal(p.settings.cloudFallbackDailyLimitKeys.length, 1);
+    assert.match(p.settings.cloudFallbackDailyLimitKeys[0], /^[a-f0-9]{64}$/);
+    await assert.rejects(p.uploadLocalMediaForCloudFallback('unused', upload), limited);
+    assert.equal(encodes, 1);
+    const create = { sourceType: 'douyin_url', sourceUrl: 'https://www.douyin.com/video/1234567890123456789', recordId: 'fixture-record', binding };
+    await p.rememberDailyLimits(binding, Array.from({ length: 1025 }, (_, n) => 'later-' + n));
+    assert.equal(p.settings.cloudFallbackDailyLimitKeys.length, 1026);
+    const restored = makePlugin();
+    restored.settings = PluginClass.__test.mergeSettings(structuredClone(p.__getSavedSnapshot()));
+    await assert.rejects(restored.submitCloudFallbackJob({ ...create, retryCount: 2 }), limited);
+    restored.transcodeCloudFallbackMediaToMp3 = p.transcodeCloudFallbackMediaToMp3;
+    await assert.rejects(restored.uploadLocalMediaForCloudFallback('unused', upload), limited);
+    assert.equal(encodes, 1);
+    assert.equal(prepared.length, 1);
+    restored.reportSyncRecordCompletion = async () => { throw Error('offline'); };
+    await restored.reportSyncRecordCompletionBestEffort(create.recordId, 'fixture', binding);
+    assert.equal(restored.settings.cloudFallbackDailyLimitKeys.length, 1026);
+    restored.reportSyncRecordCompletion = async () => {};
+    await restored.reportSyncRecordCompletionBestEffort(create.recordId, 'fixture', binding);
+    assert.equal(restored.settings.cloudFallbackDailyLimitKeys.length, 1025);
+    restored.requestJson = async () => ({ data: { deleted: true, id: 'different' } });
+    await restored.deleteCloudRecord('later-0', binding);
+    assert.equal(restored.settings.cloudFallbackDailyLimitKeys.length, 1025);
+    restored.requestJson = async () => ({ data: { deleted: true, id: 'later-0' } });
+    await restored.deleteCloudRecord('later-0', binding);
+    assert.equal(restored.settings.cloudFallbackDailyLimitKeys.length, 1024);
+    // Original identity missing on legacy clients: never infer it from a different active record.
+    p.currentProcessingContext = { recordId: 'other' };
+    await assert.rejects(p.uploadLocalMediaForCloudFallback('unused', { binding }), limited);
+    assert.deepEqual(Object.keys(prepared[1]).sort(), ['format', 'sha256', 'size']);
+    assert.equal(p.settings.cloudFallbackDailyLimitKeys.length, 1026);
+    await assert.rejects(p.uploadLocalMediaForCloudFallback('unused', { ...upload, binding: { token: 'fixture-other' } }), limited);
+    assert.equal(prepared.length, 3);
+    let submissions = 0;
+    feedRequest = options => {
+      assert.ok(options.url.endsWith('/fallback/jobs'));
+      assert.equal(options.throw, false);
+      submissions++;
+      return refused;
+    };
+    const other = { ...create, recordId: 'other' };
+    await assert.rejects(p.submitCloudFallbackJob(other), limited);
+    await assert.rejects(p.submitCloudFallbackJob(other), limited);
+    assert.equal(submissions, 1);
+    assert.equal(p.settings.cloudFallbackSubmissions.length, 0);
+    p.runLocalTranscription = async () => 'local success';
+    const local = await p.runConfiguredTranscription('unused', { ...create, forceLocal: true });
+    assert.equal(local.transcription, 'local success');
+    assert.equal(submissions, 1);
+
+    for (const status of [202, 200]) {
+      const terminal = makePlugin();
+      const receipt = { jobId: 'quota-refusal', sourceType: create.sourceType, recordId: create.recordId,
+        status: 'needs_action', retryable: false, error: { code: 'FALLBACK_DAILY_LIMIT', stage: 'eligibility', retryable: false } };
+      let posts = 0;
+      feedRequest = () => { posts++; return { status, json: { success: true, data: receipt } }; };
+      await assert.rejects(terminal.submitCloudFallbackJob(create), limited);
+      await assert.rejects(terminal.submitCloudFallbackJob(create), limited);
+      assert.equal(posts, 1);
+      assert.deepEqual(terminal.settings.cloudFallbackJobs, []);
+      assert.deepEqual(terminal.settings.cloudFallbackSubmissions, []);
+      const recovery = makePlugin();
+      const record = { id: create.recordId, type: 'link', content: create.sourceUrl };
+      feedRequest = () => ({ status: 200, json: { success: true, data: {
+        jobs: [{ ...receipt, deliveryKey: 'fixture-delivery', recordSnapshot: record }],
+      } } });
+      const poll = await recovery.pollCloudFallbackJobs(binding, [record]);
+      assert.deepEqual(poll.records, [record], 'a refusal cannot substitute for local processing');
+      assert.deepEqual(poll.jobs, []);
+      assert.deepEqual(recovery.settings.cloudFallbackJobs, []);
+      assert.deepEqual((await recovery.pollCloudFallbackJobs(binding, [])).records, []);
+      await assert.rejects(recovery.submitCloudFallbackJob(create), limited);
+      assert.equal(recovery.settings.cloudFallbackPendingAcks?.length || 0, 0);
+      const mixed = makePlugin();
+      feedRequest = () => ({ status: 200, json: { success: true, data: { jobs: [
+        { ...receipt, jobId: 'delivered', deliveryKey: 'good', recordSnapshot: record,
+          status: 'succeeded', transcription: 'fixture text', error: null },
+        ...Array.from({length: 101}, (_, i) => ({ ...receipt, jobId: 'refusal-' + i, deliveryKey: 'other-' + i,
+          recordId: 'fixture-' + i })),
+      ] } } });
+      const retained = await mixed.pollCloudFallbackJobs(binding, [record]);
+      assert.equal(retained.jobs.length, 1);
+      assert.equal(retained.records[0].metadata.cloudFallbackJobId, 'delivered');
+      const different = makePlugin();
+      feedRequest = () => ({ status, json: { success: true, data: { ...receipt, recordId: 'other' } } });
+      await assert.rejects(different.submitCloudFallbackJob(create), { code: 'RECORD_SOURCE_CONFLICT' });
+      assert.equal(different.settings.cloudFallbackDailyLimitKeys, undefined);
+    }
+
+    const separate = makePlugin();
+    separate.transcodeCloudFallbackMediaToMp3 = p.transcodeCloudFallbackMediaToMp3;
+    separate.runLocalTranscription = async (_url, opts) => {
+      await opts.onInputPathReady(path.join(quotaRoot, 'retained'));
+      throw Object.assign(Error('local error'), { code: 'LOCAL_ASR_TIMEOUT' });
+    };
+    const attempted = [];
+    feedRequest = options => { attempted.push(options.url.split('/').pop()); return refused; };
+    await assert.rejects(separate.runConfiguredTranscription('unused', {
+      binding, recordId: 'fixture-2', forceLocal: true, preserveLocalMediaForCloudFallback: true,
+      fileID: 'cloud://bucket/fixture.mp3',
+    }), e => e.code === 'LOCAL_ASR_TIMEOUT' && e.diagnostic.cloudFallback.code === 'FALLBACK_DAILY_LIMIT'
+      && /本地/.test(e.cloudFallbackGateMessage));
+    assert.deepEqual(attempted, ['prepare'], 'no complete, create or alternate paid submission');
+    const uncertain = makePlugin();
+    feedRequest = () => ({ status: 409, json: { success: false, errCode: 'FALLBACK_ELIGIBILITY_UNAVAILABLE' } });
+    await assert.rejects(uncertain.submitCloudFallbackJob(create), { code: 'FALLBACK_ELIGIBILITY_UNAVAILABLE' });
+    assert.equal(uncertain.settings.cloudFallbackDailyLimitKeys, undefined);
+    feedRequest = () => refused;
+    await assert.rejects(uncertain.submitCloudFallbackJob(create), limited);
+    console.log('PASS fallback daily limit: prepare, stop, cleanup, retry, local, isolation and legacy');
+  } finally {
+    feedRequest = undefined;
+    fs.rmSync(path.join(quotaRoot, 'sample.mp3'), { force: true });
+    fs.rmdirSync(quotaRoot);
+  }
+
   const connectionPlugin = makePlugin();
   let connectionRequest = null;
   connectionPlugin.requestUnauthenticatedJson = async (requestPath, method, body) => {
@@ -1420,6 +1564,31 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
   });
   await new Promise((resolve) => operatorUploadServer.listen(0, '127.0.0.1', resolve));
   const operatorUploadAddress = operatorUploadServer.address();
+  // Eligible uploads and old callers with no original record keep the same
+  // controlled media protocol. The only upload target is the loopback stub.
+  for (const recordId of ['eligible-record', undefined]) {
+    const eligible = makePlugin();
+    const steps = [];
+    eligible.transcodeCloudFallbackMediaToMp3 = async path => ({ path, owned: false });
+    eligible.requestJson = async (route, method, body) => {
+      assert.equal(method, 'POST');
+      steps.push(route.split('/').pop());
+      if (route.endsWith('/prepare')) {
+        assert.equal(body.recordId, recordId);
+        assert.equal(Object.hasOwn(body, 'recordId'), Boolean(recordId));
+        return { data: { uploadId: 'accepted', method: 'PUT',
+          uploadUrl: 'http://127.0.0.1:' + operatorUploadAddress.port + '/upload' } };
+      }
+      assert.ok(route.endsWith('/complete'));
+      assert.deepEqual(body, { uploadId: 'accepted' });
+      return { data: { fileID: 'cloud://bucket/accepted.mp3' } };
+    };
+    const uploaded = await eligible.uploadLocalMediaForCloudFallback(operatorMediaPath, { recordId });
+    assert.equal(uploaded.fileID, 'cloud://bucket/accepted.mp3');
+    assert.deepEqual(steps, ['prepare', 'complete']);
+    assert.equal(operatorUpload.body.toString(), 'operator-media');
+    operatorUpload = null;
+  }
   const operatorJob = {
     jobId: 'operator-media-job',
     attemptId: 'operator-attempt-1',

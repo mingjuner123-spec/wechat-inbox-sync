@@ -55,6 +55,7 @@ const expectedModules = [
   'media-file-utils',
   'note-output-plan-utils',
   'operator-media-node',
+  'operator-zhihu-deadline',
   'operator-recovery',
   'operator-linux-asr',
   'operator-doubao-task',
@@ -75,6 +76,7 @@ const expectedModules = [
   'sync-diagnostic-reporter',
   'sync-lifecycle-utils',
   'transcript-correction-client',
+  'transcript-correction-utils',
   'x-article',
   'x-video-download',
   'transcript-segment-utils',
@@ -107,7 +109,10 @@ assert.deepStrictEqual(
   'src/main.js must wire the complete frozen module set without hidden or missing local modules',
 );
 
-for (const moduleName of expectedModules) {
+assert.match(fs.readFileSync(path.join(sourceRoot, 'operator-media-node.js'), 'utf8'),
+  /require\(['"]\.\/operator-media-stall['"]\)/, 'operator lanes must wire the media watchdog');
+
+for (const moduleName of [...expectedModules, 'operator-media-stall']) {
   const modulePath = path.join(sourceRoot, `${moduleName}.js`);
   assert.ok(fs.existsSync(modulePath), `integrated module must exist: ${moduleName}.js`);
   assert.doesNotThrow(() => new Function(fs.readFileSync(modulePath, 'utf8')),

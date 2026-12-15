@@ -27,15 +27,19 @@ function wait(ms, signal) {
 // Keep the request ID after transport errors and after provider success until
 // the server has durably accepted completion. A retry only queries this ID.
 async function runOperatorDoubaoTask({ load, save, createRequestId, submit, query,
-  beforeSubmit, beforePost = () => {}, signal, attempts = 180, intervalMs = 5000, sleep = wait }) {
+  beforeSubmit, beforePost = () => {}, assertSubmitAvailable, signal, attempts = 180, intervalMs = 5000, sleep = wait }) {
   checkAbort(signal);
   let pending = await load();
+  checkAbort(signal);
+  // An open circuit must not create an orphan intent for an attempt that
+  // will be returned to the server without reaching the provider.
+  if (!pending?.submitted) assertSubmitAvailable?.();
   if (!pending || !pending.requestId) {
     pending = { requestId: createRequestId(), createdAt: new Date().toISOString(), submitted: false, phase: 'intent' };
     await save(pending);
   }
   checkAbort(signal);
-  await beforeSubmit(pending.requestId);
+  await beforeSubmit(pending.requestId, pending.submitted === true);
   checkAbort(signal);
   if (!pending.submitted) {
     pending = { ...pending, submitted: true, phase: 'submission_unknown' };

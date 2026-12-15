@@ -63,7 +63,7 @@ function normalizeTranscriptSegments(value) {
     // rather than rendering a misleading timestamp.
     if (range.endMs < range.startMs) continue;
     const speaker = normalizeSpeakerLabel(item.speaker !== undefined ? item.speaker : item.speakerId);
-    const key = `${range.startMs}:${text}`;
+    const key = JSON.stringify([range.startMs, speaker, text]);
     if (seen.has(key)) continue;
     seen.add(key);
     result.push({
@@ -341,7 +341,16 @@ function buildUntimedTranscriptMarkdown(value) {
 }
 
 function normalizeTranscriptCoreText(value) {
-  return String(value || '').replace(/[\s\p{P}\p{S}]/gu, '');
+  // Preserve numeric separators even at a segment boundary. Other sentence
+  // punctuation may be added during formatting and isn't coverage evidence.
+  return String(value || '').replace(/\s/gu, '').replace(/[\p{P}\p{S}]/gu, (mark, i, text) => {
+    const left = /\d/u.test(text[i - 1] || '');
+    const right = /\d/u.test(text[i + 1] || '');
+    if (left && right && /[.．,:：/]/u.test(mark)) return mark;
+    if (right && /[+\-−]/u.test(mark)) return mark;
+    if (left && /[%％‰]/u.test(mark)) return mark;
+    return '';
+  });
 }
 
 // Notes used to print the whole transcript and then the same text again as
@@ -350,9 +359,8 @@ function normalizeTranscriptCoreText(value) {
 function transcriptSegmentsCoverText(segments, transcription) {
   const fullText = normalizeTranscriptCoreText(cleanTranscriptionTail(transcription));
   if (!fullText) return false;
-  const segmentText = cleanTimedSegments(segments)
-    .map((segment) => normalizeTranscriptCoreText(segment.text))
-    .join('');
+  const segmentText = normalizeTranscriptCoreText(cleanTimedSegments(segments)
+    .map((segment) => segment.text).join(''));
   if (!segmentText) return false;
   // A percentage threshold can silently discard a transcript tail. Retain
   // timed output only when its spoken characters match the full text exactly;
@@ -393,6 +401,17 @@ function parseTranscriptSegmentsSidecar(value) {
   return normalizeTranscriptSegments(segments);
 }
 
+function readDoubaoUtterance(item) {
+  if (!item || typeof item !== 'object') return null;
+  const text = String(item.text || item.result_text || item.utterance_text || '').trim();
+  if (!text) return null;
+  const extra = item.additions || {};
+  const speaker = [item.speaker, item.speaker_id, item.spk, item.speakerId,
+    extra.speaker, extra.speaker_id, extra.spk, extra.speakerId]
+    .find(value => value != null && value !== '');
+  return { text, speaker, range: readSegmentRange(item) };
+}
+
 function extractDoubaoUtteranceSegments(payload) {
   const data = typeof payload === 'string'
     ? (() => {
@@ -410,24 +429,8 @@ function extractDoubaoUtteranceSegments(payload) {
     if (!group || typeof group !== 'object') continue;
     const utterances = Array.isArray(group.utterances) ? group.utterances : [];
     for (const utterance of utterances) {
-      if (!utterance || typeof utterance !== 'object') continue;
-      const text = String(utterance.text || utterance.result_text || utterance.utterance_text || '').trim();
-      if (!text) continue;
-      const additions = utterance.additions && typeof utterance.additions === 'object' ? utterance.additions : {};
-      const speaker = utterance.speaker
-        || utterance.speaker_id
-        || utterance.spk
-        || utterance.speakerId
-        || additions.speaker
-        || additions.speaker_id
-        || additions.spk
-        || additions.speakerId;
-      segments.push({
-        startMs: utterance.start_time !== undefined ? utterance.start_time : utterance.startTime,
-        endMs: utterance.end_time !== undefined ? utterance.end_time : utterance.endTime,
-        text,
-        speaker,
-      });
+      const row = readDoubaoUtterance(utterance);
+      if (row && row.range) segments.push({ ...row.range, text: row.text, speaker: row.speaker });
     }
   }
   return normalizeTranscriptSegments(segments);
@@ -443,4 +446,5 @@ module.exports = {
   transcriptSegmentsCoverText,
   parseTranscriptSegmentsSidecar,
   extractDoubaoUtteranceSegments,
+  readDoubaoUtterance,
 };
