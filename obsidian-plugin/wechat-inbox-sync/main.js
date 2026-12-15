@@ -290,6 +290,74 @@ var __commonJS = (cb, mod) => function __require() {
   }
 };
 
+// src/operator-zhihu-deadline.js
+var require_operator_zhihu_deadline = __commonJS({
+  "src/operator-zhihu-deadline.js"(exports2, module2) {
+    "use strict";
+    var LIMITS = { browser: 6e4, request: 3e4, node: 18e4 };
+    var TOTAL_MS = 24e4;
+    function timeout(stage) {
+      const error = new Error("知乎文章获取超时");
+      error.code = "OPERATOR_ZHIHU_" + stage.toUpperCase() + "_TIMEOUT";
+      error.retryable = true;
+      return error;
+    }
+    __name(timeout, "timeout");
+    var httpPending = false;
+    async function requestZhihuOnce2(start) {
+      if (httpPending) throw new Error("知乎请求尚未结束");
+      httpPending = true;
+      try {
+        return await start();
+      } finally {
+        httpPending = false;
+      }
+    }
+    __name(requestZhihuOnce2, "requestZhihuOnce");
+    function createZhihuDeadline2(parent) {
+      const end = performance.now() + TOTAL_MS;
+      return /* @__PURE__ */ __name(function step(stage, start) {
+        const now = performance.now();
+        const remaining = end - now;
+        const limit = Math.min(remaining, LIMITS[stage]);
+        const deadline = now + limit;
+        const expired = /* @__PURE__ */ __name(() => timeout(remaining <= LIMITS[stage] ? "total" : stage), "expired");
+        return new Promise((resolve, reject) => {
+          const child = new AbortController();
+          let timer;
+          let settled = false;
+          const finish = /* @__PURE__ */ __name((error, value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (parent) parent.removeEventListener("abort", cancel);
+            if (error) {
+              reject(error);
+              child.abort();
+            } else resolve(value);
+          }, "finish");
+          const cancel = /* @__PURE__ */ __name(() => finish(Object.assign(new Error("任务已取消"), { name: "AbortError" })), "cancel");
+          if (parent && parent.aborted) return cancel();
+          if (remaining <= 0) return finish(timeout("total"));
+          if (parent) parent.addEventListener("abort", cancel, { once: true });
+          timer = setTimeout(() => finish(expired()), limit);
+          const settle = /* @__PURE__ */ __name((error, value) => finish(performance.now() >= deadline ? expired() : error, value), "settle");
+          try {
+            Promise.resolve(start(child.signal)).then(
+              (value) => settle(null, value),
+              (error) => settle(error || new Error("知乎文章请求失败"))
+            );
+          } catch (error) {
+            settle(error);
+          }
+        });
+      }, "step");
+    }
+    __name(createZhihuDeadline2, "createZhihuDeadline");
+    module2.exports = { createZhihuDeadline: createZhihuDeadline2, requestZhihuOnce: requestZhihuOnce2 };
+  }
+});
+
 // src/x-video-download.js
 var require_x_video_download = __commonJS({
   "src/x-video-download.js"(exports2, module2) {
@@ -1316,7 +1384,7 @@ var require_transcript_segment_utils = __commonJS({
         if (!text) continue;
         if (range.endMs < range.startMs) continue;
         const speaker = normalizeSpeakerLabel(item.speaker !== void 0 ? item.speaker : item.speakerId);
-        const key = `${range.startMs}:${text}`;
+        const key = JSON.stringify([range.startMs, speaker, text]);
         if (seen.has(key)) continue;
         seen.add(key);
         result.push({
@@ -1544,13 +1612,20 @@ ${paragraphs.map((paragraph) => `${speaker}${paragraph}`).join("\n\n")}`;
     }
     __name(buildUntimedTranscriptMarkdown, "buildUntimedTranscriptMarkdown");
     function normalizeTranscriptCoreText(value) {
-      return String(value || "").replace(/[\s\p{P}\p{S}]/gu, "");
+      return String(value || "").replace(/\s/gu, "").replace(/[\p{P}\p{S}]/gu, (mark, i, text) => {
+        const left = /\d/u.test(text[i - 1] || "");
+        const right = /\d/u.test(text[i + 1] || "");
+        if (left && right && /[.．,:：/]/u.test(mark)) return mark;
+        if (right && /[+\-−]/u.test(mark)) return mark;
+        if (left && /[%％‰]/u.test(mark)) return mark;
+        return "";
+      });
     }
     __name(normalizeTranscriptCoreText, "normalizeTranscriptCoreText");
     function transcriptSegmentsCoverText2(segments, transcription) {
       const fullText = normalizeTranscriptCoreText(cleanTranscriptionTail2(transcription));
       if (!fullText) return false;
-      const segmentText = cleanTimedSegments(segments).map((segment) => normalizeTranscriptCoreText(segment.text)).join("");
+      const segmentText = normalizeTranscriptCoreText(cleanTimedSegments(segments).map((segment) => segment.text).join(""));
       if (!segmentText) return false;
       return segmentText === fullText;
     }
@@ -1586,6 +1661,24 @@ ${paragraphs.map((paragraph) => `${speaker}${paragraph}`).join("\n\n")}`;
       return normalizeTranscriptSegments2(segments);
     }
     __name(parseTranscriptSegmentsSidecar2, "parseTranscriptSegmentsSidecar");
+    function readDoubaoUtterance(item) {
+      if (!item || typeof item !== "object") return null;
+      const text = String(item.text || item.result_text || item.utterance_text || "").trim();
+      if (!text) return null;
+      const extra = item.additions || {};
+      const speaker = [
+        item.speaker,
+        item.speaker_id,
+        item.spk,
+        item.speakerId,
+        extra.speaker,
+        extra.speaker_id,
+        extra.spk,
+        extra.speakerId
+      ].find((value) => value != null && value !== "");
+      return { text, speaker, range: readSegmentRange(item) };
+    }
+    __name(readDoubaoUtterance, "readDoubaoUtterance");
     function extractDoubaoUtteranceSegments2(payload) {
       const data = typeof payload === "string" ? (() => {
         try {
@@ -1601,17 +1694,8 @@ ${paragraphs.map((paragraph) => `${speaker}${paragraph}`).join("\n\n")}`;
         if (!group || typeof group !== "object") continue;
         const utterances = Array.isArray(group.utterances) ? group.utterances : [];
         for (const utterance of utterances) {
-          if (!utterance || typeof utterance !== "object") continue;
-          const text = String(utterance.text || utterance.result_text || utterance.utterance_text || "").trim();
-          if (!text) continue;
-          const additions = utterance.additions && typeof utterance.additions === "object" ? utterance.additions : {};
-          const speaker = utterance.speaker || utterance.speaker_id || utterance.spk || utterance.speakerId || additions.speaker || additions.speaker_id || additions.spk || additions.speakerId;
-          segments.push({
-            startMs: utterance.start_time !== void 0 ? utterance.start_time : utterance.startTime,
-            endMs: utterance.end_time !== void 0 ? utterance.end_time : utterance.endTime,
-            text,
-            speaker
-          });
+          const row = readDoubaoUtterance(utterance);
+          if (row && row.range) segments.push({ ...row.range, text: row.text, speaker: row.speaker });
         }
       }
       return normalizeTranscriptSegments2(segments);
@@ -1626,7 +1710,8 @@ ${paragraphs.map((paragraph) => `${speaker}${paragraph}`).join("\n\n")}`;
       buildUntimedTranscriptMarkdown,
       transcriptSegmentsCoverText: transcriptSegmentsCoverText2,
       parseTranscriptSegmentsSidecar: parseTranscriptSegmentsSidecar2,
-      extractDoubaoUtteranceSegments: extractDoubaoUtteranceSegments2
+      extractDoubaoUtteranceSegments: extractDoubaoUtteranceSegments2,
+      readDoubaoUtterance
     };
   }
 });
@@ -1636,7 +1721,7 @@ var require_cloud_transcription_response_utils = __commonJS({
   "src/cloud-transcription-response-utils.js"(exports2, module2) {
     "use strict";
     var { dedupeRepeatedTranscriptionLines } = require_transcription_quality_utils();
-    var { extractDoubaoUtteranceSegments: extractDoubaoUtteranceSegments2 } = require_transcript_segment_utils();
+    var { extractDoubaoUtteranceSegments: extractDoubaoUtteranceSegments2, readDoubaoUtterance, normalizeSpeakerLabel } = require_transcript_segment_utils();
     function parseTencentCreateTaskResponse2(payload) {
       const data = payload && payload.Response && payload.Response.Data;
       const taskId = data && (data.TaskId || data.TaskID || data.Taskid);
@@ -1704,25 +1789,48 @@ var require_cloud_transcription_response_utils = __commonJS({
       return parts.join("；");
     }
     __name(formatHttpError2, "formatHttpError");
+    function collectDoubaoText(groups, includeFallback) {
+      const seen = /* @__PURE__ */ new Set();
+      const output = [];
+      const plain = [];
+      function flushPlain() {
+        if (plain.length) output.push(dedupeRepeatedTranscriptionLines(plain.join("\n")));
+        plain.length = 0;
+      }
+      __name(flushPlain, "flushPlain");
+      for (const group of groups) {
+        if (!group) continue;
+        let hasWords = false;
+        for (const item of Array.isArray(group.utterances) ? group.utterances : []) {
+          const row = readDoubaoUtterance(item);
+          if (!row) continue;
+          hasWords = true;
+          const { text, speaker, range } = row;
+          const line = speaker === void 0 ? text : `说话人${speaker}：${text}`;
+          if (!range || range.endMs < range.startMs) {
+            plain.push(line);
+            continue;
+          }
+          const key = JSON.stringify([range.startMs, normalizeSpeakerLabel(speaker), text.replace(/\s+/g, " ")]);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          flushPlain();
+          output.push(line);
+        }
+        if (!hasWords && includeFallback) plain.push(group.text || group.result_text || group.utterance_text || "");
+      }
+      flushPlain();
+      return output.filter(Boolean).join("\n");
+    }
+    __name(collectDoubaoText, "collectDoubaoText");
     function normalizeDoubaoSpeakerText(result) {
-      if (!result || typeof result !== "object") return "";
-      const utterances = Array.isArray(result.utterances) ? result.utterances : [];
-      if (!utterances.length) return "";
-      return dedupeRepeatedTranscriptionLines(utterances.map((item) => {
-        const text = String(item && (item.text || item.result_text || item.utterance_text) || "").trim();
-        if (!text) return "";
-        const additions = item && item.additions && typeof item.additions === "object" ? item.additions : {};
-        const speaker = item && (item.speaker || item.speaker_id || item.spk || item.speakerId || additions.speaker || additions.speaker_id || additions.spk || additions.speakerId);
-        return speaker === void 0 || speaker === null || speaker === "" ? text : `说话人${speaker}：${text}`;
-      }).filter(Boolean).join("\n").trim());
+      return collectDoubaoText([result], false);
     }
     __name(normalizeDoubaoSpeakerText, "normalizeDoubaoSpeakerText");
     function parseDoubaoAsrResult2(payload) {
       const data = typeof payload === "string" ? tryParseJson2(payload) : payload;
       const result = data && data.result;
-      if (Array.isArray(result)) {
-        return dedupeRepeatedTranscriptionLines(result.map((item) => normalizeDoubaoSpeakerText(item) || String(item && (item.text || item.result_text || item.utterance_text) || "").trim()).filter(Boolean).join("\n").trim());
-      }
+      if (Array.isArray(result)) return collectDoubaoText(result, true);
       const speakerText = normalizeDoubaoSpeakerText(result);
       if (speakerText) return speakerText;
       const text = result && (result.text || result.result_text) || data && (data.text || data.transcription) || "";
@@ -1833,6 +1941,7 @@ var require_operator_doubao_task = __commonJS({
       beforeSubmit,
       beforePost = /* @__PURE__ */ __name(() => {
       }, "beforePost"),
+      assertSubmitAvailable,
       signal,
       attempts = 180,
       intervalMs = 5e3,
@@ -1840,12 +1949,14 @@ var require_operator_doubao_task = __commonJS({
     }) {
       checkAbort(signal);
       let pending = await load();
+      checkAbort(signal);
+      if (!(pending == null ? void 0 : pending.submitted)) assertSubmitAvailable == null ? void 0 : assertSubmitAvailable();
       if (!pending || !pending.requestId) {
         pending = { requestId: createRequestId2(), createdAt: (/* @__PURE__ */ new Date()).toISOString(), submitted: false, phase: "intent" };
         await save(pending);
       }
       checkAbort(signal);
-      await beforeSubmit(pending.requestId);
+      await beforeSubmit(pending.requestId, pending.submitted === true);
       checkAbort(signal);
       if (!pending.submitted) {
         pending = { ...pending, submitted: true, phase: "submission_unknown" };
@@ -5453,8 +5564,15 @@ var require_fallback_decision = __commonJS({
   "src/fallback-decision.js"(exports2, module2) {
     "use strict";
     var SUBMISSION_CODES = /* @__PURE__ */ new Set(["SOURCE_ATTEMPT_CONFLICT", "RECORD_GENERATION_CONFLICT", "RECORD_SOURCE_CONFLICT", "SOURCE_FINGERPRINT_CONFLICT", "RECORD_NOT_PROCESSABLE"]);
+    var DAILY_LIMIT2 = "FALLBACK_DAILY_LIMIT";
+    var DAILY_MESSAGE2 = "这条内容超出上传当天的云端兜底限额，不会自动再次提交。仍可在本地处理和同步。";
+    function dailyLimitGate2(error) {
+      return (error == null ? void 0 : error.code) === DAILY_LIMIT2 ? { gateCode: DAILY_LIMIT2, gateStage: "eligibility", gateMessage: DAILY_MESSAGE2 } : null;
+    }
+    __name(dailyLimitGate2, "dailyLimitGate");
     var GATE_CODES = /* @__PURE__ */ new Set([
       ...SUBMISSION_CODES,
+      DAILY_LIMIT2,
       "CLOUD_FALLBACK_DISABLED",
       "CLOUD_FALLBACK_BINDING_REQUIRED",
       "LOCAL_TRANSCRIPTION_MEMBERSHIP_REQUIRED",
@@ -5517,12 +5635,18 @@ var require_fallback_decision = __commonJS({
     }
     __name(attachFallbackDecision2, "attachFallbackDecision");
     function attachFallbackSubmissionFailure2(error, submissionError) {
+      var _a, _b;
+      const limit = dailyLimitGate2(submissionError);
+      if (limit) {
+        if (((_b = (_a = error == null ? void 0 : error.diagnostic) == null ? void 0 : _a.cloudFallback) == null ? void 0 : _b.code) === DAILY_LIMIT2) return error;
+        return attachFallbackDecision2(error, limit);
+      }
       const code = SUBMISSION_CODES.has(submissionError && submissionError.code) ? submissionError.code : "CLOUD_FALLBACK_SUBMIT_FAILED";
       const message = code === "SOURCE_ATTEMPT_CONFLICT" || code === "RECORD_GENERATION_CONFLICT" ? "云端兜底未提交：本次处理标识已变化，请刷新同步状态后再试。" : "云端兜底提交被拒绝，请查看同步历史中的具体原因。";
       return attachFallbackDecision2(error, { gateCode: code, gateStage: "submission", gateMessage: message });
     }
     __name(attachFallbackSubmissionFailure2, "attachFallbackSubmissionFailure");
-    module2.exports = { sanitizeFallbackDecision: sanitizeFallbackDecision2, attachFallbackDecision: attachFallbackDecision2, attachFallbackSubmissionFailure: attachFallbackSubmissionFailure2 };
+    module2.exports = { DAILY_LIMIT: DAILY_LIMIT2, DAILY_MESSAGE: DAILY_MESSAGE2, dailyLimitGate: dailyLimitGate2, sanitizeFallbackDecision: sanitizeFallbackDecision2, attachFallbackDecision: attachFallbackDecision2, attachFallbackSubmissionFailure: attachFallbackSubmissionFailure2 };
   }
 });
 
@@ -9254,6 +9378,43 @@ var require_transcript_correction_utils = __commonJS({
       return { segments: payload.segments, paragraphBreaks };
     }
     __name(parseCorrectionResponse, "parseCorrectionResponse");
+    function alignCorrectionSegments2(text, segments) {
+      let cursor = 0;
+      const gaps = [];
+      for (const segment of segments) {
+        const value = String(segment && segment.text || "").trim();
+        if (!value) return null;
+        const start = cursor;
+        while (cursor < text.length && /\s/u.test(text[cursor])) cursor++;
+        if (!text.startsWith(value, cursor)) return null;
+        gaps.push(text.slice(start, cursor));
+        cursor += value.length;
+      }
+      if (text.slice(cursor).trim()) return null;
+      return [...gaps, text.slice(cursor)];
+    }
+    __name(alignCorrectionSegments2, "alignCorrectionSegments");
+    function protectedFacts(text) {
+      return String(text).normalize("NFKC").toLowerCase().replace(/(\d)\s+(?=[%‰年月日天周时分秒个美欧英港元万亿人民币])/gu, "$1").match(/[+\-−]?\d+(?:[.,:/-]\d+)*(?:[%‰]|美元|欧元|英镑|港元|人民币|万元|亿元|元|万|亿|年|个月|月|日|天|周|小时|分钟|秒)?|[零〇一二两三四五六七八九十百千万亿]+|增长|增加|上升|上涨|提高|下降|减少|降低|下跌|下滑|[不没无未勿别非否]|禁止|拒绝|\b(?:no|not|never|without|cannot)\b|n['’]t\b/gu) || [];
+    }
+    __name(protectedFacts, "protectedFacts");
+    function negationOffsets(text) {
+      const core = text.normalize("NFKC").replace(/[\s\p{P}]/gu, "");
+      return Array.from(core.matchAll(/[不没无未勿别非否]|禁止|拒绝/gu), (match) => match.index).join(",");
+    }
+    __name(negationOffsets, "negationOffsets");
+    function dropsPhrase(source, candidate) {
+      const before = source.replace(/[\s\p{P}]/gu, "");
+      const after = candidate.replace(/[\s\p{P}]/gu, "");
+      return toCodePoints(before).length - toCodePoints(after).length >= 2;
+    }
+    __name(dropsPhrase, "dropsPhrase");
+    function sameCorrectionFacts2(before, after) {
+      const original = protectedFacts(before);
+      const candidate = protectedFacts(after);
+      return original.length === candidate.length && original.every((token, i) => token === candidate[i]) && negationOffsets(before) === negationOffsets(after);
+    }
+    __name(sameCorrectionFacts2, "sameCorrectionFacts");
     function validateCorrection(batch, payload, options = {}) {
       const maxRatio = Number(options.maxEditRatio) || MAX_EDIT_RATIO;
       const items = Array.isArray(payload && payload.segments) ? payload.segments : [];
@@ -9274,7 +9435,7 @@ var require_transcript_correction_utils = __commonJS({
         }
         const originalLength = Math.max(1, toCodePoints(source.text).length);
         const ratio = charEditDistance(source.text, text) / originalLength;
-        if (ratio > maxRatio) {
+        if (ratio > maxRatio || dropsPhrase(source.text, text) || !sameCorrectionFacts2(source.text, text)) {
           corrected.push({ ...source, text: source.text });
           rejectedCount += 1;
           continue;
@@ -9293,6 +9454,8 @@ var require_transcript_correction_utils = __commonJS({
     }
     __name(applyCorrectionToSegments, "applyCorrectionToSegments");
     module2.exports = {
+      alignCorrectionSegments: alignCorrectionSegments2,
+      sameCorrectionFacts: sameCorrectionFacts2,
       MAX_CHARS_PER_BATCH,
       MAX_SEGMENTS_PER_BATCH,
       MAX_EDIT_RATIO,
@@ -17384,6 +17547,134 @@ Content-Type: ${String(contentType || "audio/mpeg").replace(/[\r\n]/g, "")}\r
   }
 });
 
+// src/operator-media-stall.js
+var require_operator_media_stall = __commonJS({
+  "src/operator-media-stall.js"(exports2, module2) {
+    "use strict";
+    function createMediaWatchdog({ mediaIdleTimeoutMs, mediaTotalTimeoutMs, localAsrTimeoutMs, providerTimeoutMs } = {}) {
+      const duration = /* @__PURE__ */ __name((ms, fallback) => Number.isFinite(ms) && ms > 0 ? ms : fallback, "duration");
+      const idle = duration(mediaIdleTimeoutMs, 5 * 6e4);
+      const total = duration(mediaTotalTimeoutMs, 60 * 6e4);
+      const detached = /* @__PURE__ */ new Map();
+      const sharedVideo = /* @__PURE__ */ new Set([
+        "douyin",
+        "media-transcode",
+        "media-handoff",
+        "media-local-asr",
+        "/transcriptions/fallback/worker/media/prepare",
+        "/transcriptions/fallback/worker/media/complete"
+      ]);
+      const stalled = /* @__PURE__ */ __name(() => Object.assign(new Error("运营节点媒体处理长时间没有进展"), {
+        code: "OPERATOR_MEDIA_STALLED",
+        retryable: true
+      }), "stalled");
+      const cancelled = /* @__PURE__ */ __name(() => Object.assign(new Error("运营节点任务已取消"), {
+        name: "AbortError",
+        code: "OPERATOR_NODE_CANCELLED"
+      }), "cancelled");
+      const blocked = /* @__PURE__ */ __name((state) => state && (state.probe || state.count >= 2 && performance.now() < state.nextProbe), "blocked");
+      function watch(key, parent, start, { onLate, requestMs, localAsr = false, provider = false } = {}) {
+        if (parent == null ? void 0 : parent.aborted) return Promise.reject(cancelled());
+        const budget = requestMs ? Math.min(idle, requestMs) : idle;
+        const state = detached.get(key) || { count: 0, probe: false, nextProbe: 0 };
+        const probe = state.count >= 2;
+        if (blocked(state)) return Promise.reject(stalled());
+        if (probe) state.probe = true;
+        detached.set(key, state);
+        const child = new AbortController();
+        let last = performance.now();
+        let end = last + total;
+        let bytes = 0;
+        let asr = localAsr || provider;
+        const asrBudget = provider ? duration(providerTimeoutMs, 30 * 6e4) : duration(localAsrTimeoutMs, 6 * 60 * 6e4);
+        const deadline = /* @__PURE__ */ __name(() => asr ? last + asrBudget : Math.min(end, last + budget), "deadline");
+        return new Promise((resolve, reject) => {
+          let timer;
+          let done = false;
+          let abandoned = false;
+          const close = /* @__PURE__ */ __name(() => {
+            done = true;
+            clearTimeout(timer);
+            parent == null ? void 0 : parent.removeEventListener("abort", abort);
+          }, "close");
+          const detach = /* @__PURE__ */ __name((error) => {
+            if (done) return;
+            close();
+            abandoned = true;
+            if (probe) state.probe = false;
+            state.count++;
+            if (state.count >= 2) {
+              const interval = Math.min(6e4, budget) * 2 ** Math.min(16, state.count - 2);
+              state.nextProbe = performance.now() + Math.min(interval, sharedVideo.has(key) ? 3e4 : 60 * 6e4);
+            }
+            child.abort();
+            reject(error);
+          }, "detach");
+          const abort = /* @__PURE__ */ __name(() => detach(cancelled()), "abort");
+          const current = /* @__PURE__ */ __name(() => {
+            if (!done && performance.now() >= deadline()) detach(stalled());
+            return !done;
+          }, "current");
+          const arm = /* @__PURE__ */ __name(() => {
+            clearTimeout(timer);
+            if (current()) timer = setTimeout(arm, Math.max(1, Math.ceil(deadline() - performance.now())));
+          }, "arm");
+          const onProgress = /* @__PURE__ */ __name((p) => {
+            if (!current() || asr) return;
+            const n = (p == null ? void 0 : p.received) ?? (p == null ? void 0 : p.bytesReceived) ?? (p == null ? void 0 : p.bytesSent) ?? (p == null ? void 0 : p.receivedBytes) ?? (p == null ? void 0 : p.loaded);
+            if (!Number.isSafeInteger(n) || n <= bytes) return;
+            bytes = n;
+            last = performance.now();
+          }, "onProgress");
+          const onTranscribing = /* @__PURE__ */ __name((value) => {
+            if (!current() || asr === value) return;
+            const now = performance.now();
+            if (asr) end += now - last;
+            asr = value;
+            last = now;
+            bytes = 0;
+            arm();
+          }, "onTranscribing");
+          const settle = /* @__PURE__ */ __name((ok, value) => {
+            if (current()) {
+              close();
+              if (probe && detached.get(key) === state) detached.delete(key);
+              if (ok) resolve(value);
+              else reject(value);
+            } else if (abandoned) {
+              state.count--;
+              if (ok && onLate) Promise.resolve().then(() => onLate(value)).catch(() => {
+              });
+            }
+          }, "settle");
+          parent == null ? void 0 : parent.addEventListener("abort", abort, { once: true });
+          arm();
+          try {
+            if (!done) Promise.resolve(start({ signal: child.signal, onProgress, onTranscribing })).then((value) => settle(true, value), (error) => settle(false, error));
+          } catch (error) {
+            settle(false, error);
+          }
+        });
+      }
+      __name(watch, "watch");
+      watch.blocked = (key) => !!blocked(detached.get(key));
+      watch.nextProbeDelay = () => {
+        let delay2 = Infinity;
+        for (const state of detached.values()) {
+          if (state.count >= 2 && !state.probe && blocked(state)) delay2 = Math.min(delay2, state.nextProbe - performance.now());
+        }
+        return delay2;
+      };
+      watch.assertAvailable = (key) => {
+        if (blocked(detached.get(key))) throw stalled();
+      };
+      return watch;
+    }
+    __name(createMediaWatchdog, "createMediaWatchdog");
+    module2.exports = { createMediaWatchdog };
+  }
+});
+
 // src/operator-media-node.js
 var require_operator_media_node = __commonJS({
   "src/operator-media-node.js"(exports2, module2) {
@@ -17392,6 +17683,16 @@ var require_operator_media_node = __commonJS({
     var bilibiliDiagnostic2 = require_bilibili_diagnostic_utils();
     var { sanitizeArticleTransportDiagnostic: sanitizeArticleTransportDiagnostic2 } = require_article_transport_diagnostic();
     var fs2 = require("fs");
+    var os2 = require("os");
+    var path2 = require("path");
+    var { createMediaWatchdog } = require_operator_media_stall();
+    async function discardLateMedia(result) {
+      const file = typeof result === "string" ? result : (result == null ? void 0 : result.tempPath) || (result == null ? void 0 : result.owned) && result.path;
+      if (!file || typeof file !== "string" || path2.dirname(file) !== os2.tmpdir()) return;
+      if (!/^wechat-inbox-(?:sync-(?:x-[a-f0-9]{24}|[0-9]+-[a-f0-9]{8})\.[a-z0-9]+|cloud-media-[0-9]+-[a-f0-9]{10}\.mp3)$/.test(path2.basename(file))) return;
+      await fs2.promises.rm(file, { force: true });
+    }
+    __name(discardLateMedia, "discardLateMedia");
     var http2 = require("http");
     var https2 = require("https");
     var OPERATOR_NODE_ENABLED_ENV2 = "WECHAT_INBOX_OPERATOR_NODE_ENABLED";
@@ -17412,6 +17713,8 @@ var require_operator_media_node = __commonJS({
     var DEFAULT_POLL_INTERVAL_MS = 15e3;
     var DEFAULT_MAX_IDLE_POLL_INTERVAL_MS = 12e4;
     var DEFAULT_HEARTBEAT_INTERVAL_MS = 3e4;
+    var JOB_LEASE_MS = 5 * 6e4;
+    var serverTime = /* @__PURE__ */ Symbol("worker response date");
     var DEFAULT_REQUEST_TIMEOUT_MS = 3e4;
     var MAX_OPERATOR_RESPONSE_BYTES = 1024 * 1024;
     var MAX_OPERATOR_MEDIA_BYTES = 100 * 1024 * 1024;
@@ -17502,14 +17805,14 @@ var require_operator_media_node = __commonJS({
       if (signal && signal.aborted) throw nodeError("OPERATOR_NODE_CANCELLED", "运营节点任务已取消", { name: "AbortError" });
     }
     __name(throwIfAborted2, "throwIfAborted");
-    function requestJsonViaNode2(baseUrl, path2, token, body, {
+    function requestJsonViaNode2(baseUrl, path3, token, body, {
       signal,
       timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
       allowInsecureLoopback = false
     } = {}) {
       let parsed;
       try {
-        parsed = new URL(`${String(baseUrl || "").replace(/\/+$/, "")}${path2}`);
+        parsed = new URL(`${String(baseUrl || "").replace(/\/+$/, "")}${path3}`);
       } catch (_) {
         return Promise.reject(nodeError("OPERATOR_NODE_API_INVALID", "运营节点 API 地址无效"));
       }
@@ -17563,6 +17866,7 @@ var require_operator_media_node = __commonJS({
               text += chunk;
             });
             response.on("end", () => {
+              var _a;
               let payload = null;
               try {
                 payload = text ? JSON.parse(text) : {};
@@ -17577,6 +17881,9 @@ var require_operator_media_node = __commonJS({
                 );
                 finish(error);
                 return;
+              }
+              if (payload && typeof payload === "object" && ((_a = response.headers) == null ? void 0 : _a.date)) {
+                Object.defineProperty(payload, serverTime, { value: Date.parse(response.headers.date) });
               }
               finish(null, payload);
             });
@@ -17705,6 +18012,7 @@ var require_operator_media_node = __commonJS({
       return {
         participants: /* @__PURE__ */ new Set(),
         rejectedCapabilities: /* @__PURE__ */ new Set(),
+        watchdogs: /* @__PURE__ */ new Map(),
         timer: null,
         inFlight: null,
         controller: null,
@@ -17722,6 +18030,10 @@ var require_operator_media_node = __commonJS({
       env = process.env,
       apiBase = "",
       request = null,
+      mediaIdleTimeoutMs,
+      mediaTotalTimeoutMs,
+      localAsrTimeoutMs,
+      providerTimeoutMs,
       pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
       heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
       capacityHeartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -17733,7 +18045,23 @@ var require_operator_media_node = __commonJS({
       clearTimer = /* @__PURE__ */ __name((id) => clearTimeout(id), "clearTimer")
     } = {}) {
       const config = readOperatorNodeConfig({ env, apiBase });
-      const callApi = typeof request === "function" ? request : (path2, body, options) => requestJsonViaNode2(config.apiBase, path2, config.workerToken, body, options);
+      const watch = createMediaWatchdog({ mediaIdleTimeoutMs, mediaTotalTimeoutMs, localAsrTimeoutMs, providerTimeoutMs });
+      const transport = typeof request === "function" ? request : (path3, body, options) => requestJsonViaNode2(config.apiBase, path3, config.workerToken, body, options);
+      const callApi = /* @__PURE__ */ __name((route, body, options = {}) => {
+        return watch(
+          route,
+          options.signal,
+          ({ signal }) => transport(route, body, { ...options, signal }),
+          { requestMs: (options.timeoutMs || DEFAULT_REQUEST_TIMEOUT_MS) + 1e3 }
+        );
+      }, "callApi");
+      const cleanup = /* @__PURE__ */ __name((file) => watch(
+        "media-cleanup",
+        null,
+        () => fs2.promises.rm(file, { force: true }),
+        { requestMs: 1e4 }
+      ).catch(() => {
+      }), "cleanup");
       let running = false;
       let pollTimer = null;
       let pollInFlight = null;
@@ -17741,8 +18069,18 @@ var require_operator_media_node = __commonJS({
       let activePromise = null;
       let activeController = null;
       let activeHeartbeatTimer = null;
+      let leaseTimer = null;
       const capacity = sharedCapacity || createCapacityState();
+      capacity.watchdogs.set(lane, watch);
       const capacityParticipant = /* @__PURE__ */ __name(() => Boolean(activeJob), "capacityParticipant");
+      const blocked = /* @__PURE__ */ __name((scope, ...keys) => {
+        const guard = capacity.watchdogs.get(scope) || capacity.watchdogs.get("");
+        return !!guard && keys.some((key) => guard.blocked(key));
+      }, "blocked");
+      const workerRoute = /* @__PURE__ */ __name((name) => "/transcriptions/fallback/worker/" + name, "workerRoute");
+      const controlBlocked = /* @__PURE__ */ __name((scope) => blocked(scope, workerRoute("claim"), workerRoute("heartbeat"), workerRoute("complete")), "controlBlocked");
+      const handoffBlocked = /* @__PURE__ */ __name(() => blocked("media", "media-handoff", workerRoute("media/prepare"), workerRoute("media/complete")), "handoffBlocked");
+      const inlineAsrBlocked = /* @__PURE__ */ __name(() => blocked("media", "media-transcode", "media-local-asr"), "inlineAsrBlocked");
       let stopRequested = false;
       let lastErrorCode = "";
       let lastPollAt = 0;
@@ -17773,7 +18111,7 @@ var require_operator_media_node = __commonJS({
       }), "snapshot");
       const schedule = /* @__PURE__ */ __name((delay2 = pollIntervalMs) => {
         if (!running || pollTimer) return;
-        nextPollDelayMs = Math.max(1e3, Number(delay2) || DEFAULT_POLL_INTERVAL_MS);
+        nextPollDelayMs = Math.max(1e3, Math.min(Number(delay2) || DEFAULT_POLL_INTERVAL_MS, Math.ceil(watch.nextProbeDelay())));
         pollTimer = setTimer(() => {
           pollTimer = null;
           poll().catch(() => {
@@ -17781,48 +18119,125 @@ var require_operator_media_node = __commonJS({
         }, nextPollDelayMs);
         if (pollTimer && typeof pollTimer.unref === "function") pollTimer.unref();
       }, "schedule");
-      const heartbeat = /* @__PURE__ */ __name(async (job, stage, progress) => {
+      const assertCurrentLease = /* @__PURE__ */ __name((owner) => {
+        if (!owner || owner !== activeJob || owner.leaseRevoked || owner.leaseDeadline != null && performance.now() >= owner.leaseDeadline) {
+          if (owner && owner === activeJob && !owner.completionSent) {
+            owner.leaseRevoked = true;
+            lastErrorCode = "LEASE_LOST";
+            activeController.abort();
+          }
+          throw nodeError("LEASE_LOST", "节点租约已过期");
+        }
+      }, "assertCurrentLease");
+      const heartbeat = /* @__PURE__ */ __name(async (job, stage, progress, signal = activeController == null ? void 0 : activeController.signal) => {
         const body = { ...baseForJob(job), ...activeJob && activeJob.providerRequestId ? { providerRequestId: activeJob.providerRequestId } : {}, stage: String(stage || "").slice(0, 64), progress: Math.max(0, Math.min(100, Number(progress) || 0)) };
-        return await callApi("/transcriptions/fallback/worker/heartbeat", body, { signal: activeController && activeController.signal });
+        const owner = activeJob;
+        assertCurrentLease(owner);
+        const started = performance.now();
+        const response = await callApi("/transcriptions/fallback/worker/heartbeat", body, { signal });
+        if (!owner || owner !== activeJob || (signal == null ? void 0 : signal.aborted) || owner.completionSent) return response;
+        assertCurrentLease(owner);
+        const data = (response == null ? void 0 : response.data) ?? response;
+        if ((response == null ? void 0 : response.success) === false) throw nodeError(response.errCode || response.code || "HEARTBEAT_FAILED", "节点续租未确认");
+        if ((data == null ? void 0 : data.attemptId) && data.attemptId !== body.attemptId || (data == null ? void 0 : data.jobId) && data.jobId !== body.jobId || (data == null ? void 0 : data.fencingVersion) != null && Number(data.fencingVersion) !== Number(body.fencingVersion)) {
+          throw nodeError("LEASE_LOST", "节点租约不匹配");
+        }
+        const expiry = Date.parse(data == null ? void 0 : data.leaseExpiresAt);
+        if (!Number.isFinite(expiry)) {
+          if (owner.confirmedExpiry) {
+            throw nodeError("HEARTBEAT_UNCONFIRMED", "续租响应缺少租约时间");
+          }
+          if (owner.leaseDeadline != null && (response == null ? void 0 : response.success) !== true) return response;
+        } else {
+          if (owner.confirmedExpiry && expiry <= owner.confirmedExpiry) return response;
+          owner.confirmedExpiry = expiry;
+        }
+        const serverNow = response == null ? void 0 : response[serverTime];
+        const budget = Number.isFinite(expiry) ? Math.min(JOB_LEASE_MS, expiry - (Number.isFinite(serverNow) ? serverNow + 1e3 : clock())) : JOB_LEASE_MS;
+        const deadline = started + budget;
+        if (!owner.leaseDeadline || deadline > owner.leaseDeadline) {
+          owner.leaseDeadline = deadline;
+          clearTimeout(leaseTimer);
+          const expire = /* @__PURE__ */ __name(() => {
+            if (owner !== activeJob || owner.leaseDeadline !== deadline || owner.completionSent) return;
+            const remaining = deadline - performance.now();
+            if (remaining > 0) {
+              leaseTimer = setTimeout(expire, Math.ceil(remaining));
+              return;
+            }
+            owner.leaseRevoked = true;
+            lastErrorCode = "LEASE_LOST";
+            activeController.abort();
+          }, "expire");
+          expire();
+        }
+        return response;
       }, "heartbeat");
       const stopHeartbeat = /* @__PURE__ */ __name(() => {
+        clearTimeout(leaseTimer);
+        leaseTimer = null;
         if (activeHeartbeatTimer) clearInterval(activeHeartbeatTimer);
         activeHeartbeatTimer = null;
       }, "stopHeartbeat");
       const startHeartbeat = /* @__PURE__ */ __name((job) => {
-        stopHeartbeat();
+        if (activeHeartbeatTimer) clearInterval(activeHeartbeatTimer);
+        const controller = activeController;
+        let pending = false;
         activeHeartbeatTimer = setInterval(async () => {
-          if (!running || !activeJob || !activeController || activeController.signal.aborted) return;
+          if (pending || !running || !activeJob || controller !== activeController || controller.signal.aborted) return;
+          pending = true;
           try {
             await heartbeat(job, activeJob.stage || "processing", activeJob.progress || 10);
           } catch (error) {
+            if (controller !== activeController || controller.signal.aborted || !activeHeartbeatTimer) return;
             lastErrorCode = redactError(error).code;
             if (error && error.code !== "STALE_HEARTBEAT" && (error.code === "LEASE_LOST" || error.code === "JOB_CANCELLED")) {
-              activeController.abort();
+              activeJob.leaseRevoked = true;
+              controller.abort();
             }
+          } finally {
+            pending = false;
           }
         }, Math.max(5e3, Number(heartbeatIntervalMs) || DEFAULT_HEARTBEAT_INTERVAL_MS));
         if (activeHeartbeatTimer && typeof activeHeartbeatTimer.unref === "function") activeHeartbeatTimer.unref();
       }, "startHeartbeat");
       const complete = /* @__PURE__ */ __name(async (job, body) => {
+        if (activeJob) {
+          if (activeJob.leaseRevoked || activeJob.completionSent) return null;
+          assertCurrentLease(activeJob);
+          if (!["failed", "submission_unknown"].includes(body.outcome)) throwIfAborted2(activeController.signal);
+          activeJob.completionSent = true;
+        }
         return await callApi("/transcriptions/fallback/worker/complete", { ...baseForJob(job), ...body }, { signal: null });
       }, "complete");
       const handoffCapturedMedia = /* @__PURE__ */ __name(async (job, inputPath) => {
-        activeJob.stage = "acquiring";
-        activeJob.progress = 55;
-        const uploaded = await plugin.uploadWorkerMediaForJob(inputPath, job, {
-          signal: activeController.signal,
+        const owner = activeJob;
+        owner.stage = "acquiring";
+        owner.progress = 55;
+        const uploaded = await watch("media-handoff", activeController.signal, ({ signal, onProgress }) => plugin.uploadWorkerMediaForJob(inputPath, job, {
+          signal,
+          onProgress,
           workerConfig: config,
-          request: callApi,
+          request: /* @__PURE__ */ __name((route, payload, options) => {
+            throwIfAborted2(signal);
+            assertCurrentLease(owner);
+            if (route === "/transcriptions/fallback/worker/media/complete") {
+              watch.assertAvailable(route);
+              owner.completionSent = true;
+            }
+            return callApi(route, payload, { ...options, signal });
+          }, "request"),
           beforeComplete: /* @__PURE__ */ __name(async () => {
-            await heartbeat(job, "acquiring", 90);
+            throwIfAborted2(signal);
+            assertCurrentLease(owner);
+            await heartbeat(job, "acquiring", 90, signal);
           }, "beforeComplete")
-        });
+        }));
         stopHeartbeat();
         return uploaded.completion;
       }, "handoffCapturedMedia");
       const transcribeCapturedMedia = /* @__PURE__ */ __name(async (job, inputPath) => {
-        if (getCapabilities().includes("media_handoff") && !getCapabilities().includes("local_asr")) {
+        if (getCapabilities().includes("media_handoff") && (!getCapabilities().includes("local_asr") || inlineAsrBlocked())) {
           return await handoffCapturedMedia(job, inputPath);
         }
         if (!plugin || typeof plugin.transcodeCloudFallbackMediaToMp3 !== "function" || typeof plugin.runOperatorLocalTranscription !== "function" && typeof plugin.runLocalTranscription !== "function") {
@@ -17832,7 +18247,12 @@ var require_operator_media_node = __commonJS({
           if (getCapabilities().includes("media_handoff")) return await handoffCapturedMedia(job, inputPath);
           throw nodeError("OPERATOR_ASR_BUSY", "运营节点本地转写正忙", { retryable: true });
         }
-        const prepared = await plugin.transcodeCloudFallbackMediaToMp3(inputPath, { signal: activeController.signal });
+        const prepared = await watch(
+          "media-transcode",
+          activeController.signal,
+          ({ signal }) => plugin.transcodeCloudFallbackMediaToMp3(inputPath, { signal }),
+          { onLate: discardLateMedia }
+        );
         const asrPath = String(prepared && prepared.path || "").trim();
         if (!asrPath) throw nodeError("OPERATOR_MEDIA_TRANSCODE_EMPTY", "运营节点未准备好本地转写音频", { retryable: true });
         try {
@@ -17841,14 +18261,14 @@ var require_operator_media_node = __commonJS({
           const runLocalAsr = typeof plugin.runOperatorLocalTranscription === "function" ? plugin.runOperatorLocalTranscription.bind(plugin) : plugin.runLocalTranscription.bind(plugin);
           let result;
           try {
-            result = await runLocalAsr(asrPath, {
+            result = await watch("media-local-asr", activeController.signal, ({ signal }) => runLocalAsr(asrPath, {
               inputPath: asrPath,
-              signal: activeController.signal,
+              signal,
               includeQualityDetails: true,
               recordId: "",
               sourceUrl: String(job && job.sourceUrl || ""),
               operatorNode: true
-            });
+            }), { localAsr: true });
           } catch (error) {
             if (error && (error.code === "TRANSCRIPTION_NO_SPEECH" && ["full-decode-and-vad-no-speech-segments", "non-speech-markers", "empty-transcript-after-success"].includes(error.noSpeechEvidence) || error.code === "LOCAL_ASR_NO_SPEECH" && error.noSpeech === true && error.retryable === false)) {
               stopHeartbeat();
@@ -17873,10 +18293,7 @@ var require_operator_media_node = __commonJS({
           });
         } finally {
           if (prepared && prepared.owned === true && asrPath !== inputPath) {
-            try {
-              await fs2.promises.rm(asrPath, { force: true });
-            } catch (_) {
-            }
+            await cleanup(asrPath);
           }
         }
       }, "transcribeCapturedMedia");
@@ -17917,7 +18334,28 @@ var require_operator_media_node = __commonJS({
         } catch (_) {
         }
         if (!rejectedCapabilities.has("x_video") && capabilities.includes("local_asr") && typeof plugin.acquireOperatorXVideoContent === "function") capabilities.push("x_video");
-        return capabilities;
+        const withdrawn = /* @__PURE__ */ new Set();
+        if (controlBlocked("media")) withdrawn.add("media_acquire");
+        if (controlBlocked("doubao") || blocked("doubao", "doubao", "doubao-submit", "doubao-query")) withdrawn.add("doubao");
+        if (controlBlocked("local_asr") || blocked("local_asr", "controlled-media", "media-integrity", "local-asr")) {
+          withdrawn.add("local_asr");
+          withdrawn.add("x_video");
+        }
+        for (const capability of [
+          XIAOHONGSHU_CAPABILITY,
+          WECHAT_ARTICLE_CAPABILITY,
+          TOUTIAO_ARTICLE_CAPABILITY,
+          ZHIHU_ARTICLE_CAPABILITY,
+          WECHAT_CHANNELS_CAPABILITY,
+          BILIBILI_CAPABILITY,
+          XIAOYUZHOU_CAPABILITY
+        ]) {
+          if (blocked("media", capability)) withdrawn.add(capability);
+        }
+        if (blocked("media", "x")) withdrawn.add("x_video");
+        if (blocked("media", workerRoute("media/resolve"))) withdrawn.add(WECHAT_CHANNELS_CAPABILITY);
+        if (blocked("media", "douyin") || handoffBlocked() || !capabilities.includes("media_handoff") && inlineAsrBlocked()) withdrawn.add(MEDIA_TRANSCODE_CAPABILITY);
+        return capabilities.filter((capability) => !withdrawn.has(capability));
       }, "getCapabilities");
       const withCapabilityNegotiation = /* @__PURE__ */ __name(async (send, isCurrent = () => true) => {
         const offered = getCapabilities();
@@ -17926,7 +18364,7 @@ var require_operator_media_node = __commonJS({
         } catch (error) {
           if (!error || error.code !== "WORKER_CAPABILITY_FORBIDDEN") throw error;
         }
-        const accepted = ["media_acquire"];
+        const accepted = offered.includes("media_acquire") ? ["media_acquire"] : [];
         const rejected = [];
         await send(accepted);
         for (const candidate of offered.filter((c) => c !== "media_acquire")) {
@@ -18059,16 +18497,18 @@ var require_operator_media_node = __commonJS({
           throw nodeError("OPERATOR_DOUBAO_ASR_UNAVAILABLE", "运营节点未配置可用的豆包转写能力", { retryable: true });
         }
         activeController = new AbortController();
+        const acquire = /* @__PURE__ */ __name((start) => watch(mediaPlatform, activeController.signal, start, { onLate: discardLateMedia }), "acquire");
         activeJob = { phase, backend: String(job.backend || "").trim(), stage: "acquiring", progress: 5 };
-        startHeartbeat(job);
         let tempPath = "";
         try {
           await heartbeat(job, "acquiring", 5);
+          throwIfAborted2(activeController.signal);
+          startHeartbeat(job);
           if (phase === "media" && mediaPlatform === "xiaohongshu") {
             if (!plugin || typeof plugin.acquireOperatorXiaohongshuContent !== "function") {
               throw nodeError("OPERATOR_MEDIA_HANDLER_UNAVAILABLE", "运营节点小红书抓取能力未就绪", { retryable: true });
             }
-            const acquired = await plugin.acquireOperatorXiaohongshuContent(job.sourceUrl, { signal: activeController.signal });
+            const acquired = await acquire((options) => plugin.acquireOperatorXiaohongshuContent(job.sourceUrl, options));
             if (acquired && acquired.kind === "content") {
               const content = acquired.content && typeof acquired.content === "object" ? acquired.content : null;
               const markdown = String(content && content.markdown || "").trim();
@@ -18090,7 +18530,7 @@ var require_operator_media_node = __commonJS({
             if (!plugin || typeof plugin.acquireOperatorWechatArticleContent !== "function") {
               throw nodeError("OPERATOR_MEDIA_HANDLER_UNAVAILABLE", "运营节点公众号抓取能力未就绪", { retryable: true });
             }
-            const article = await plugin.acquireOperatorWechatArticleContent(job.sourceUrl, { signal: activeController.signal });
+            const article = await acquire((options) => plugin.acquireOperatorWechatArticleContent(job.sourceUrl, options));
             const articleContent = article && article.content;
             if (!articleContent || !String(articleContent.markdown || "").trim()) {
               throw nodeError("OPERATOR_WECHAT_ARTICLE_EMPTY", "运营节点未提取到公众号正文", { retryable: true });
@@ -18103,7 +18543,7 @@ var require_operator_media_node = __commonJS({
             if (!plugin || typeof plugin.acquireOperatorToutiaoArticleContent !== "function") {
               throw nodeError("OPERATOR_MEDIA_HANDLER_UNAVAILABLE", "运营节点今日头条抓取能力未就绪", { retryable: true });
             }
-            const article = await plugin.acquireOperatorToutiaoArticleContent(job.sourceUrl, { signal: activeController.signal });
+            const article = await acquire((options) => plugin.acquireOperatorToutiaoArticleContent(job.sourceUrl, options));
             const articleContent = article && article.content;
             if (!articleContent || !String(articleContent.markdown || "").trim()) {
               throw nodeError("OPERATOR_TOUTIAO_ARTICLE_EMPTY", "运营节点未提取到今日头条正文", { retryable: true });
@@ -18116,7 +18556,8 @@ var require_operator_media_node = __commonJS({
             if (!plugin || typeof plugin.acquireOperatorZhihuArticleContent !== "function") {
               throw nodeError("OPERATOR_MEDIA_HANDLER_UNAVAILABLE", "运营节点知乎抓取能力未就绪", { retryable: true });
             }
-            const article = await plugin.acquireOperatorZhihuArticleContent(job.sourceUrl, { signal: activeController.signal });
+            const article = await acquire((options) => plugin.acquireOperatorZhihuArticleContent(job.sourceUrl, options));
+            if (activeController.signal.aborted) throw nodeError("OPERATOR_NODE_STOPPED", "知乎文章获取已停止");
             const articleContent = article && article.content;
             if (!articleContent || !String(articleContent.markdown || "").trim()) {
               throw nodeError("OPERATOR_ZHIHU_ARTICLE_EMPTY", "运营节点未提取到知乎正文", { retryable: true });
@@ -18126,7 +18567,7 @@ var require_operator_media_node = __commonJS({
             return await complete(job, { phase: "media", outcome: "succeeded", content: articleContent });
           }
           if (phase === "media" && mediaPlatform === "x") {
-            const result2 = await plugin.acquireOperatorXVideoContent(job.sourceUrl, { signal: activeController.signal });
+            const result2 = await acquire((options) => plugin.acquireOperatorXVideoContent(job.sourceUrl, options));
             if (activeController.signal.aborted) throw Object.assign(new Error("Operator stopped"), { name: "AbortError" });
             if (!((_a = result2 == null ? void 0 : result2.content) == null ? void 0 : _a.markdown) || result2.status !== "no_speech" && result2.resultKind !== "content" && !result2.transcription) throw nodeError("X_VIDEO_RESULT_INCOMPLETE", "X 视频未完整处理", { retryable: true });
             stopHeartbeat();
@@ -18136,11 +18577,12 @@ var require_operator_media_node = __commonJS({
             if (!plugin || typeof plugin.acquireOperatorWechatChannelsMediaToTempFile !== "function") {
               throw nodeError("OPERATOR_MEDIA_HANDLER_UNAVAILABLE", "运营节点视频号原生提取能力未就绪", { retryable: true });
             }
-            const signal = activeController.signal;
-            tempPath = await plugin.acquireOperatorWechatChannelsMediaToTempFile(job.sourceUrl, {
+            tempPath = await acquire(({ signal, onProgress }) => plugin.acquireOperatorWechatChannelsMediaToTempFile(job.sourceUrl, {
               signal,
+              onProgress,
               resolvePublicPreview: /* @__PURE__ */ __name(async () => {
                 var _a2;
+                throwIfAborted2(signal);
                 try {
                   const response = await callApi("/transcriptions/fallback/worker/media/resolve", baseForJob(job), { signal, timeoutMs: 45e3 });
                   return (_a2 = response == null ? void 0 : response.data) == null ? void 0 : _a2.mediaUrl;
@@ -18159,13 +18601,13 @@ var require_operator_media_node = __commonJS({
                   throw error;
                 }
               }, "resolvePublicPreview")
-            });
+            }));
             if (!tempPath) throw nodeError("OPERATOR_MEDIA_ACQUIRE_EMPTY", "运营节点未能从视频号原链接获取媒体", { retryable: true });
             activeJob.progress = 45;
             return await transcribeCapturedMedia(job, tempPath);
           }
           if (phase === "media" && ["bilibili", "xiaoyuzhou"].includes(mediaPlatform) && getCapabilities().includes("media_handoff") && typeof plugin.acquireOperatorNativePlatformContent === "function") {
-            const captured = await plugin.acquireOperatorNativePlatformContent(mediaPlatform, job.sourceUrl, { signal: activeController.signal });
+            const captured = await acquire((options) => plugin.acquireOperatorNativePlatformContent(mediaPlatform, job.sourceUrl, options));
             if (captured.transcription) {
               stopHeartbeat();
               return await complete(job, { phase: "media", outcome: "succeeded", transcription: captured.transcription });
@@ -18186,11 +18628,11 @@ var require_operator_media_node = __commonJS({
               content: sourceUrl,
               metadata: { url: sourceUrl, title: String(job.title || ""), platform: mediaPlatform === "bilibili" ? "B站" : "小宇宙" }
             };
-            const result2 = await plugin[methodName](sourceRecord, sourceUrl, null, String(job.title || ""), {
-              signal: activeController.signal,
+            const result2 = await acquire((options) => plugin[methodName](sourceRecord, sourceUrl, null, String(job.title || ""), {
+              ...options,
               forceLocal: true,
               operatorNode: true
-            });
+            }));
             const metadata = result2 && result2.metadata && typeof result2.metadata === "object" ? result2.metadata : {};
             const transcription2 = String(metadata.transcription || "").trim();
             if (metadata.transcriptionStatus !== "success" || !transcription2) {
@@ -18207,9 +18649,9 @@ var require_operator_media_node = __commonJS({
             if (typeof plugin.acquireOperatorDouyinNoteContent === "function") {
               let noteCapture = null;
               try {
-                noteCapture = await plugin.acquireOperatorDouyinNoteContent(job.sourceUrl, { signal: activeController.signal });
+                noteCapture = await acquire((options) => plugin.acquireOperatorDouyinNoteContent(job.sourceUrl, options));
               } catch (noteError) {
-                if (noteError && noteError.name === "AbortError") throw noteError;
+                if ((noteError == null ? void 0 : noteError.name) === "AbortError" || ["OPERATOR_MEDIA_STALLED", "LEASE_LOST", "JOB_CANCELLED"].includes(noteError == null ? void 0 : noteError.code)) throw noteError;
                 noteCapture = null;
               }
               if (noteCapture && noteCapture.content) {
@@ -18218,34 +18660,49 @@ var require_operator_media_node = __commonJS({
                 return await complete(job, { phase: "media", outcome: "succeeded", content: noteCapture.content });
               }
             }
-            tempPath = await plugin.acquireOperatorDouyinMediaToTempFile(job.sourceUrl, { signal: activeController.signal });
+            tempPath = await acquire((options) => plugin.acquireOperatorDouyinMediaToTempFile(job.sourceUrl, options));
             activeJob.progress = 45;
             return await transcribeCapturedMedia(job, tempPath);
           }
           if (String(job.backend || "").trim() === DOUBAO_CAPABILITY) {
             activeJob.stage = "acquiring";
             activeJob.progress = 45;
-            const result2 = await plugin.runOperatorDoubaoTranscription(String(job.controlledMediaUrl || "").trim(), {
+            const owner = activeJob;
+            const result2 = await watch("doubao", activeController.signal, ({ signal }) => plugin.runOperatorDoubaoTranscription(String(job.controlledMediaUrl || "").trim(), {
               dispatchEligibleAt: job.dispatchEligibleAt || "",
               jobId: base.jobId,
               workerId: config.workerId,
               attemptId: base.attemptId,
               fencingVersion: base.fencingVersion,
-              signal: activeController.signal,
-              beforeSubmit: /* @__PURE__ */ __name(async (providerRequestId) => {
-                activeJob.providerRequestId = providerRequestId;
-                activeJob.stage = "submitting";
-                await heartbeat(job, "submitting", 45);
-                if (activeController.signal.aborted) throw Object.assign(new Error("Operator stopped"), { name: "AbortError" });
+              signal,
+              // This lane is the sole producer of doubao-submit. Check admission
+              // before writing a new attempt or declaring a POST on the server.
+              assertSubmitAvailable: /* @__PURE__ */ __name(() => watch.assertAvailable("doubao-submit"), "assertSubmitAvailable"),
+              beforeSubmit: /* @__PURE__ */ __name(async (providerRequestId, alreadySubmitted = false) => {
+                throwIfAborted2(signal);
+                owner.providerRequestId = providerRequestId;
+                owner.stage = "submitting";
+                if (alreadySubmitted) owner.submissionStarted = true;
+                await heartbeat(job, "submitting", 45, signal);
+                throwIfAborted2(signal);
               }, "beforeSubmit"),
               beforePost: /* @__PURE__ */ __name(() => {
-                activeJob.submissionStarted = true;
-              }, "beforePost")
-            });
+                throwIfAborted2(signal);
+                assertCurrentLease(owner);
+                owner.submissionStarted = true;
+              }, "beforePost"),
+              watchProviderRequest: /* @__PURE__ */ __name((kind, send) => watch("doubao-" + kind, signal, send, { requestMs: 6e4 }), "watchProviderRequest")
+            }), { provider: true });
+            const clearSubmitted = /* @__PURE__ */ __name(async () => {
+              if (typeof plugin.clearOperatorDoubaoTask === "function") {
+                await watch("clear-doubao", null, () => plugin.clearOperatorDoubaoTask(base), { requestMs: 1e4 }).catch(() => {
+                });
+              }
+            }, "clearSubmitted");
             if ((result2 == null ? void 0 : result2.status) === "no_speech") {
               stopHeartbeat();
               const completed2 = await complete(job, { phase: "asr", backend: DOUBAO_CAPABILITY, outcome: "no_speech", providerRequestId: result2.providerRequestId });
-              if (typeof plugin.clearOperatorDoubaoTask === "function") await plugin.clearOperatorDoubaoTask(base);
+              await clearSubmitted();
               return completed2;
             }
             const transcription2 = String(result2 && typeof result2 === "object" ? result2.transcription : result2 || "").trim();
@@ -18260,12 +18717,7 @@ var require_operator_media_node = __commonJS({
               providerRequestId: result2.providerRequestId,
               ...Array.isArray(result2.transcriptionSegments) && result2.transcriptionSegments.length ? { transcriptionSegments: result2.transcriptionSegments } : {}
             });
-            if (typeof plugin.clearOperatorDoubaoTask === "function") {
-              try {
-                await plugin.clearOperatorDoubaoTask(base);
-              } catch (_) {
-              }
-            }
+            await clearSubmitted();
             return completed;
           }
           if (!plugin || typeof plugin.downloadMediaToTempFile !== "function" || typeof plugin.runOperatorLocalTranscription !== "function" && typeof plugin.runLocalTranscription !== "function") {
@@ -18274,25 +18726,31 @@ var require_operator_media_node = __commonJS({
           if (typeof plugin.isOperatorLocalAsrAvailable === "function" && !plugin.isOperatorLocalAsrAvailable()) {
             throw nodeError("OPERATOR_ASR_BUSY", "运营节点本地转写正忙", { retryable: true });
           }
-          tempPath = await plugin.downloadMediaToTempFile(job.controlledMediaUrl, {
-            signal: activeController.signal,
-            maxBytes: MAX_OPERATOR_MEDIA_BYTES
-          });
+          tempPath = await watch(
+            "controlled-media",
+            activeController.signal,
+            ({ signal, onProgress }) => plugin.downloadMediaToTempFile(job.controlledMediaUrl, { signal, onProgress, maxBytes: MAX_OPERATOR_MEDIA_BYTES }),
+            { onLate: discardLateMedia }
+          );
           if (typeof plugin.verifyOperatorControlledMediaFile !== "function") {
             throw nodeError("OPERATOR_MEDIA_INTEGRITY_REQUIRED", "运营节点缺少受控媒体校验能力", { retryable: false });
           }
-          await plugin.verifyOperatorControlledMediaFile(tempPath, job, { signal: activeController.signal });
+          await watch(
+            "media-integrity",
+            activeController.signal,
+            ({ signal }) => plugin.verifyOperatorControlledMediaFile(tempPath, job, { signal })
+          );
           activeJob.stage = "transcribing";
           activeJob.progress = 45;
           const runLocalAsr = typeof plugin.runOperatorLocalTranscription === "function" ? plugin.runOperatorLocalTranscription.bind(plugin) : plugin.runLocalTranscription.bind(plugin);
-          const result = await runLocalAsr(tempPath, {
+          const result = await watch("local-asr", activeController.signal, ({ signal }) => runLocalAsr(tempPath, {
             inputPath: tempPath,
-            signal: activeController.signal,
+            signal,
             includeQualityDetails: true,
             recordId: "",
             sourceUrl: "",
             operatorNode: true
-          });
+          }), { localAsr: true });
           const transcription = String(result && typeof result === "object" ? result.transcription : result || "").trim();
           if (!transcription) throw nodeError("OPERATOR_ASR_EMPTY", "运营节点本地转写结果为空", { retryable: true });
           activeJob.progress = 100;
@@ -18305,6 +18763,9 @@ var require_operator_media_node = __commonJS({
           });
         } catch (error) {
           lastErrorCode = redactError(error).code;
+          stopHeartbeat();
+          if (activeJob.completionSent) throw error;
+          if (activeJob.leaseRevoked || ["LEASE_LOST", "JOB_CANCELLED"].includes(error == null ? void 0 : error.code) || !stopRequested && activeController.signal.aborted) return null;
           try {
             return await complete(job, failBody(error, activeJob && activeJob.stage, { shutdown: stopRequested }));
           } catch (completionError) {
@@ -18313,12 +18774,8 @@ var require_operator_media_node = __commonJS({
           }
         } finally {
           stopHeartbeat();
-          if (tempPath) {
-            try {
-              await fs2.promises.rm(tempPath, { force: true });
-            } catch (_) {
-            }
-          }
+          activeController.abort();
+          if (tempPath) await cleanup(tempPath);
           activeController = null;
           activeJob = null;
           completedCount += 1;
@@ -18345,16 +18802,26 @@ var require_operator_media_node = __commonJS({
             } catch (_) {
             }
           }, "onStatus"),
-          query: /* @__PURE__ */ __name((id) => plugin.queryOperatorDoubaoTranscription(id), "query"),
+          query: /* @__PURE__ */ __name((id) => watch(
+            "doubao-query",
+            recoveryController.signal,
+            () => plugin.queryOperatorDoubaoTranscription(id),
+            { requestMs: 6e4 }
+          ), "query"),
           reconcile: /* @__PURE__ */ __name((body) => callApi("/transcriptions/fallback/worker/complete", body, { signal: null }), "reconcile"),
-          clear: /* @__PURE__ */ __name((task) => plugin.clearOperatorDoubaoTask(task), "clear")
+          clear: /* @__PURE__ */ __name((task) => watch(
+            "clear-doubao",
+            recoveryController.signal,
+            () => plugin.clearOperatorDoubaoTask(task),
+            { requestMs: 1e4 }
+          ), "clear")
         });
       }, "recoverProviderResults");
       const poll = /* @__PURE__ */ __name(async () => {
         if (!running) return;
         if (pollInFlight) return await pollInFlight;
         if (activeJob) return;
-        pollInFlight = (async () => {
+        pollInFlight = Promise.resolve().then(async () => {
           var _a, _b;
           lastPollAt = clock();
           let claimed = false;
@@ -18365,13 +18832,15 @@ var require_operator_media_node = __commonJS({
             if ((capacity.inFlight || !capacity.ready) && !await sendCapacityHeartbeat()) return;
             if (!running || stopRequested) return;
             const offered = getCapabilities();
-            if (lane === "local_asr" && !offered.includes("local_asr") || lane === "doubao" && !offered.includes("doubao")) return;
+            if (controlBlocked(lane) || lane === "media" && !offered.includes("media_acquire") || lane === "local_asr" && !offered.includes("local_asr") || lane === "doubao" && !offered.includes("doubao")) return;
             const response = await callApi("/transcriptions/fallback/worker/claim", {
               ...lane ? { phases: [lane === "media" ? "media" : "asr"], backend: lane === "media" ? "" : lane === "local_asr" ? "local_whisper_cpp" : "doubao" } : {},
               workerId: config.workerId,
               protocolVersion: WORKER_PROTOCOL_VERSION,
-              capabilities: getCapabilities(),
-              capacitySlots: getCapabilities().includes("media_handoff") ? 3 : 1,
+              capabilities: offered,
+              runtimeCapabilities: offered,
+              availableCapabilities: offered,
+              capacitySlots: offered.includes("media_handoff") ? 3 : 1,
               activeSlots: 0,
               limit: 1,
               ...config.tasksNotBefore ? { tasksNotBefore: config.tasksNotBefore } : {}
@@ -18417,7 +18886,7 @@ var require_operator_media_node = __commonJS({
             );
             schedule(Math.min(ceiling, Math.max(1e3, Number(pollIntervalMs) || DEFAULT_POLL_INTERVAL_MS) * 2 ** idleRuns));
           }
-        })();
+        });
         return await pollInFlight;
       }, "poll");
       return {
@@ -25351,6 +25820,7 @@ var require_xiaohongshu_operator_redirect = __commonJS({
 });
 
 // src/main.js
+var { createZhihuDeadline, requestZhihuOnce } = require_operator_zhihu_deadline();
 var xVideoDownload = require_x_video_download();
 var { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require_article_transport_diagnostic();
 var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require_cloud_cost_poll_policy();
@@ -25375,7 +25845,7 @@ var {
 } = require_sync_diagnostic_reporter();
 var channelsDiagnostic = require_wechat_channels_diagnostic_utils();
 var bilibiliDiagnostic = require_bilibili_diagnostic_utils();
-var { sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure } = require_fallback_decision();
+var { DAILY_LIMIT, DAILY_MESSAGE, dailyLimitGate, sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure } = require_fallback_decision();
 var { fallbackDeliveryId, hasFallbackDeliveryMarker, markFallbackDelivery } = require_fallback_delivery_marker();
 function retainedSyncFailureDiagnostic(value, settings, preserveActiveDiagnostic = false) {
   const specific = channelsDiagnostic.sanitize(value, settings) || bilibiliDiagnostic.sanitize(value) || sanitizePlatformArticleDiagnostic(value);
@@ -25414,6 +25884,7 @@ var { formatCompactSyncDiagnostic } = require_compact_sync_diagnostic();
 var failureScope = require_failure_diagnostic_scope();
 var { runLocalAsrWithQualityRetry, shouldRetryLocalAsrQualityFailure } = require_local_asr_quality_retry();
 var { correctTranscriptSegments, resolveCorrectionProvider } = require_transcript_correction_client();
+var { alignCorrectionSegments, sameCorrectionFacts } = require_transcript_correction_utils();
 var { createLocalAsrTelemetry } = require_local_asr_telemetry();
 var { inspectChannelsVadAssets, runChannelsQualityRecovery } = require_channels_asr_quality_recovery();
 var {
@@ -25974,6 +26445,7 @@ var DEFAULT_SETTINGS = {
   cloudFallbackEnabled: true,
   cloudFallbackJobs: [],
   cloudFallbackSubmissions: [],
+  cloudFallbackDailyLimitKeys: [],
   cloudFallbackPendingAcks: [],
   localAsrPlatform: "auto",
   localAsrInstallMode: "default",
@@ -27451,8 +27923,9 @@ function formatRedeemAccessError(error, mode = "redeem") {
   return message || "兑换码验证失败，请稍后重试。";
 }
 __name(formatRedeemAccessError, "formatRedeemAccessError");
-function downloadTextViaNode(url, requestHeaders = {}, redirectCount = 0, wechatWebpage = false) {
+function downloadTextViaNode(url, requestHeaders = {}, redirectCount = 0, wechatWebpage = false, signal = null) {
   return new Promise((resolve, reject) => {
+    throwIfAborted(signal);
     if (redirectCount > 5 || !/^https:\/\//.test(String(url))) return reject(new Error("invalid manifest redirect"));
     let parsed;
     try {
@@ -27465,6 +27938,7 @@ function downloadTextViaNode(url, requestHeaders = {}, redirectCount = 0, wechat
     const client = parsed.protocol === "http:" ? http : https;
     const request = client.request(parsed, {
       method: "GET",
+      ...signal ? { signal } : {},
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36",
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -27488,7 +27962,7 @@ function downloadTextViaNode(url, requestHeaders = {}, redirectCount = 0, wechat
       response.on("end", () => {
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
           try {
-            downloadTextViaNode(new URL(response.headers.location, url).toString(), requestHeaders, redirectCount + 1, wechatWebpage).then(resolve, reject);
+            downloadTextViaNode(new URL(response.headers.location, url).toString(), requestHeaders, redirectCount + 1, wechatWebpage, signal).then(resolve, reject);
           } catch (error) {
             reject(error);
           }
@@ -28506,6 +28980,7 @@ function mergeSettings(savedSettings, platform = os.platform()) {
   merged.cloudFallbackEnabled = true;
   merged.cloudFallbackJobs = normalizeCloudFallbackJobs(merged.cloudFallbackJobs);
   merged.cloudFallbackSubmissions = normalizeCloudFallbackSubmissions(merged.cloudFallbackSubmissions);
+  merged.cloudFallbackDailyLimitKeys = normalizeDailyLimitKeys(merged.cloudFallbackDailyLimitKeys);
   merged.cloudFallbackPendingAcks = normalizeCloudFallbackAcks(merged.cloudFallbackPendingAcks);
   merged.localAsrPlatform = "auto";
   merged.localAsrInstallMode = normalizeLocalAsrInstallMode(merged.localAsrInstallMode);
@@ -28601,7 +29076,24 @@ function normalizeCloudFallbackSubmissions(value) {
   });
 }
 __name(normalizeCloudFallbackSubmissions, "normalizeCloudFallbackSubmissions");
+function normalizeDailyLimitKeys(value) {
+  return Array.isArray(value) ? [...new Set(value.filter((key) => typeof key === "string" && /^[a-f0-9]{64}$/.test(key)))] : [];
+}
+__name(normalizeDailyLimitKeys, "normalizeDailyLimitKeys");
+function isDailyLimitReceipt(job) {
+  var _a;
+  return (job == null ? void 0 : job.status) === "needs_action" && job.retryable === false && ((_a = job.error) == null ? void 0 : _a.stage) === "eligibility" && job.error.code === DAILY_LIMIT && job.error.retryable === false;
+}
+__name(isDailyLimitReceipt, "isDailyLimitReceipt");
+function dailyLimitError() {
+  const error = Object.assign(new Error(DAILY_MESSAGE), { code: DAILY_LIMIT, status: 409, statusCode: 409, retryable: false });
+  error.cloudFallbackGateMessage = DAILY_MESSAGE;
+  error.diagnostic = { cloudFallback: sanitizeFallbackDecision({ status: "not_submitted", code: DAILY_LIMIT }) };
+  return error;
+}
+__name(dailyLimitError, "dailyLimitError");
 function isCloudFallbackSubmissionUncertain(error) {
+  if ((error == null ? void 0 : error.code) === DAILY_LIMIT) return false;
   if (!error || isAbortError(error)) return false;
   const status = Number(error.statusCode || error.status) || 0;
   if (status >= 500 || status === 0 || status === 408) return true;
@@ -30113,6 +30605,7 @@ function requestPublicWebpageText(url, options = {}) {
     }
     const client = parsed.protocol === "http:" ? http : https;
     const request = client.request(parsed, {
+      ...options.signal ? { signal: options.signal } : {},
       method: "GET",
       headers: options.headers || getSocialRequestHeaders(source)
     }, (response) => {
@@ -30305,7 +30798,7 @@ function resolveRedirectFallbackCandidates(candidates, index, maxRedirects, reso
   });
 }
 __name(resolveRedirectFallbackCandidates, "resolveRedirectFallbackCandidates");
-function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD", state = null) {
+function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD", state = null, signal = null) {
   const source = String(url || "").trim();
   const resolverState = state && state.diagnostic ? state : {
     diagnostic: state || {
@@ -30314,9 +30807,12 @@ function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD
       usedGetFallback: false
     },
     fallbackRequestKeys: /* @__PURE__ */ new Set(),
-    originalSource: source
+    originalSource: source,
+    signal
   };
   if (!resolverState.originalSource) resolverState.originalSource = source;
+  const cancelSignal = resolverState.signal;
+  if (cancelSignal == null ? void 0 : cancelSignal.aborted) return Promise.reject(createAbortError());
   const diagnostic = resolverState.diagnostic;
   const resolveGetFallback = /* @__PURE__ */ __name(() => {
     const candidates = getRedirectFallbackCandidates(source, method, resolverState);
@@ -30336,7 +30832,7 @@ function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD
     });
     return Promise.resolve({ url: source, diagnostic });
   }
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
     let parsed;
     try {
@@ -30352,6 +30848,12 @@ function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD
       return;
     }
     const client = parsed.protocol === "http:" ? http : https;
+    const abort = /* @__PURE__ */ __name(() => {
+      if (settled) return;
+      settled = true;
+      request.destroy();
+      reject(createAbortError());
+    }, "abort");
     const request = client.request(parsed, {
       method,
       headers: getSocialRequestHeaders(source)
@@ -30361,6 +30863,7 @@ function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD
         return;
       }
       settled = true;
+      cancelSignal == null ? void 0 : cancelSignal.removeEventListener("abort", abort);
       const location = response.headers && response.headers.location;
       response.resume();
       const attempt = {
@@ -30403,6 +30906,7 @@ function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD
     request.setTimeout(8e3, () => {
       if (settled) return;
       settled = true;
+      cancelSignal == null ? void 0 : cancelSignal.removeEventListener("abort", abort);
       diagnostic.attempts.push({
         method,
         status: 0,
@@ -30419,6 +30923,7 @@ function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD
     request.on("error", () => {
       if (settled) return;
       settled = true;
+      cancelSignal == null ? void 0 : cancelSignal.removeEventListener("abort", abort);
       diagnostic.attempts.push({
         method,
         status: 0,
@@ -30431,12 +30936,16 @@ function resolveRedirectUrlWithDiagnostics(url, maxRedirects = 5, method = "HEAD
       }
       resolve({ url: source, diagnostic });
     });
+    if (!settled) {
+      if (cancelSignal == null ? void 0 : cancelSignal.aborted) return abort();
+      cancelSignal == null ? void 0 : cancelSignal.addEventListener("abort", abort, { once: true });
+    }
     request.end();
   });
 }
 __name(resolveRedirectUrlWithDiagnostics, "resolveRedirectUrlWithDiagnostics");
-async function resolveRedirectUrl(url, maxRedirects = 5, method = "HEAD") {
-  const result = await resolveRedirectUrlWithDiagnostics(url, maxRedirects, method);
+async function resolveRedirectUrl(url, maxRedirects = 5, method = "HEAD", signal = null) {
+  const result = await resolveRedirectUrlWithDiagnostics(url, maxRedirects, method, null, signal);
   return result.url;
 }
 __name(resolveRedirectUrl, "resolveRedirectUrl");
@@ -37419,7 +37928,7 @@ var PLATFORM_ARTICLE_SELECTORS = {
     appWallMarker: /(?:请)?(?:打开|下载)(?:今日头条)?\s*App\s*(?:后|内)?\s*(?:查看|阅读|继续)|请在\s*(?:今日头条)?\s*App\s*内打开/i
   }
 };
-async function renderPlatformArticleWithElectron(url, { operatorSession = false } = {}) {
+async function renderPlatformArticleWithElectron(url, { operatorSession = false, articleSignal = null } = {}) {
   const platform = getPlatformArticleKind(url);
   if (!platform) throw new Error("不是支持的平台文章链接");
   const BrowserWindow = getElectronBrowserWindow();
@@ -37442,13 +37951,18 @@ async function renderPlatformArticleWithElectron(url, { operatorSession = false 
     const loadPromise = win.loadURL(url).catch((error) => {
       loadFailure = error;
     });
-    await Promise.race([
+    const loading = Promise.race([
       loadPromise,
       new Promise((resolve) => window.setTimeout(resolve, 2e4))
     ]);
-    await loaded;
+    if (articleSignal) await waitForPromiseWithAbort(Promise.all([loading, loaded]), articleSignal);
+    else {
+      await loading;
+      await loaded;
+    }
+    throwIfAborted(articleSignal);
     const selectors = PLATFORM_ARTICLE_SELECTORS[platform] || PLATFORM_ARTICLE_SELECTORS.zhihu;
-    const result = await win.webContents.executeJavaScript(`
+    const scriptResult = win.webContents.executeJavaScript(`
       (async () => {
         // Serialized bundled helpers retain esbuild's function-name wrapper.
         // The page has no access to the plugin bundle's lexical scope.
@@ -37524,6 +38038,7 @@ async function renderPlatformArticleWithElectron(url, { operatorSession = false 
         };
       })()
     `);
+    const result = articleSignal ? await waitForPromiseWithAbort(scriptResult, articleSignal) : await scriptResult;
     if (result && result.html) {
       try {
         result.markdown = htmlToMarkdown(result.html);
@@ -42174,6 +42689,8 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const requestBody = body || {};
     const requestOptions = {
       url: `${trimTrailingSlash(apiBaseForRequest)}${requestPath}`,
+      // Read the structured refusal on the first POST, without a transport replay.
+      ...method === "POST" && ["/transcriptions/fallback/media/prepare", "/transcriptions/fallback/jobs"].includes(path2) ? { throw: false } : {},
       method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -42893,6 +43410,57 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     await this.upsertCloudFallbackJob(enriched);
     return enriched;
   }
+  // Only a definitive refusal for this binding and original record is sticky.
+  // Do not stop local sync, reading accepted jobs, receipt delivery or ACK.
+  assertNewFallbackAllowed(binding, recordId) {
+    var _a, _b;
+    if (recordId && ((_b = (_a = this.settings) == null ? void 0 : _a.cloudFallbackDailyLimitKeys) == null ? void 0 : _b.includes(this.getAutoSyncRecordKey(binding, recordId)))) {
+      throw dailyLimitError();
+    }
+  }
+  async rememberDailyLimits(binding, recordIds) {
+    if (!recordIds.length) return;
+    const keys = new Set(normalizeDailyLimitKeys(this.settings.cloudFallbackDailyLimitKeys));
+    const before = keys.size;
+    for (const id of recordIds) if (id) keys.add(this.getAutoSyncRecordKey(binding, id));
+    if (keys.size === before) return;
+    this.ensureSerializedSaveData();
+    this.settings = { ...this.settings, cloudFallbackDailyLimitKeys: [...keys] };
+    try {
+      await this.saveData(this.settings);
+    } catch (_) {
+    }
+  }
+  async forgetCompletedDailyLimit(binding, recordId) {
+    var _a, _b;
+    if (!((_b = (_a = this.settings) == null ? void 0 : _a.cloudFallbackDailyLimitKeys) == null ? void 0 : _b.length) || !recordId) return;
+    const key = this.getAutoSyncRecordKey(binding, recordId);
+    const keys = this.settings.cloudFallbackDailyLimitKeys;
+    if (!keys.includes(key)) return;
+    this.ensureSerializedSaveData();
+    this.settings = { ...this.settings, cloudFallbackDailyLimitKeys: keys.filter((item) => item !== key) };
+    try {
+      await this.saveData(this.settings);
+    } catch (_) {
+    }
+  }
+  async requestFallbackCreation(path2, body, binding, options) {
+    try {
+      const payload = await this.requestJson(path2, "POST", body, binding, options);
+      const job = (payload == null ? void 0 : payload.data) ?? payload;
+      if (isDailyLimitReceipt(job)) {
+        if (body.recordId && job.recordId !== body.recordId) {
+          throw Object.assign(new Error("云端兜底回执与原记录不匹配"), { code: "RECORD_SOURCE_CONFLICT", status: 409 });
+        }
+        throw dailyLimitError();
+      }
+      return payload;
+    } catch (error) {
+      if ((error == null ? void 0 : error.code) !== DAILY_LIMIT) throw error;
+      await this.rememberDailyLimits(binding, [body.recordId]);
+      throw dailyLimitError();
+    }
+  }
   async submitCloudFallbackJob(options = {}) {
     var _a;
     if (this.settings.cloudFallbackEnabled !== true) {
@@ -42945,6 +43513,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const processingContext = ((_a = this.currentProcessingContext) == null ? void 0 : _a.recordId) === recordId ? this.currentProcessingContext : null;
     const retryCount = options.retryCount === void 0 && (processingContext == null ? void 0 : processingContext.recordSnapshot) ? getCloudFallbackRecordRetryCount(processingContext.recordSnapshot) : Math.max(0, Math.floor(Number(options.retryCount) || 0));
     const pendingSubmission = recordId ? this.findCloudFallbackSubmission({ binding, recordId, retryCount, sourceType, sourceFingerprint }) : null;
+    if (!pendingSubmission) this.assertNewFallbackAllowed(binding, recordId);
     const scopedJobs = normalizeCloudFallbackJobs(this.settings && this.settings.cloudFallbackJobs).filter((item) => item.bindingFingerprint === bindingFingerprint && item.clientId === clientId && item.recordId === recordId && item.sourceType === sourceType && item.sourceFingerprint === sourceFingerprint && isCloudFallbackJobForRecord(item, { retryCount }));
     const hasCancelledJob = scopedJobs.some((item) => item.status === "cancelled");
     const explicitClientRequestId = String(options.clientRequestId || options.idempotencyKey || "").trim();
@@ -43002,7 +43571,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     if (submission) await this.rememberCloudFallbackSubmission(submission);
     let payload;
     try {
-      payload = await this.requestJson("/transcriptions/fallback/jobs", "POST", requestBody, binding);
+      payload = await this.requestFallbackCreation("/transcriptions/fallback/jobs", requestBody, binding);
     } catch (error) {
       if (submission && isCloudFallbackSubmissionUncertain(error)) {
         error.code = "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN";
@@ -43166,6 +43735,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     this.cloudFallbackRecoveryCursors ||= /* @__PURE__ */ new Map();
     const key = `${bindingFingerprint}:${clientId}`;
     let cursor = this.cloudFallbackRecoveryCursors.get(key) || "";
+    let fullScan = !cursor;
     this.cloudCostPollGate ||= createCloudCostPollGate();
     const pollKey = `recovery:${((_b = this.settings) == null ? void 0 : _b.apiBase) || ""}:${key}`;
     if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: force || this.backgroundSyncActive !== true })) {
@@ -43179,6 +43749,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         const response = await this.requestJson("/transcriptions/fallback/jobs/recover", "POST", { cursor, recoveryPolicy: "active-v1" }, binding, { noCache: true });
         const data = (response == null ? void 0 : response.data) || response;
         if ((response == null ? void 0 : response.success) === false || !Array.isArray(data == null ? void 0 : data.jobs)) break;
+        if ((response == null ? void 0 : response.success) !== true || data.recoveryPolicy !== "active-v1" || typeof data.nextCursor !== "string" || !Array.isArray(data.invalidatedJobIds)) fullScan = false;
         if (Array.isArray(data.invalidatedJobIds)) invalidatedJobIds.push(...data.invalidatedJobIds.filter((id) => typeof id === "string"));
         for (const value of data.jobs) {
           const job = normalizeCloudFallbackJob({ ...value, bindingFingerprint, clientId });
@@ -43208,20 +43779,45 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         jobs.map((job) => [job.jobId, job.status, job.retryable]).sort((a, b) => a[0].localeCompare(b[0]))
       ])
     });
-    return { jobs, invalidatedJobIds, statusSnapshots };
+    return { jobs, invalidatedJobIds, statusSnapshots, fullScan: fullScan && complete && validRecoveryRows };
   }
-  async pollCloudFallbackJobs(binding, records = []) {
-    var _a, _b, _c, _d, _e;
+  async pollCloudFallbackJobs(binding, records = [], checkedSubmissions = null) {
+    var _a, _b, _c, _d, _e, _f;
     let allJobs = normalizeCloudFallbackJobs(this.settings && this.settings.cloudFallbackJobs);
     const scope = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const client = String(((_a = this.settings) == null ? void 0 : _a.clientId) || "").trim();
     const hasCurrentWork = allJobs.some((job) => job.bindingFingerprint === scope && job.clientId === client && (!isCloudFallbackJobTerminal(job) || ["succeeded", "no_speech"].includes(job.status)));
-    const forceRecovery = hasCurrentWork || Boolean((_c = (_b = this.settings) == null ? void 0 : _b.cloudFallbackSubmissions) == null ? void 0 : _c.length);
+    const pending = (_b = this.settings) == null ? void 0 : _b.cloudFallbackSubmissions;
+    const base = (_c = this.settings) == null ? void 0 : _c.apiBase;
+    let forceRecovery = hasCurrentWork || Boolean(pending == null ? void 0 : pending.length);
+    const own = [];
+    if (checkedSubmissions && scope && client && base && Array.isArray(pending) && pending.length) {
+      const enabled = new Set(this.getAutoSyncBindings().map((item) => getSyncLifecycleBindingFingerprint(item.token)));
+      if (enabled.has(scope)) {
+        forceRecovery = hasCurrentWork;
+        for (const item of pending) {
+          const intent = normalizeCloudFallbackSubmission(item);
+          if (!intent || intent.clientId !== client || !enabled.has(intent.bindingFingerprint)) {
+            forceRecovery = true;
+          } else if (intent.bindingFingerprint === scope) {
+            own.push(item);
+            forceRecovery = true;
+          } else if (checkedSubmissions.get(item) !== base) {
+            forceRecovery = true;
+          }
+        }
+      }
+    }
     const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
-    const discovered = discovery.jobs || [];
+    if (discovery.fullScan && checkedSubmissions && ((_d = this.settings) == null ? void 0 : _d.apiBase) === base) {
+      for (const item of own) checkedSubmissions.set(item, base);
+    }
+    const recovered = discovery.jobs || [];
+    const deniedIds = recovered.filter((job) => isDailyLimitReceipt(job) && job.bindingFingerprint === scope && job.clientId === client).map((job) => job.recordId);
+    const discovered = recovered.filter((job) => !isDailyLimitReceipt(job));
     const invalidated = new Set(discovery.invalidatedJobIds || []);
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);
-    const discoveryClient = String(((_d = this.settings) == null ? void 0 : _d.clientId) || "").trim();
+    const discoveryClient = String(((_e = this.settings) == null ? void 0 : _e.clientId) || "").trim();
     allJobs = allJobs.filter((job) => !(job.bindingFingerprint === discoveryBinding && job.clientId === discoveryClient && invalidated.has(job.jobId)));
     if (discovered.length) {
       discovered.forEach((job, index) => {
@@ -43244,14 +43840,15 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       return !currentRecord || isCloudFallbackJobForRecord(job, currentRecord);
     })());
     if (!currentJobs.length) {
+      await this.rememberDailyLimits(binding, deniedIds);
       if (invalidated.size) await this.persistCloudFallbackJobs(allJobs);
       return { records, jobs: [] };
     }
-    const refreshedJobs = [];
+    let refreshedJobs = [];
     let reusedStatusReads = 0;
     let changed = discovered.length > 0 || invalidated.size > 0;
     for (const current of currentJobs) {
-      if (canReuseCloudFallbackStatusSnapshot(current, (_e = discovery.statusSnapshots) == null ? void 0 : _e.get(current.jobId))) {
+      if (canReuseCloudFallbackStatusSnapshot(current, (_f = discovery.statusSnapshots) == null ? void 0 : _f.get(current.jobId))) {
         refreshedJobs.push(current);
         reusedStatusReads += 1;
         continue;
@@ -43297,6 +43894,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         refreshedJobs.push(current);
       }
     }
+    const refused = refreshedJobs.filter(isDailyLimitReceipt);
+    await this.rememberDailyLimits(binding, [...deniedIds, ...refused.map((job) => job.recordId)]);
+    if (refused.length) refreshedJobs = refreshedJobs.filter((job) => !isDailyLimitReceipt(job));
     if (changed || refreshedJobs.length !== currentJobs.length) {
       await this.persistCloudFallbackJobs([
         ...allJobs.filter((job) => job.bindingFingerprint !== bindingFingerprint || job.clientId !== clientId),
@@ -43665,8 +44265,10 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const data = payload && payload.data ? payload.data : {};
     const responseRecordId = String(data.id || data.recordId || "").trim();
     const deletionConfirmed = data.deleted === true || data.alreadyMissing === true || data.status === "deleted";
+    const deleted = deletionConfirmed && (!responseRecordId || responseRecordId === normalizedRecordId);
+    if (deleted) await this.forgetCompletedDailyLimit(binding, normalizedRecordId);
     return {
-      deleted: deletionConfirmed && (!responseRecordId || responseRecordId === normalizedRecordId),
+      deleted,
       recordId: normalizedRecordId,
       response: data,
       usedLegacyCleanupRoute,
@@ -45084,7 +45686,7 @@ ${installation}`, "sync-install-diagnostic.txt");
     } catch (error) {
       if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
       if (error && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error.code)) throw error;
-      return { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
+      return dailyLimitGate(error) || { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
     }
   }
   // WeChat answers a captcha page to the user's network; the operator node
@@ -45129,7 +45731,7 @@ ${installation}`, "sync-install-diagnostic.txt");
       );
     } catch (error) {
       if (error && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error.code)) throw error;
-      return { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
+      return dailyLimitGate(error) || { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
     }
   }
   async maybeSubmitPlatformArticleCloudFallback(record, {
@@ -45171,7 +45773,7 @@ ${installation}`, "sync-install-diagnostic.txt");
       throw createCloudFallbackPendingError(job, localError, `云端已接收任务，正在由运营节点提取${label}正文`);
     } catch (error) {
       if (error && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error.code)) throw error;
-      return { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
+      return dailyLimitGate(error) || { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
     }
   }
   openTranscriptionSetupSettings() {
@@ -46463,8 +47065,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
   async renderFeishuDocumentWithElectron(url) {
     return renderFeishuUrlToSimpleMarkdownWithElectron(url);
   }
-  async downloadWebpageHtmlViaNode(url, headers = {}) {
-    return downloadTextViaNode(url, headers, 0, true);
+  async downloadWebpageHtmlViaNode(url, headers = {}, signal = null) {
+    return downloadTextViaNode(url, headers, 0, true, signal);
   }
   async renderWechatArticleFallback(record, url, rootDir, dateFolder, title, requestError, nodeError = null) {
     const rendered = await this.renderWebpageWithElectron(url);
@@ -46706,13 +47308,17 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error;
     }
     throwIfAborted(options.signal || null);
+    const recordId = typeof options.recordId === "string" ? options.recordId.trim() : "";
+    this.assertNewFallbackAllowed(binding, recordId);
     const preparedMedia = await this.transcodeCloudFallbackMediaToMp3(inputPath, { signal: options.signal || null });
     try {
       const digest = await hashFileSha256(preparedMedia.path, {
         signal: options.signal || null,
         maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES
       });
-      const preparedPayload = await this.requestJson("/transcriptions/fallback/media/prepare", "POST", {
+      this.assertNewFallbackAllowed(binding, recordId);
+      const preparedPayload = await this.requestFallbackCreation("/transcriptions/fallback/media/prepare", {
+        ...recordId ? { recordId } : {},
         size: digest.size,
         sha256: digest.sha256,
         format: "mp3"
@@ -46762,12 +47368,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
     }
   }
-  async resolveOperatorDouyinSourceUrl(sourceUrl) {
+  async resolveOperatorDouyinSourceUrl(sourceUrl, signal = null) {
     if (extractDouyinAwemeId(sourceUrl)) return sourceUrl;
-    const resolved = await resolveRedirectUrl(sourceUrl, 5, "GET");
+    const resolved = await resolveRedirectUrl(sourceUrl, 5, "GET", signal);
     return isDouyinUrl(resolved) ? resolved : sourceUrl;
   }
-  async acquireOperatorDouyinMediaToTempFile(sourceUrl, { signal = null } = {}) {
+  async acquireOperatorDouyinMediaToTempFile(sourceUrl, { signal = null, onProgress } = {}) {
     let pageUrl = String(sourceUrl || "").trim();
     if (!isDouyinUrl(pageUrl)) {
       const error2 = new Error("运营节点只接受抖音原始链接");
@@ -46776,7 +47382,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     throwIfAborted(signal);
     try {
-      pageUrl = await this.resolveOperatorDouyinSourceUrl(pageUrl);
+      pageUrl = await this.resolveOperatorDouyinSourceUrl(pageUrl, signal);
     } catch (error2) {
       if (isAbortError(error2) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
     }
@@ -46840,6 +47446,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     } else {
       recordResolutionStage("mobile-share", false, candidates.length);
     }
+    throwIfAborted(signal);
     if (awemeId && typeof this.fetchDouyinMediaResolutionWithSession === "function") {
       const beforeCount = candidates.length;
       let attempted = false;
@@ -46855,6 +47462,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       recordResolutionStage("authenticated-session", false, candidates.length);
     }
     if (!candidates.length) await tryLocalResolver();
+    throwIfAborted(signal);
     if (!candidates.length && typeof this.refreshDouyinMediaUrls === "function") {
       const beforeCount = candidates.length;
       let attempted = false;
@@ -46896,6 +47504,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           return await this.downloadMediaToTempFile(candidate, {
             sourceUrl: pageUrl,
             signal,
+            onProgress,
             maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES,
             douyinRefreshBudget: refreshBudget
           });
@@ -46963,7 +47572,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     let nodeFailure = "", browserFailure = "";
     let html = "";
     try {
-      html = String(await this.downloadWebpageHtmlViaNode(pageUrl, headers) || "");
+      html = String(await this.downloadWebpageHtmlViaNode(pageUrl, headers, signal) || "");
     } catch (error2) {
       if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
       nodeFailure = articleFailureKind(error2);
@@ -47032,7 +47641,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const transport = {};
     let rendered = null;
     try {
-      rendered = await renderPlatformArticleWithElectron(pageUrl);
+      rendered = await renderPlatformArticleWithElectron(pageUrl, { articleSignal: signal });
     } catch (error2) {
       if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
       transport.browser = captureArticleTransportFailure(error2);
@@ -47067,7 +47676,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
       httpStatus = Number(error2 && (error2.status || error2.response && error2.response.status)) || 0;
       try {
-        const fallbackHtml = String(await this.downloadWebpageHtmlViaNode(pageUrl) || "");
+        const fallbackHtml = String(await this.downloadWebpageHtmlViaNode(pageUrl, {}, signal) || "");
         if (!shortLink) html = fallbackHtml;
       } catch (nodeError) {
         if (isAbortError(nodeError) || signal && signal.aborted) throw createAbortError();
@@ -47132,9 +47741,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error2;
     }
     throwIfAborted(signal);
+    const step = createZhihuDeadline(signal);
     let rendered = null;
     try {
-      rendered = await renderPlatformArticleWithElectron(pageUrl, { signal, operatorSession: true });
+      rendered = await step("browser", (articleSignal) => renderPlatformArticleWithElectron(pageUrl, { articleSignal, operatorSession: true }));
     } catch (error2) {
       if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
     }
@@ -47147,20 +47757,22 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     let html = "";
     let httpStatus = 0;
     try {
-      const response = await requestUrl({
+      const response = await step("request", () => requestZhihuOnce(() => requestUrl({
         url: pageUrl,
         method: "GET",
         headers: { ...getSocialRequestHeaders(pageUrl), Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" }
-      });
+      })));
       html = String(response && response.text || "");
       httpStatus = Number(response && response.status) || 0;
     } catch (error2) {
       if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
       httpStatus = Number(error2 && (error2.status || error2.response && error2.response.status)) || 0;
       try {
-        html = String(await this.downloadWebpageHtmlViaNode(pageUrl) || "");
+        html = String(await step("node", (child) => this.downloadWebpageHtmlViaNode(pageUrl, {}, child)) || "");
       } catch (nodeError) {
-        if (isAbortError(nodeError) || signal && signal.aborted) throw createAbortError();
+        if (signal && signal.aborted) throw createAbortError();
+        if (nodeError && /^OPERATOR_ZHIHU_.*_TIMEOUT$/.test(nodeError.code)) throw nodeError;
+        if (isAbortError(nodeError)) throw createAbortError();
       }
     }
     throwIfAborted(signal);
@@ -47209,7 +47821,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     });
     throw error;
   }
-  async acquireOperatorWechatChannelsMediaToTempFile(sourceUrl, { signal = null, resolvePublicPreview } = {}) {
+  async acquireOperatorWechatChannelsMediaToTempFile(sourceUrl, { signal = null, onProgress, resolvePublicPreview } = {}) {
     const pageUrl = String(sourceUrl || "").trim();
     if (!isWechatChannelsUrl(pageUrl)) {
       const error2 = new Error("运营节点只接受视频号分享链接");
@@ -47240,7 +47852,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       if (!isChannelsProviderMediaUrl(mediaUrl)) {
         throw Object.assign(new Error("视频号解析服务未返回可信媒体地址"), { code: "OPERATOR_CHANNELS_PROVIDER_URL_REJECTED" });
       }
-      return this.downloadMediaToTempFile(mediaUrl, { signal, channelsProviderMedia: true, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES });
+      return this.downloadMediaToTempFile(mediaUrl, { signal, onProgress, channelsProviderMedia: true, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES });
     }
     let lastError = null;
     for (const candidate of candidates.slice(0, 5)) {
@@ -47249,6 +47861,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         return await this.downloadMediaToTempFile(candidate.url, {
           sourceUrl: pageUrl,
           signal,
+          onProgress,
           decryptKey: candidate.decryptKey,
           maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES
         });
@@ -47278,7 +47891,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     let noteId = (pageUrl.match(/\/note\/(\d{8,30})/) || [])[1] || "";
     if (!noteId) {
       try {
-        const redirect = await resolveRedirectUrlWithDiagnostics(pageUrl);
+        const redirect = await resolveRedirectUrlWithDiagnostics(pageUrl, 5, "HEAD", null, signal);
         const resolvedUrl = String(redirect && redirect.url || "").trim();
         noteId = (resolvedUrl.match(/\/note\/(\d{8,30})/) || [])[1] || "";
       } catch (error) {
@@ -47286,6 +47899,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         return null;
       }
     }
+    throwIfAborted(signal);
     if (!noteId) return null;
     const shareUrl = `https://www.iesdouyin.com/share/note/${noteId}/?from_ssr=1`;
     const headers = {
@@ -47299,6 +47913,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     } catch (error) {
       if (isAbortError(error) || signal && signal.aborted) throw createAbortError();
     }
+    throwIfAborted(signal);
     if (!html) {
       try {
         const response = await requestUrl({ url: shareUrl, method: "GET", headers });
@@ -47320,7 +47935,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
     };
   }
-  async acquireOperatorXiaohongshuContent(sourceUrl, { signal = null } = {}) {
+  async acquireOperatorXiaohongshuContent(sourceUrl, { signal = null, onProgress } = {}) {
     let pageUrl = String(sourceUrl || "").trim();
     try {
       const original = new URL(pageUrl);
@@ -47345,6 +47960,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     let finalUrl = pageUrl;
     try {
       const response = await requestPublicWebpageText(pageUrl, {
+        signal,
         headers: getXiaohongshuDocumentRequestHeaders(pageUrl),
         allowedRedirectUrl: policy.allow
       });
@@ -47416,6 +48032,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       const tempPath = await this.downloadMediaToTempFile(videoUrl, {
         sourceUrl: pageUrl,
         signal,
+        onProgress,
         maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES
       });
       return { kind: "video", tempPath, title: extracted.title || "" };
@@ -47464,7 +48081,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     return digest;
   }
-  async acquireOperatorNativePlatformContent(platform, sourceUrl, { signal } = {}) {
+  async acquireOperatorNativePlatformContent(platform, sourceUrl, { signal, onProgress } = {}) {
     const method = platform === "bilibili" ? "hydrateBilibiliTranscript" : "hydrateXiaoyuzhouTranscript";
     const extractor = Object.create(this);
     extractor.buildTranscriptRecordFromMedia = async (_record, media2) => media2;
@@ -47475,7 +48092,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     for (const url of urls) {
       throwIfAborted(signal);
       try {
-        return { tempPath: await this.downloadMediaToTempFile(url, { signal, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES, referer: sourceUrl }) };
+        return { tempPath: await this.downloadMediaToTempFile(url, { signal, onProgress, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES, referer: sourceUrl }) };
       } catch (error2) {
         if (isAbortError(error2) || signal && signal.aborted) throw createAbortError();
         if (diagnostic) appendBilibiliDiagnosticStage(diagnostic, { stage: "media-download", transport: "node-http", url, ok: false, error: error2 });
@@ -47488,6 +48105,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
   }
   async uploadWorkerMediaForJob(inputPath, job, {
     signal = null,
+    onProgress = null,
     workerConfig = null,
     request = null,
     beforeComplete = null
@@ -47538,6 +48156,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         renew: beforeComplete,
         upload: /* @__PURE__ */ __name((timeoutMs) => uploadMultipartFile(uploadUrl, fields, preparedMedia.path, {
           signal,
+          onProgress,
           timeoutMs,
           maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES,
           fileName: "audio.mp3",
@@ -47782,6 +48401,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           } catch (fallbackError) {
             if (fallbackError && fallbackError.code === "CLOUD_FALLBACK_QUEUED") throw fallbackError;
             if (isAbortError(fallbackError) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw createAbortError();
+            if ((fallbackError == null ? void 0 : fallbackError.code) === DAILY_LIMIT) throw attachFallbackSubmissionFailure(error, fallbackError);
             if (uploadedArtifactReady && isCloudFallbackSubmissionUncertain(fallbackError)) {
               fallbackError.code = "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN";
               throw fallbackError;
@@ -47952,6 +48572,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     ) : null;
     if (!resolveCorrectionProvider(this.settings || {}, { cloudRequest })) return result;
     try {
+      const gaps = alignCorrectionSegments(transcription, segments);
+      if (!gaps) return result;
       const corrected = await correctTranscriptSegments({
         segments,
         settings: this.settings || {},
@@ -47959,8 +48581,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         cloudRequest,
         jobId
       });
-      if (!corrected.applied) return result;
-      const correctedText = corrected.segments.map((segment) => String(segment && segment.text || "").trim()).filter(Boolean).join("\n");
+      if (!corrected.applied || corrected.segments.length !== segments.length) return result;
+      const correctedText = corrected.segments.map((segment, i) => gaps[i] + segment.text.trim()).join("") + gaps[segments.length];
+      if (correctedText === transcription || !sameCorrectionFacts(transcription, correctedText)) return result;
       return {
         ...result,
         transcription: correctedText || transcription,
@@ -48016,7 +48639,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
   }
   async runLocalTranscriptionCore(audioUrl, options = {}) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o;
     if (this.operatorLocalAsrActive === true && options.operatorNode !== true) {
       const error = new Error("本机运营节点正在进行本地转写，请稍后重试");
       error.code = "LOCAL_ASR_BUSY";
@@ -48347,6 +48970,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           ...Number(options.maxBytes) > 0 ? { maxBytes: Math.min(MAX_CLOUD_FALLBACK_MEDIA_BYTES, Number(options.maxBytes)) } : {},
           onMediaDownloadDiagnostic: options.onMediaDownloadDiagnostic,
           onProgress: /* @__PURE__ */ __name((progress = {}) => {
+            var _a2;
+            (_a2 = options.onOperatorDownload) == null ? void 0 : _a2.call(options, progress);
             if (typeof progress.percent === "number") {
               this.showSyncProgress({
                 ...options,
@@ -48358,6 +48983,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           }, "onProgress")
         });
       }
+      throwIfAborted(abortController.signal);
+      (_g = options.onOperatorTranscribing) == null ? void 0 : _g.call(options, true);
       throwIfAborted(abortController.signal);
       session.inputIdentity.media = await asrDiagnosticEvidence.captureMediaIdentityAsync(inputPath, {
         durationHintSeconds: options.durationSeconds
@@ -48683,12 +49310,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       const rawTranscriptionSegments = await readTranscriptSegmentsSidecar(outputPath);
       const engineState = await readTranscriptEngineSidecar(outputPath);
       if (engineState && engineState.fallback) {
-        (_g = this.localAsrTelemetry) == null ? void 0 : _g.track("fallback_started", {
+        (_h = this.localAsrTelemetry) == null ? void 0 : _h.track("fallback_started", {
           engine: "whisper",
           stage: "fallback",
           code: engineState.reason || "SENSEVOICE_FALLBACK"
         });
-        (_h = this.localAsrTelemetry) == null ? void 0 : _h.track("fallback_succeeded", {
+        (_i = this.localAsrTelemetry) == null ? void 0 : _i.track("fallback_succeeded", {
           engine: "whisper",
           stage: "fallback",
           code: engineState.reason || "SENSEVOICE_FALLBACK"
@@ -48701,7 +49328,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
       const finalTranscription = corrected.transcription;
       const transcriptionSegments = Array.isArray(corrected.transcriptionSegments) ? corrected.transcriptionSegments : rawTranscriptionSegments;
-      (_i = this.localAsrTelemetry) == null ? void 0 : _i.track("transcribe_succeeded", {
+      (_j = this.localAsrTelemetry) == null ? void 0 : _j.track("transcribe_succeeded", {
         engine: engineState && engineState.engine === "sensevoice-python" ? "sensevoice" : engineState && engineState.engine || telemetryEngine,
         stage: "transcribe",
         durationMs: Date.now() - telemetryStartedAt,
@@ -48714,7 +49341,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         ...localResult.qualityWarning ? { qualityWarning: localResult.qualityWarning } : {}
       } : finalTranscription;
     } catch (error) {
-      (_j = this.localAsrTelemetry) == null ? void 0 : _j.track("transcribe_failed", {
+      (_k = this.localAsrTelemetry) == null ? void 0 : _k.track("transcribe_failed", {
         engine: telemetryEngine,
         stage: error && error.channelsStage || "transcribe",
         code: error && error.code || "TRANSCRIPTION_FAILED",
@@ -48723,12 +49350,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       try {
         const engineState = await readTranscriptEngineSidecar(outputPath);
         if (engineState && engineState.fallback) {
-          (_k = this.localAsrTelemetry) == null ? void 0 : _k.track("fallback_started", {
+          (_l = this.localAsrTelemetry) == null ? void 0 : _l.track("fallback_started", {
             engine: "whisper",
             stage: "fallback",
             code: engineState.reason || "SENSEVOICE_FALLBACK"
           });
-          (_l = this.localAsrTelemetry) == null ? void 0 : _l.track("fallback_failed", {
+          (_m = this.localAsrTelemetry) == null ? void 0 : _m.track("fallback_failed", {
             engine: "whisper",
             stage: "fallback",
             code: error && error.code || "FALLBACK_FAILED"
@@ -48740,7 +49367,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       session.status = isAbortError(error) ? "cancelled" : error.code === "TRANSCRIPTION_NO_SPEECH" ? "no_speech" : "failed";
       if (asrRecovery.isMacNativeCrash(error)) error.message = `本地转写引擎崩溃${session.attempts.length > 1 ? "，CPU 兼容重试仍失败" : ""}；请复制诊断信息。${error.message}`;
       if (isAbortError(error)) {
-        if ((_m = options.signal) == null ? void 0 : _m.aborted) throw createAbortError();
+        if ((_n = options.signal) == null ? void 0 : _n.aborted) throw createAbortError();
         if (session.abort.source === "user_stop") {
           throw createRetryableTranscriptionError("收到停止转写请求");
         }
@@ -48758,7 +49385,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
       throw error;
     } finally {
-      (_n = options.signal) == null ? void 0 : _n.removeEventListener("abort", cancelLocal);
+      (_o = options.signal) == null ? void 0 : _o.removeEventListener("abort", cancelLocal);
       session.finishedAt = (/* @__PURE__ */ new Date()).toISOString();
       session.freeMemoryBytesAfter = os.freemem();
       stopProgressPolling();
@@ -48908,7 +49535,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     var _a, _b, _c, _d;
     if (xVideoDownload.validMediaUrl(audioUrl)) return this.downloadXMediaToTempFile(audioUrl, options);
     const isXMedia = xVideoDownload.validMediaUrl(audioUrl);
-    const resolvedUrl = !isXMedia && !options.channelsProviderMedia && shouldResolveMediaDownloadUrl(audioUrl) ? await resolveRedirectUrl(audioUrl, 5, "GET") : audioUrl;
+    const resolvedUrl = !isXMedia && !options.channelsProviderMedia && shouldResolveMediaDownloadUrl(audioUrl) ? await resolveRedirectUrl(audioUrl, 5, "GET", options.signal) : audioUrl;
     throwIfAborted(options.signal);
     const mediaDownloadDeadlineAt = Date.now() + 15 * 60 * 1e3;
     const getMediaDownloadRequestOptions = /* @__PURE__ */ __name(() => {
@@ -49210,6 +49837,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(options.attemptId || "") || !(options.fencingVersion > 0) || !options.workerId) throw new Error("Operator submission identity is required");
     const key = `operator:${options.jobId}:${options.attemptId}:${options.fencingVersion}`;
+    const withDeadline = options.watchProviderRequest || ((_kind, send) => send());
     return await runOperatorDoubaoTask({
       load: /* @__PURE__ */ __name(async () => (this.settings.pendingDoubaoTasks || {})[key], "load"),
       save: /* @__PURE__ */ __name((task) => this.savePendingDoubaoTask(key, {
@@ -49224,9 +49852,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       createRequestId,
       beforeSubmit: options.beforeSubmit,
       beforePost: options.beforePost,
+      assertSubmitAvailable: options.assertSubmitAvailable,
       signal: options.signal,
-      query: /* @__PURE__ */ __name((id) => this.queryOperatorDoubaoTranscription(id), "query"),
-      submit: /* @__PURE__ */ __name(async (requestId) => {
+      query: /* @__PURE__ */ __name((id) => withDeadline("query", () => this.queryOperatorDoubaoTranscription(id)), "query"),
+      submit: /* @__PURE__ */ __name((requestId) => withDeadline("submit", async () => {
         const request = buildDoubaoAsrRequest({ apiKey: this.getOperatorDoubaoApiKey(), audioUrl, requestId });
         return parseOperatorDoubaoState(await requestUrl({
           url: request.url,
@@ -49235,7 +49864,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           body: JSON.stringify(request.body),
           throw: request.throw
         }));
-      }, "submit")
+      }), "submit")
     }).catch((error) => {
       if (error.code === "OPERATOR_DOUBAO_ACCESS_DENIED") this.operatorDoubaoAccessDenied = true;
       throw error;
@@ -50043,8 +50672,11 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     maxBytes = 0,
     forceLocal = false,
     transcriptionLanguage = "",
+    onOperatorDownload = null,
+    onOperatorTranscribing = null,
     signal = null
   }) {
+    var _a;
     throwIfAborted(signal);
     const metadata = record.metadata || {};
     const normalizedSourceTitle = String(sourceTitle || metadata.sourceTitle || "").trim();
@@ -50183,7 +50815,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           throw createCloudFallbackPendingError(job, noMediaError);
         } catch (cloudError) {
           if (cloudError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(cloudError.code)) throw cloudError;
-          fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: "CLOUD_FALLBACK_SUBMIT_FAILED" });
+          fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: ((_a = dailyLimitGate(cloudError)) == null ? void 0 : _a.gateCode) || "CLOUD_FALLBACK_SUBMIT_FAILED" });
           noMediaError = [noMediaError, `云端兜底未提交：${cloudError && cloudError.message || cloudError}`].filter(Boolean).join("；");
         }
       } else if (fallbackGate) {
@@ -50236,6 +50868,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           const candidateUrl = candidate.url;
           const candidateDecryptKey = String(candidate.decryptKey || candidate.decodeKey || "").trim();
           if ((mediaDiagnosticTrace == null ? void 0 : mediaDiagnosticTrace.source) === "xiaohongshu-browser") mediaDiagnosticTrace.transcriptionStarted = true;
+          onOperatorTranscribing == null ? void 0 : onOperatorTranscribing(false);
           const result = await this.runConfiguredTranscription(candidateUrl, {
             title: metadata.title || "",
             source: source || "media-url",
@@ -50252,6 +50885,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             transcriptionLanguage,
             retryLocalQualityOnce: platform === "视频号",
             preserveLocalMediaForCloudFallback: isDouyinUrl(url) && this.settings.cloudFallbackEnabled === true,
+            onOperatorDownload,
+            onOperatorTranscribing,
             signal,
             onMediaDownloadDiagnostic: reportMediaDownloadAttempt
           });
@@ -50406,7 +51041,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         } catch (cloudError) {
           if (isAbortError(cloudError) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
           if (cloudError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(cloudError.code)) throw cloudError;
-          finalError = attachFallbackDecision(error, {
+          finalError = attachFallbackDecision(error, dailyLimitGate(cloudError) || {
             gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED",
             gateMessage: `云端兜底未提交：${cloudError && cloudError.message || cloudError}`
           });
@@ -50507,6 +51142,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       sourceTitle: pageMetadata.title,
       socialMetrics: extractSocialMetricsFromHtml(html),
       forceLocal: options.forceLocal === true,
+      onOperatorDownload: options.onProgress,
+      onOperatorTranscribing: options.onTranscribing,
       signal: options.signal || null
     });
   }
@@ -50520,6 +51157,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     });
   }
   async requestBilibiliResource(url, stage, diagnostic, options = {}) {
+    throwIfAborted(options.signal);
     const headers = getSocialRequestHeaders(options.referer || url);
     let requestError = null;
     try {
@@ -50549,6 +51187,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw requestError;
     }
     try {
+      throwIfAborted(options.signal);
       const response = await this.requestBilibiliResourceViaNode(url, headers, options);
       const responseError = getBilibiliResponseFailure(response, stage);
       if (responseError) throw responseError;
@@ -50570,7 +51209,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error;
     }
   }
-  async fetchBilibiliSubtitleTextFromUrls(subtitleUrls, diagnostic = null, attemptedUrls = null) {
+  async fetchBilibiliSubtitleTextFromUrls(subtitleUrls, diagnostic = null, attemptedUrls = null, signal = null) {
     const attempted = attemptedUrls instanceof Set ? attemptedUrls : /* @__PURE__ */ new Set();
     for (const subtitleUrl of subtitleUrls || []) {
       if (attempted.has(subtitleUrl)) continue;
@@ -50580,7 +51219,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           subtitleUrl,
           "subtitle-fetch",
           diagnostic,
-          { referer: "https://www.bilibili.com/" }
+          { signal, referer: "https://www.bilibili.com/" }
         );
         const transcription = parseBilibiliSubtitlePayload(response.json || response.text);
         if (transcription) {
@@ -50590,6 +51229,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           };
         }
       } catch (error) {
+        throwIfAborted(signal);
       }
     }
     return {
@@ -50598,7 +51238,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     };
   }
   async hydrateBilibiliTranscript(record, url, binding = null, title = "", options = {}) {
-    const redirectResult = shouldResolvePlatformRedirect(url) ? await resolveRedirectUrlWithDiagnostics(url) : { url, diagnostic: null };
+    const redirectResult = shouldResolvePlatformRedirect(url) ? await resolveRedirectUrlWithDiagnostics(url, 5, "HEAD", null, options.signal) : { url, diagnostic: null };
     const resolvedUrl = redirectResult.url || url;
     const requestedPageNumber = extractBilibiliPageNumber(resolvedUrl || url);
     const diagnostic = {
@@ -50624,7 +51264,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       if (pageRequested) return;
       pageRequested = true;
       try {
-        const response = await this.requestBilibiliResource(resolvedUrl, "page-fetch", diagnostic);
+        const response = await this.requestBilibiliResource(resolvedUrl, "page-fetch", diagnostic, { signal: options.signal });
         html = response.text || "";
         pageMetadata = extractWebpageMetadataFromHtml(html, resolvedUrl);
         const pageMarkdown = buildSocialMediaSupplementalMarkdownFromHtml(html, resolvedUrl);
@@ -50641,6 +51281,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         }
         bvid = bvid || extractBilibiliBvid(html);
       } catch (error) {
+        throwIfAborted(options.signal);
       }
     }, "loadOptionalPage");
     if (!bvid) await loadOptionalPage();
@@ -50650,7 +51291,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`,
           "view-api",
           diagnostic,
-          { referer: resolvedUrl }
+          { signal: options.signal, referer: resolvedUrl }
         );
         const viewPayload = viewResponse.json || tryParseJson(viewResponse.text) || {};
         const viewData = viewPayload && viewPayload.data && typeof viewPayload.data === "object" ? viewPayload.data : {};
@@ -50672,6 +51313,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         cid = extractBilibiliCidFromPayload(viewPayload, requestedPageNumber);
         bilibiliSocialMetrics = hasSocialMetrics(buildSocialMetrics(viewPayload)) ? buildSocialMetrics(viewPayload) : bilibiliSocialMetrics;
       } catch (error) {
+        throwIfAborted(options.signal);
       }
       if (cid && (!subtitleUrls.length || requestedPageNumber > 1)) {
         try {
@@ -50679,19 +51321,20 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             `https://api.bilibili.com/x/player/v2?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}`,
             "player-api",
             diagnostic,
-            { referer: resolvedUrl }
+            { signal: options.signal, referer: resolvedUrl }
           );
           const selectedPageSubtitleUrls = extractBilibiliSubtitleUrlsFromHtml(JSON.stringify(playerResponse.json || tryParseJson(playerResponse.text) || {}));
           if (selectedPageSubtitleUrls.length) subtitleUrls = selectedPageSubtitleUrls;
         } catch (error) {
+          throwIfAborted(options.signal);
         }
       }
     }
     const attemptedSubtitleUrls = /* @__PURE__ */ new Set();
-    let subtitle = await this.fetchBilibiliSubtitleTextFromUrls(subtitleUrls, diagnostic, attemptedSubtitleUrls);
+    let subtitle = await this.fetchBilibiliSubtitleTextFromUrls(subtitleUrls, diagnostic, attemptedSubtitleUrls, options.signal);
     if (!subtitle.transcription) {
       await loadOptionalPage();
-      subtitle = await this.fetchBilibiliSubtitleTextFromUrls(subtitleUrls, diagnostic, attemptedSubtitleUrls);
+      subtitle = await this.fetchBilibiliSubtitleTextFromUrls(subtitleUrls, diagnostic, attemptedSubtitleUrls, options.signal);
     }
     const fetchProgressiveVideoUrls = /* @__PURE__ */ __name(async (stage = "progressive-playurl-api") => {
       if (!bvid || !cid) return [];
@@ -50700,10 +51343,11 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&fnval=0&fourk=0`,
           stage,
           diagnostic,
-          { referer: resolvedUrl }
+          { signal: options.signal, referer: resolvedUrl }
         );
         return extractBilibiliProgressiveVideoUrlsFromPlayurlPayload(response.json || response.text);
       } catch (error) {
+        throwIfAborted(options.signal);
         return [];
       }
     }, "fetchProgressiveVideoUrls");
@@ -50727,6 +51371,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         socialMetrics: bilibiliSocialMetrics,
         mediaResolutionDiagnostic: diagnostic,
         forceLocal: options.forceLocal === true,
+        onOperatorDownload: options.onProgress,
+        onOperatorTranscribing: options.onTranscribing,
         signal: options.signal || null
       });
     }
@@ -50736,10 +51382,11 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&fnval=16&fourk=1`,
           "audio-playurl-api",
           diagnostic,
-          { referer: resolvedUrl }
+          { signal: options.signal, referer: resolvedUrl }
         );
         audioUrls = extractBilibiliAudioUrlsFromPlayurlPayload(playurlResponse.json || playurlResponse.text);
       } catch (error) {
+        throwIfAborted(options.signal);
       }
       if (this.settings.saveOriginalMediaEnabled === true) {
         progressiveVideoUrls = await fetchProgressiveVideoUrls();
@@ -50758,10 +51405,11 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&fnval=16&fourk=1`,
           "audio-playurl-refresh",
           diagnostic,
-          { referer: resolvedUrl }
+          { signal: options.signal, referer: resolvedUrl }
         );
         return extractBilibiliAudioUrlsFromPlayurlPayload(refreshResponse.json || refreshResponse.text);
       } catch (error) {
+        throwIfAborted(options.signal);
         return [];
       }
     } : null;
@@ -50780,6 +51428,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       mediaResolutionDiagnostic: diagnostic,
       refreshMediaUrls,
       forceLocal: options.forceLocal === true,
+      onOperatorDownload: options.onProgress,
+      onOperatorTranscribing: options.onTranscribing,
       signal: options.signal || null
     });
   }
@@ -51157,7 +51807,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     throw createCloudFallbackPendingError(job, localMessage, "X 视频已转交云端兜底，完成后自动同步");
   }
-  async acquireOperatorXVideoContent(sourceUrl, { signal } = {}) {
+  async acquireOperatorXVideoContent(sourceUrl, { signal, onProgress, onTranscribing } = {}) {
     var _a;
     const post = await xArticle.fetchPost(sourceUrl, (url, config) => this.requestXArticleJson(url, config), signal);
     const urls = [...new Set((post.videos || []).map(xArticle.videoUrl).filter(Boolean))];
@@ -51168,7 +51818,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throwIfAborted(signal);
       let tempPath;
       try {
-        tempPath = await this.downloadMediaToTempFile(url, { sourceUrl, signal, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES });
+        tempPath = await this.downloadMediaToTempFile(url, { sourceUrl, signal, onProgress, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES });
+        throwIfAborted(signal);
+        onTranscribing == null ? void 0 : onTranscribing(true);
+        throwIfAborted(signal);
         let result;
         try {
           result = await this.runOperatorLocalTranscription(tempPath, { signal });
@@ -51180,6 +51833,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         if (!text && (result == null ? void 0 : result.status) !== "no_speech") throw Object.assign(new Error("X 视频未取得完整语音转写"), { code: "X_TRANSCRIPTION_INCOMPLETE", retryable: true });
         texts.push((result == null ? void 0 : result.status) === "no_speech" ? "" : text);
       } finally {
+        onTranscribing == null ? void 0 : onTranscribing(false);
         if (tempPath) {
           try {
             await fs.promises.rm(tempPath, { force: true });
@@ -51441,7 +52095,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     } };
   }
   async hydrateWebpageMarkdown(record, rootDir, dateFolder, title, binding = null, options = {}) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d, _e, _f;
     const signal = options.signal || null;
     throwIfAborted(signal);
     const metadata = record.metadata || {};
@@ -52094,7 +52748,7 @@ ${finalized.markdown}
                 throw createCloudFallbackPendingError(noteJob, message);
               } catch (noteSubmitError) {
                 if (noteSubmitError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(noteSubmitError.code)) throw noteSubmitError;
-                noteFallbackDecision = { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网后重试。" };
+                noteFallbackDecision = dailyLimitGate(noteSubmitError) || { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网后重试。" };
               }
             } else {
               noteFallbackDecision = { gateCode: noteFallbackGate.code, gateMessage: noteFallbackGate.message };
@@ -53125,7 +53779,7 @@ ${finalized.markdown}
                 throw createCloudFallbackPendingError(job, noMediaError);
               } catch (cloudError) {
                 if (cloudError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(cloudError.code)) throw cloudError;
-                fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: "CLOUD_FALLBACK_SUBMIT_FAILED" });
+                fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: ((_e = dailyLimitGate(cloudError)) == null ? void 0 : _e.gateCode) || "CLOUD_FALLBACK_SUBMIT_FAILED" });
                 noMediaError = [noMediaError, `云端兜底未提交：${cloudError && cloudError.message || cloudError}`].join("；");
               }
             }
@@ -53483,7 +54137,7 @@ ${finalized.markdown}
         const requestGate = this.wechatArticleRequestGate || sharedWechatArticleGate;
         const sourceFingerprint = crypto.createHash("sha256").update(articleIdentity(url) || normalizeWechatArticleUrl(url)).digest("hex").slice(0, 24);
         throwIfAborted(options.signal);
-        const verifiedArticle = (_e = this.wechatVerifiedArticleCache) == null ? void 0 : _e.peek(url);
+        const verifiedArticle = (_f = this.wechatVerifiedArticleCache) == null ? void 0 : _f.peek(url);
         const runWechatTransport = /* @__PURE__ */ __name(async (stage, operation) => {
           try {
             return await requestGate.run(operation, { signal: options.signal, context: { stage, sourceFingerprint } });
@@ -54953,6 +55607,7 @@ ${finalized.markdown}
     const retryKey = `completion:${this.getAutoSyncRecordKey(binding, recordId)}`;
     try {
       await this.reportSyncRecordCompletion(recordId, noteTitle, binding, lifecycle);
+      await this.forgetCompletedDailyLimit(binding, recordId);
       if (this.autoSyncController) this.autoSyncController.succeeded(retryKey);
       try {
         await this.getSyncDiagnosticReporter().clearRecord({
@@ -54982,7 +55637,7 @@ ${finalized.markdown}
       code
     }, binding);
   }
-  async syncBinding(binding) {
+  async syncBinding(binding, checkedSubmissions = null) {
     var _a, _b, _c, _d, _e;
     this.ensureSerializedSaveData();
     clearXiaohongshuRestriction();
@@ -55004,7 +55659,7 @@ ${finalized.markdown}
       clearTimeout(recordsTimer);
     }
     let records = payload.data || [];
-    const cloudFallbackPoll = await this.pollCloudFallbackJobs(binding, records);
+    const cloudFallbackPoll = await this.pollCloudFallbackJobs(binding, records, checkedSubmissions);
     records = cloudFallbackPoll.records;
     const pendingReview = normalizePendingReviewSummary(payload && payload.meta && payload.meta.pendingReview);
     const syncSnapshot = normalizeSyncRecordDiagnosticSnapshot(payload && payload.meta && payload.meta.syncSnapshot);
@@ -55508,6 +56163,7 @@ ${finalized.markdown}
     try {
       this.lastXiaohongshuBrowserDiagnostic = null;
       const bindings = this.backgroundSyncActive ? this.getAutoSyncBindings() : this.getActiveBindings();
+      const checkedSubmissions = this.backgroundSyncActive && bindings.length > 1 ? /* @__PURE__ */ new Map() : null;
       const written = [];
       const failed = [];
       const partialSavedNotes = [];
@@ -55526,7 +56182,7 @@ ${finalized.markdown}
         if (this.autoSyncDisposed || this.backgroundSyncActive && this.settings.autoSyncEnabled === false) break;
         if (this.backgroundSyncActive && binding.status === "needs_rebind") continue;
         try {
-          const result = await this.syncBinding(binding);
+          const result = await this.syncBinding(binding, checkedSubmissions);
           written.push(...result.written);
           failed.push(...result.failed);
           partialSavedNotes.push(...result.failed.filter((item) => item.partialSaved).map((item) => item.partialSaved));

@@ -141,6 +141,54 @@ function parseCorrectionResponse(content) {
   return { segments: payload.segments, paragraphBreaks };
 }
 
+// Only correct segments that partition the source verbatim. Keep the original
+// separators so an unchanged reply cannot erase a tail or join English words.
+function alignCorrectionSegments(text, segments) {
+  let cursor = 0;
+  const gaps = [];
+  for (const segment of segments) {
+    const value = String(segment && segment.text || '').trim();
+    if (!value) return null;
+    const start = cursor;
+    while (cursor < text.length && /\s/u.test(text[cursor])) cursor++;
+    if (!text.startsWith(value, cursor)) return null;
+    gaps.push(text.slice(start, cursor));
+    cursor += value.length;
+  }
+  if (text.slice(cursor).trim()) return null;
+  return [...gaps, text.slice(cursor)];
+}
+
+// A single character can reverse meaning even below the edit-distance cap.
+// Compare in order, retaining decimal/version separators, signs and units.
+function protectedFacts(text) {
+  return String(text).normalize('NFKC').toLowerCase()
+    .replace(/(\d)\s+(?=[%‰年月日天周时分秒个美欧英港元万亿人民币])/gu, '$1')
+    .match(/[+\-−]?\d+(?:[.,:/-]\d+)*(?:[%‰]|美元|欧元|英镑|港元|人民币|万元|亿元|元|万|亿|年|个月|月|日|天|周|小时|分钟|秒)?|[零〇一二两三四五六七八九十百千万亿]+|增长|增加|上升|上涨|提高|下降|减少|降低|下跌|下滑|[不没无未勿别非否]|禁止|拒绝|\b(?:no|not|never|without|cannot)\b|n['’]t\b/gu) || [];
+}
+
+// Negation count alone misses "do not refund, renew" -> "refund, do not renew".
+// Ignore punctuation when comparing offsets so ordinary punctuation still works.
+function negationOffsets(text) {
+  const core = text.normalize('NFKC').replace(/[\s\p{P}]/gu, '');
+  return Array.from(core.matchAll(/[不没无未勿别非否]|禁止|拒绝/gu), match => match.index).join(',');
+}
+
+function dropsPhrase(source, candidate) {
+  const before = source.replace(/[\s\p{P}]/gu, '');
+  const after = candidate.replace(/[\s\p{P}]/gu, '');
+  // A missing phrase can be far below 20% of a long segment. Preserve single
+  // character typo fixes, but never accept a multi-character contraction.
+  return toCodePoints(before).length - toCodePoints(after).length >= 2;
+}
+
+function sameCorrectionFacts(before, after) {
+  const original = protectedFacts(before);
+  const candidate = protectedFacts(after);
+  return original.length === candidate.length && original.every((token, i) => token === candidate[i])
+    && negationOffsets(before) === negationOffsets(after);
+}
+
 // Keep each segment aligned with the input. A bad or over-edited segment falls
 // back to its original text instead of failing the whole transcript.
 function validateCorrection(batch, payload, options = {}) {
@@ -163,7 +211,7 @@ function validateCorrection(batch, payload, options = {}) {
     }
     const originalLength = Math.max(1, toCodePoints(source.text).length);
     const ratio = charEditDistance(source.text, text) / originalLength;
-    if (ratio > maxRatio) {
+    if (ratio > maxRatio || dropsPhrase(source.text, text) || !sameCorrectionFacts(source.text, text)) {
       corrected.push({ ...source, text: source.text });
       rejectedCount += 1;
       continue;
@@ -182,6 +230,8 @@ function applyCorrectionToSegments(originalSegments, correctedSegments) {
 }
 
 module.exports = {
+  alignCorrectionSegments,
+  sameCorrectionFacts,
   MAX_CHARS_PER_BATCH,
   MAX_SEGMENTS_PER_BATCH,
   MAX_EDIT_RATIO,

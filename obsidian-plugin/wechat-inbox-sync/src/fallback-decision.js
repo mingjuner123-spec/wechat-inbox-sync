@@ -1,7 +1,14 @@
 'use strict';
 
 const SUBMISSION_CODES = new Set(['SOURCE_ATTEMPT_CONFLICT', 'RECORD_GENERATION_CONFLICT', 'RECORD_SOURCE_CONFLICT', 'SOURCE_FINGERPRINT_CONFLICT', 'RECORD_NOT_PROCESSABLE']);
-const GATE_CODES = new Set([...SUBMISSION_CODES, 'CLOUD_FALLBACK_DISABLED', 'CLOUD_FALLBACK_BINDING_REQUIRED',
+const DAILY_LIMIT = 'FALLBACK_DAILY_LIMIT';
+const DAILY_MESSAGE = '这条内容超出上传当天的云端兜底限额，不会自动再次提交。仍可在本地处理和同步。';
+function dailyLimitGate(error) {
+  return error?.code === DAILY_LIMIT
+    ? { gateCode: DAILY_LIMIT, gateStage: 'eligibility', gateMessage: DAILY_MESSAGE }
+    : null;
+}
+const GATE_CODES = new Set([...SUBMISSION_CODES, DAILY_LIMIT, 'CLOUD_FALLBACK_DISABLED', 'CLOUD_FALLBACK_BINDING_REQUIRED',
   'LOCAL_TRANSCRIPTION_MEMBERSHIP_REQUIRED', 'LOCAL_COMPONENT_SETUP_REQUIRED',
   'DOUYIN_LOGIN_REQUIRED', 'DOUYIN_RESOLVER_NOT_INSTALLED', 'SOURCE_UNAVAILABLE',
   'XIAOHONGSHU_LINK_UNAVAILABLE', 'XIAOHONGSHU_LEGACY_HANDOFF_UNSUPPORTED',
@@ -44,6 +51,11 @@ function attachFallbackDecision(error, decision) {
   return error;
 }
 function attachFallbackSubmissionFailure(error, submissionError) {
+  const limit = dailyLimitGate(submissionError);
+  if (limit) {
+    if (error?.diagnostic?.cloudFallback?.code === DAILY_LIMIT) return error;
+    return attachFallbackDecision(error, limit);
+  }
   const code = SUBMISSION_CODES.has(submissionError && submissionError.code)
     ? submissionError.code : 'CLOUD_FALLBACK_SUBMIT_FAILED';
   const message = code === 'SOURCE_ATTEMPT_CONFLICT' || code === 'RECORD_GENERATION_CONFLICT'
@@ -51,4 +63,4 @@ function attachFallbackSubmissionFailure(error, submissionError) {
     : '云端兜底提交被拒绝，请查看同步历史中的具体原因。';
   return attachFallbackDecision(error, { gateCode: code, gateStage: 'submission', gateMessage: message });
 }
-module.exports = { sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure };
+module.exports = { DAILY_LIMIT, DAILY_MESSAGE, dailyLimitGate, sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure };

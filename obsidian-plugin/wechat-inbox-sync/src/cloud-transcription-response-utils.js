@@ -1,7 +1,7 @@
 'use strict';
 
 const { dedupeRepeatedTranscriptionLines } = require('./transcription-quality-utils');
-const { extractDoubaoUtteranceSegments } = require('./transcript-segment-utils');
+const { extractDoubaoUtteranceSegments, readDoubaoUtterance, normalizeSpeakerLabel } = require('./transcript-segment-utils');
 
 function parseTencentCreateTaskResponse(payload) {
   const data = payload && payload.Response && payload.Response.Data;
@@ -86,44 +86,49 @@ function formatHttpError(provider, response) {
   return parts.join('；');
 }
 
+// Untimed providers retain the legacy adjacent-line filter. Timed words are
+// distinct observations unless the same speaker, timestamp and text recur.
+function collectDoubaoText(groups, includeFallback) {
+  const seen = new Set();
+  const output = [];
+  const plain = [];
+  function flushPlain() {
+    if (plain.length) output.push(dedupeRepeatedTranscriptionLines(plain.join('\n')));
+    plain.length = 0;
+  }
+  for (const group of groups) {
+    if (!group) continue;
+    let hasWords = false;
+    for (const item of Array.isArray(group.utterances) ? group.utterances : []) {
+      const row = readDoubaoUtterance(item);
+      if (!row) continue;
+      hasWords = true;
+      const { text, speaker, range } = row;
+      const line = speaker === undefined ? text : `说话人${speaker}：${text}`;
+      if (!range || range.endMs < range.startMs) {
+        plain.push(line);
+        continue;
+      }
+      const key = JSON.stringify([range.startMs, normalizeSpeakerLabel(speaker), text.replace(/\s+/g, ' ')]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      flushPlain();
+      output.push(line);
+    }
+    if (!hasWords && includeFallback) plain.push(group.text || group.result_text || group.utterance_text || '');
+  }
+  flushPlain();
+  return output.filter(Boolean).join('\n');
+}
+
 function normalizeDoubaoSpeakerText(result) {
-  if (!result || typeof result !== 'object') return '';
-  const utterances = Array.isArray(result.utterances) ? result.utterances : [];
-  if (!utterances.length) return '';
-  return dedupeRepeatedTranscriptionLines(utterances
-    .map((item) => {
-      const text = String((item && (item.text || item.result_text || item.utterance_text)) || '').trim();
-      if (!text) return '';
-      const additions = item && item.additions && typeof item.additions === 'object' ? item.additions : {};
-      const speaker = item && (
-        item.speaker
-        || item.speaker_id
-        || item.spk
-        || item.speakerId
-        || additions.speaker
-        || additions.speaker_id
-        || additions.spk
-        || additions.speakerId
-      );
-      return speaker === undefined || speaker === null || speaker === ''
-        ? text
-        : `说话人${speaker}：${text}`;
-    })
-    .filter(Boolean)
-    .join('\n')
-    .trim());
+  return collectDoubaoText([result], false);
 }
 
 function parseDoubaoAsrResult(payload) {
   const data = typeof payload === 'string' ? tryParseJson(payload) : payload;
   const result = data && data.result;
-  if (Array.isArray(result)) {
-    return dedupeRepeatedTranscriptionLines(result
-      .map((item) => normalizeDoubaoSpeakerText(item) || String((item && (item.text || item.result_text || item.utterance_text)) || '').trim())
-      .filter(Boolean)
-      .join('\n')
-      .trim());
-  }
+  if (Array.isArray(result)) return collectDoubaoText(result, true);
   const speakerText = normalizeDoubaoSpeakerText(result);
   if (speakerText) return speakerText;
   const text = (result && (result.text || result.result_text))
