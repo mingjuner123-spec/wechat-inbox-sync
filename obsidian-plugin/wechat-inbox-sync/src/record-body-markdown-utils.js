@@ -305,7 +305,7 @@ function createRecordBodyMarkdownHelpers(dependencies = {}) {
     ].join('\n');
   }
 
-  function buildFileMarkdownBody(record) {
+  function buildFileMarkdownBody(record, imageText = '') {
     const metadata = record.metadata || {};
     const fileName = metadata.fileName || record.content || 'upload-file';
     const fileID = metadata.fileID || '';
@@ -355,9 +355,10 @@ function createRecordBodyMarkdownHelpers(dependencies = {}) {
       attachmentLine,
       fileID ? `云端文件：${fileID}` : '',
       '',
-      '## Markdown 内容',
+      imageText && !converted ? '' : '## Markdown 内容',
       '',
-      converted || fallback,
+      converted || (imageText ? '' : fallback),
+      imageText ? '\n' + imageText : '',
       '',
     ].filter((line) => line !== '').join('\n');
   }

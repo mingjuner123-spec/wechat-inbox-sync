@@ -154,7 +154,18 @@ function validateDownloadUrl(urlString) {
   return parsed;
 }
 
+// Only the initial fixed repository API probe may use the workflow token.
+// Asset downloads and redirects must never inherit Authorization.
+function workflowApiHeaders(url, env) {
+  const repo = `/repos/${OWNER}/${REPOSITORY}`;
+  if (env.GITHUB_ACTIONS !== 'true' || !env.GH_TOKEN
+      || url.origin !== API_ORIGIN || url.username || url.password
+      || (url.pathname !== repo && !url.pathname.startsWith(`${repo}/`))) return {};
+  return { Authorization: `Bearer ${env.GH_TOKEN}` };
+}
+
 function httpsGetBuffer(url, {
+  fixedApiProbe = false,
   accept = 'application/vnd.github+json',
   redirectsRemaining = MAX_REDIRECTS,
   maxBytes = MAX_API_RESPONSE_BYTES,
@@ -180,6 +191,7 @@ function httpsGetBuffer(url, {
     };
     const request = https.get(parsed, {
       headers: {
+        ...(fixedApiProbe ? workflowApiHeaders(parsed, process.env) : {}),
         Accept: accept,
         'Cache-Control': 'no-cache',
         'User-Agent': 'wechat-inbox-sync-release-identity',
@@ -256,7 +268,7 @@ async function lookupFixedApi(relativePath, sampleIndex) {
   const url = new URL(relativePath, API_ORIGIN);
   url.searchParams.set('release_identity_probe', nonce);
   try {
-    return await httpsGetBuffer(url, { maxBytes: MAX_API_RESPONSE_BYTES });
+    return await httpsGetBuffer(url, { fixedApiProbe: true, maxBytes: MAX_API_RESPONSE_BYTES });
   } catch (error) {
     assertProbeCompleted({
       timedOut: error && error.code === 'ETIMEDOUT',
@@ -627,6 +639,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  workflowApiHeaders,
+  parseApiJson,
   main,
   parseArguments,
   runPostpublish,

@@ -122,13 +122,20 @@ async function run() {
   assert.doesNotMatch(directNote, /暂不支持转写/, 'a readable note is content, never an unsupported-transcription failure');
 
   const emptyNote = makePlugin('empty-note');
-  const emptySaved = await assertNoteSaved(
-    emptyNote.plugin,
-    note,
-    '<html><body>验证</body></html>',
-    /原始链接/,
+  let emptyRequests = 0;
+  requestUrl = async () => { emptyRequests += 1; return { status: 200, text: '<html><body>验证</body></html>' }; };
+  // A link-only placeholder would incorrectly acknowledge a note with no readable body.
+  await assert.rejects(
+    emptyNote.plugin.writeRecord({
+      _id: 'note-empty', type: 'webpage', createdAt: new Date().toISOString(),
+      content: note, metadata: { url: note, webpageMediaType: 'audio_video' },
+    }, new Date().toISOString()),
+    (error) => error.code === 'DOUYIN_NOTE_TRANSCRIPTION_UNSUPPORTED'
+      && error.diagnostic.failureCode === error.code
+      && error.diagnostic.cloudFallback.code === 'CLOUD_FALLBACK_DISABLED',
   );
-  assert.ok(emptySaved.includes(note), 'the link is kept when the page yields no text');
+  assert.ok(emptyRequests > 0);
+  assert.deepEqual(readWrittenNotes(emptyNote.root), []);
 
   // A logged-out user gets an actionable prompt, not a silent link-only note:
   // the body of a Douyin note is only served to a logged-in session.

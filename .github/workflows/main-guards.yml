@@ -92,6 +92,9 @@ jobs:
           node tests/plugin-xhs-static-document.test.js
           node tests/plugin-xhs-runtime-snapshot.test.js
           node tests/plugin-main-ai.test.js
+          node tests/plugin-image-ocr-delivery.test.js
+          node tests/plugin-douyin-note-transcription.test.js
+          node tests/plugin-xhs-repeat-local-dedupe.test.js
           node tests/plugin-sync-failure-reconcile.test.js
           node tests/plugin-douyin-browser-safety.test.js
           node tests/plugin-douyin-diagnostics.test.js

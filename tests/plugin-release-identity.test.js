@@ -725,6 +725,22 @@ test('all surfaced errors redact URL credentials, query secrets, bearer tokens, 
   assert.equal(sanitized.includes('?'), false);
 });
 
+test('workflow authentication stays on the official API and 403 still fails closed', () => {
+  const env = { GITHUB_ACTIONS: 'true', GH_TOKEN: 'test-only' };
+  const api = 'https://api.github.com/repos/mingjuner123-spec/wechat-inbox-sync';
+  for (const path of ['', '/git/ref/heads/main', '/releases/tags/1.4.62']) {
+    assert.deepEqual(cli.workflowApiHeaders(new URL(api + path), env), { Authorization: 'Bearer test-only' });
+  }
+  for (const url of [api + '-other', api + '/../other', api.replace('https:', 'http:'),
+    api.replace('.com/', '.com.invalid/'), api.replace('api.', 'release-assets.githubusercontent.'),
+    api.replace('api.', 'user@api.'), api.replace('.com/', '.com:8443/'), OFFICIAL_ORIGIN]) {
+    assert.deepEqual(cli.workflowApiHeaders(new URL(url), env), {});
+  }
+  assert.deepEqual(cli.workflowApiHeaders(new URL(api), { GH_TOKEN: 'test-only' }), {});
+  assert.deepEqual(cli.workflowApiHeaders(new URL(api), { GITHUB_ACTIONS: 'true' }), {});
+  assert.throws(() => cli.parseApiJson({ statusCode: 403 }, 'lookup', { allowExact404: true }), /HTTP 200, received 403/);
+});
+
 test('release workflow refuses existing releases and never overwrites assets', () => {
   const workflow = fs.readFileSync(workflowPath, 'utf8');
   assert.doesNotMatch(workflow, /--clobber/);

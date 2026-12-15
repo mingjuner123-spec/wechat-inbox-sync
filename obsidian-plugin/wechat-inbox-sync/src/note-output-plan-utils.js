@@ -170,7 +170,7 @@ function createNoteOutputPlanHelpers(dependencies = {}) {
     return buildFrontmatter(lines);
   }
 
-  function buildMarkdownForRecord({ record, title, syncedAt, propertyFields = defaultNotePropertyFields }) {
+  function buildMarkdownForRecord({ record, title, syncedAt, propertyFields = defaultNotePropertyFields, imageText = '' }) {
     const type = String(record.type || '').toLowerCase();
     const metadata = record.metadata || {};
     const audioFileName = metadata.audioFileName || `${title}.mp3`;
@@ -186,6 +186,7 @@ function createNoteOutputPlanHelpers(dependencies = {}) {
       body = [pageTitle, '', '## 正文快照', '', snapshot || fallback, ''].join('\n');
     } else if (type === 'webpage') {
       body = helpers.buildWebpageMarkdownBody(record, title);
+      if (imageText) body = body.trimEnd() + '\n\n' + imageText + '\n';
     } else if (type === 'voice') {
       const errorText = metadata.transcriptionError || metadata.aiError || '';
       const rawTranscription = formatTranscriptForReading(toSimplifiedChinese(metadata.transcription || ''));
@@ -204,7 +205,7 @@ function createNoteOutputPlanHelpers(dependencies = {}) {
         '',
       ].filter((line) => line !== '').join('\n');
     } else if (type === 'file') {
-      body = helpers.buildFileMarkdownBody(record);
+      body = helpers.buildFileMarkdownBody(record, imageText);
     } else {
       throw new Error(`Unsupported record type: ${record.type}`);
     }
