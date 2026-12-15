@@ -47,6 +47,7 @@ const expectedModules = [
   'fallback-decision',
   'fallback-delivery-marker',
   'failure-reason-utils',
+  'image-ocr',
   'input-normalization-utils',
   'local-asr-quality-retry',
   'local-asr-telemetry',
