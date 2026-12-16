@@ -823,15 +823,18 @@ var require_cloud_cost_poll_policy = __commonJS({
         begin() {
           deadline = Infinity;
         },
+        urgent() {
+          deadline = Math.min(deadline, Date.now() + 6e4);
+        },
         deadline() {
           return deadline;
         },
-        plan(key, { automatic, digest, visible, dueAt, waiting, eligible }) {
+        plan(key, { automatic, digest, active, dueAt, waiting, eligible }) {
           const previous = rows.get(key);
           rows.delete(key);
           if (!automatic || !eligible) return null;
           const started = Date.now();
-          const cap = visible ? 18e4 : 6e5;
+          const steps = active ? [6e4, 6e4, 6e4, 12e4, 18e4] : [6e4, 6e4, 6e4, 3e5, 6e5];
           const remind = /* @__PURE__ */ __name((until) => {
             deadline = Math.min(deadline, until, dueAt > started ? dueAt : Infinity);
           }, "remind");
@@ -841,18 +844,17 @@ var require_cloud_cost_poll_policy = __commonJS({
               wake = resumeAt;
               if (!bypass && previous && previous.digest === digest && previous.wake === wake && started >= previous.at && started < previous.next && started < dueAt) {
                 rows.set(key, previous);
-                remind(previous.at + cap);
+                remind(previous.next);
                 return true;
               }
               return false;
             },
             finish(valid) {
               if (!valid || !waiting) return;
-              const steps = visible ? [6e4, 12e4, 18e4] : [6e4, 12e4, 3e5, 6e5];
               const step = previous && previous.digest === digest && previous.wake === wake && started >= previous.at ? Math.min(previous.step + 1, steps.length - 1) : 0;
               if (rows.size >= 256) rows.delete(rows.keys().next().value);
               rows.set(key, { at: started, digest, wake, step, next: Math.min(started + steps[step], dueAt, nextShanghaiMidnight(started)) });
-              remind(started + cap);
+              remind(rows.get(key).next);
             }
           };
         }
@@ -44412,15 +44414,16 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       r.metadata.cloudFallbackStatus
     ]);
     const signature = hints.length ? crypto.createHash("sha256").update(JSON.stringify(hints)).digest("hex") : "";
-    let cadence = null;
+    let cadence = null, initialWaiting = [];
     if (this.fallbackQueryCadence) {
       const scoped = allJobs.filter((j) => j.bindingFingerprint === scope && j.clientId === client && j.status !== "acknowledged");
       const waiting = scoped.filter((j) => !isQuiescentCloudFailure(j));
+      initialWaiting = waiting;
       const ids = new Set(records.map(getRecordId));
       const intents = Array.isArray(pending) ? pending.map(normalizeCloudFallbackSubmission) : [];
       const mine = intents.filter((i) => i && i.bindingFingerprint === scope && i.clientId === client);
       const now = Date.now();
-      const visible = waiting.some((j) => ids.has(j.recordId));
+      const active = waiting.length > 0 || mine.some((i) => i.recordSourceFingerprint);
       const submitDue = mine.reduce((next, i) => i.recordSourceFingerprint && (i.sourceUrl || i.fileID || ids.has(i.recordId)) ? Math.min(next, i.notBefore || 0) : next, Infinity);
       const dueAt = waiting.reduce((next, job) => {
         const expires = Date.parse(job.expiresAt);
@@ -44456,7 +44459,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       cadence = this.fallbackQueryCadence.plan(JSON.stringify([base, scope, client]), {
         automatic: this.backgroundSyncActive === true,
         digest,
-        visible,
+        active,
         dueAt,
         eligible,
         waiting: waiting.length || mine.length
@@ -44565,6 +44568,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         healthy = false;
         refreshedJobs.push(current);
       }
+    }
+    if (this.fallbackQueryCadence && refreshedJobs.some((j) => ["queued", "acquiring", "transcribing", "submitting"].includes(j.status) && !initialWaiting.some((old) => old.jobId === j.jobId && old.status === j.status && sameCloudFallbackDelivery(old, j)))) {
+      this.fallbackQueryCadence.urgent();
     }
     cadence == null ? void 0 : cadence.finish(healthy && refreshedJobs.every((j) => isQuiescentCloudFailure(j) || ["queued", "acquiring", "transcribing", "submitting"].includes(j.status) && discovered.some((d) => d.jobId === j.jobId && d.status === j.status && sameCloudFallbackDelivery(d, j))));
     const refused = refreshedJobs.filter(isDailyLimitReceipt);

@@ -62,13 +62,15 @@ function createFallbackQueryCadence() {
   let deadline = Infinity;
   return {
     begin() { deadline = Infinity; },
+    urgent() { deadline = Math.min(deadline, Date.now() + 60000); },
     deadline() { return deadline; },
-    plan(key, { automatic, digest, visible, dueAt, waiting, eligible }) {
+    plan(key, { automatic, digest, active, dueAt, waiting, eligible }) {
       const previous = rows.get(key);
       rows.delete(key); // any exception, incomplete read or manual run disarms it
       if (!automatic || !eligible) return null;
       const started = Date.now();
-      const cap = visible ? 180000 : 600000;
+      // First observation and next three minutes are always at full rate.
+      const steps = active ? [60000,60000,60000,120000,180000] : [60000,60000,60000,300000,600000];
       const remind = until => { deadline = Math.min(deadline, until, dueAt > started ? dueAt : Infinity); };
       let wake;
       return {
@@ -77,19 +79,18 @@ function createFallbackQueryCadence() {
           if (!bypass && previous && previous.digest === digest && previous.wake === wake
             && started >= previous.at && started < previous.next && started < dueAt) {
             rows.set(key, previous);
-            remind(previous.at + cap);
+            remind(previous.next);
             return true;
           }
           return false;
         },
         finish(valid) {
           if (!valid || !waiting) return;
-          const steps = visible ? [60000,120000,180000] : [60000,120000,300000,600000];
           const step = previous && previous.digest === digest && previous.wake === wake && started >= previous.at
             ? Math.min(previous.step + 1, steps.length - 1) : 0;
           if (rows.size >= 256) rows.delete(rows.keys().next().value);
           rows.set(key, { at: started, digest, wake, step, next: Math.min(started + steps[step], dueAt, nextShanghaiMidnight(started)) });
-          remind(started + cap);
+          remind(rows.get(key).next);
         },
       };
     },

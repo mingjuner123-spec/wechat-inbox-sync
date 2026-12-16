@@ -20764,15 +20764,16 @@ class WechatObsidianInboxPlugin extends Plugin {
       .map(r => [getRecordId(r), r.retryCount, r.syncAttemptId, r.metadata.cloudFallbackJobId,
         r.metadata.cloudFallbackDeliveryKey, r.metadata.cloudFallbackStatus]);
     const signature = hints.length ? crypto.createHash('sha256').update(JSON.stringify(hints)).digest('hex') : '';
-    let cadence = null;
+    let cadence = null, initialWaiting = [];
     if (this.fallbackQueryCadence) {
       const scoped = allJobs.filter(j => j.bindingFingerprint === scope && j.clientId === client && j.status !== 'acknowledged');
       const waiting = scoped.filter(j => !isQuiescentCloudFailure(j));
+      initialWaiting = waiting;
       const ids = new Set(records.map(getRecordId));
       const intents = Array.isArray(pending) ? pending.map(normalizeCloudFallbackSubmission) : [];
       const mine = intents.filter(i => i && i.bindingFingerprint === scope && i.clientId === client);
       const now = Date.now();
-      const visible = waiting.some(j => ids.has(j.recordId));
+      const active = waiting.length > 0 || mine.some(i => i.recordSourceFingerprint);
       const submitDue = mine.reduce((next, i) => i.recordSourceFingerprint && (i.sourceUrl || i.fileID || ids.has(i.recordId))
         ? Math.min(next, i.notBefore || 0) : next, Infinity);
       const dueAt = waiting.reduce((next, job) => {
@@ -20792,7 +20793,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           i.sourceFingerprint, i.sourceAttemptId, i.endpointHash, i.attempts, i.notBefore]),
       ])).digest('hex') : '';
       cadence = this.fallbackQueryCadence.plan(JSON.stringify([base, scope, client]), {
-        automatic: this.backgroundSyncActive === true, digest, visible, dueAt, eligible, waiting: waiting.length || mine.length,
+        automatic: this.backgroundSyncActive === true, digest, active, dueAt, eligible, waiting: waiting.length || mine.length,
       });
     }
     const discovery = typeof this.discoverCloudFallbackJobs === 'function'
@@ -20917,6 +20918,11 @@ class WechatObsidianInboxPlugin extends Plugin {
         // invalidate the binding or silently drop a user's pending result.
         refreshedJobs.push(current);
       }
+    }
+    if (this.fallbackQueryCadence && refreshedJobs.some(j =>
+      ['queued','acquiring','transcribing','submitting'].includes(j.status)
+      && !initialWaiting.some(old => old.jobId === j.jobId && old.status === j.status && sameCloudFallbackDelivery(old, j)))) {
+      this.fallbackQueryCadence.urgent();
     }
     cadence?.finish(healthy && refreshedJobs.every(j => isQuiescentCloudFailure(j)
       || (['queued','acquiring','transcribing','submitting'].includes(j.status)
