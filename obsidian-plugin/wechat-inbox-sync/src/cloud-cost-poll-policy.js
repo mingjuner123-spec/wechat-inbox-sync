@@ -64,14 +64,18 @@ function createFallbackQueryCadence() {
     begin() { deadline = Infinity; },
     urgent() { deadline = Math.min(deadline, Date.now() + 60000); },
     deadline() { return deadline; },
-    plan(key, { automatic, digest, active, dueAt, waiting, eligible }) {
+    plan(key, { automatic, digest, visible, submitDue, dueAt, waiting, eligible }) {
       const previous = rows.get(key);
       rows.delete(key); // any exception, incomplete read or manual run disarms it
       if (!automatic || !eligible) return null;
       const started = Date.now();
-      // First observation and next three minutes are always at full rate.
-      const steps = active ? [60000,60000,60000,120000,180000] : [60000,60000,60000,300000,600000];
-      const remind = until => { deadline = Math.min(deadline, until, dueAt > started ? dueAt : Infinity); };
+      // Keep the first three minutes at full rate within existing sync opportunities.
+      const steps = [60000,60000,60000,120000,180000];
+      // A hidden job must never schedule an extra inbox pull. Its next check
+      // rides a normal tick. Preserve deadlines only for actionable uploads.
+      const remind = until => {
+        deadline = Math.min(deadline, visible ? until : Infinity, submitDue > started ? submitDue : Infinity);
+      };
       let wake;
       return {
         defer(resumeAt, bypass) {

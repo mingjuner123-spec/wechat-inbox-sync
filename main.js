@@ -829,14 +829,14 @@ var require_cloud_cost_poll_policy = __commonJS({
         deadline() {
           return deadline;
         },
-        plan(key, { automatic, digest, active, dueAt, waiting, eligible }) {
+        plan(key, { automatic, digest, visible, submitDue, dueAt, waiting, eligible }) {
           const previous = rows.get(key);
           rows.delete(key);
           if (!automatic || !eligible) return null;
           const started = Date.now();
-          const steps = active ? [6e4, 6e4, 6e4, 12e4, 18e4] : [6e4, 6e4, 6e4, 3e5, 6e5];
+          const steps = [6e4, 6e4, 6e4, 12e4, 18e4];
           const remind = /* @__PURE__ */ __name((until) => {
-            deadline = Math.min(deadline, until, dueAt > started ? dueAt : Infinity);
+            deadline = Math.min(deadline, visible ? until : Infinity, submitDue > started ? submitDue : Infinity);
           }, "remind");
           let wake;
           return {
@@ -44423,7 +44423,6 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       const intents = Array.isArray(pending) ? pending.map(normalizeCloudFallbackSubmission) : [];
       const mine = intents.filter((i) => i && i.bindingFingerprint === scope && i.clientId === client);
       const now = Date.now();
-      const active = waiting.length > 0 || mine.some((i) => i.recordSourceFingerprint);
       const submitDue = mine.reduce((next, i) => i.recordSourceFingerprint && (i.sourceUrl || i.fileID || ids.has(i.recordId)) ? Math.min(next, i.notBefore || 0) : next, Infinity);
       const dueAt = waiting.reduce((next, job) => {
         const expires = Date.parse(job.expiresAt);
@@ -44459,8 +44458,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       cadence = this.fallbackQueryCadence.plan(JSON.stringify([base, scope, client]), {
         automatic: this.backgroundSyncActive === true,
         digest,
-        active,
         dueAt,
+        submitDue,
+        visible: waiting.some((j) => ids.has(j.recordId)),
         eligible,
         waiting: waiting.length || mine.length
       });
@@ -44569,7 +44569,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         refreshedJobs.push(current);
       }
     }
-    if (this.fallbackQueryCadence && refreshedJobs.some((j) => ["queued", "acquiring", "transcribing", "submitting"].includes(j.status) && !initialWaiting.some((old) => old.jobId === j.jobId && old.status === j.status && sameCloudFallbackDelivery(old, j)))) {
+    if (this.fallbackQueryCadence && refreshedJobs.some((j) => recordsById.has(j.recordId) && ["queued", "acquiring", "transcribing", "submitting"].includes(j.status) && !initialWaiting.some((old) => old.jobId === j.jobId && old.status === j.status && sameCloudFallbackDelivery(old, j)))) {
       this.fallbackQueryCadence.urgent();
     }
     cadence == null ? void 0 : cadence.finish(healthy && refreshedJobs.every((j) => isQuiescentCloudFailure(j) || ["queued", "acquiring", "transcribing", "submitting"].includes(j.status) && discovered.some((d) => d.jobId === j.jobId && d.status === j.status && sameCloudFallbackDelivery(d, j))));

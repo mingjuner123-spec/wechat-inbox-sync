@@ -20773,7 +20773,6 @@ class WechatObsidianInboxPlugin extends Plugin {
       const intents = Array.isArray(pending) ? pending.map(normalizeCloudFallbackSubmission) : [];
       const mine = intents.filter(i => i && i.bindingFingerprint === scope && i.clientId === client);
       const now = Date.now();
-      const active = waiting.length > 0 || mine.some(i => i.recordSourceFingerprint);
       const submitDue = mine.reduce((next, i) => i.recordSourceFingerprint && (i.sourceUrl || i.fileID || ids.has(i.recordId))
         ? Math.min(next, i.notBefore || 0) : next, Infinity);
       const dueAt = waiting.reduce((next, job) => {
@@ -20793,7 +20792,8 @@ class WechatObsidianInboxPlugin extends Plugin {
           i.sourceFingerprint, i.sourceAttemptId, i.endpointHash, i.attempts, i.notBefore]),
       ])).digest('hex') : '';
       cadence = this.fallbackQueryCadence.plan(JSON.stringify([base, scope, client]), {
-        automatic: this.backgroundSyncActive === true, digest, active, dueAt, eligible, waiting: waiting.length || mine.length,
+        automatic: this.backgroundSyncActive === true, digest, dueAt, submitDue,
+        visible: waiting.some(j => ids.has(j.recordId)), eligible, waiting: waiting.length || mine.length,
       });
     }
     const discovery = typeof this.discoverCloudFallbackJobs === 'function'
@@ -20920,7 +20920,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
     }
     if (this.fallbackQueryCadence && refreshedJobs.some(j =>
-      ['queued','acquiring','transcribing','submitting'].includes(j.status)
+      recordsById.has(j.recordId) && ['queued','acquiring','transcribing','submitting'].includes(j.status)
       && !initialWaiting.some(old => old.jobId === j.jobId && old.status === j.status && sameCloudFallbackDelivery(old, j)))) {
       this.fallbackQueryCadence.urgent();
     }
