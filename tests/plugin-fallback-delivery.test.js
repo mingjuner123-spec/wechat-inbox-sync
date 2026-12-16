@@ -176,12 +176,116 @@ async function test(name, run) { await run(); count++; console.log(`PASS ${name}
     const { p, events } = flow('succeeded'); const result = await p.syncBinding(binding, false);
     assert.equal(result.written.length, 1); assert.deepEqual(events, ['claim', 'write', 'ack', 'complete']);
   });
-  await test('completion outage keeps commit receipt so next run never rewrites', async () => {
-    const { p, events } = flow('succeeded', { reportFails: true });
-    await p.syncBinding(binding, false); assert.equal(p.settings.completedSyncReceipts.length, 1);
-    p.replayPendingSyncLifecycleAttempts = async () => {};
-    await p.syncBinding(binding, false);
-    assert.equal(events.filter(x => x === 'write').length, 1); assert.equal(events.filter(x => x === 'complete').length, 2);
+  for (const failure of [404, 405, 500]) await test('completion outage replays the original numbered commit without rewriting: ' + failure, async () => {
+    const { p, events } = flow('succeeded');
+    const attempts = [];
+    p.reportSyncRecordCompletionBestEffort = Plugin.prototype.reportSyncRecordCompletionBestEffort;
+    p.acknowledgeCloudFallbackJobForRecord = Plugin.prototype.acknowledgeCloudFallbackJobForRecord;
+    p.requestJson = async (url, method, body) => {
+      if (url === '/transcriptions/fallback/jobs/job-first/ack') {
+        events.push('ack');
+        return { data: { acknowledged: true } };
+      }
+      if (url.startsWith('/records?')) return { data: [], meta: { syncLifecycleStatus: true } };
+      if (url === '/records/' + record.id + '/synced') {
+        attempts.push(body.attemptId);
+        events.push('complete');
+        if (attempts.length === 1) throw Object.assign(Error('outage'), { status: failure });
+        return { data: { status: 'deleted' } };
+      }
+      throw Error('unsupported');
+    };
+    const first = await p.syncBinding(binding, false);
+    assert.equal(first.written.length, 1);
+    assert.equal(first.completionWarnings.length, 1);
+    assert.deepEqual(attempts, ['fresh-attempt']);
+    assert.equal(p.settings.completedSyncReceipts.length, 1);
+    assert.equal(p.settings.pendingSyncLifecycleAttempts[0].stage, 'committed');
+    assert.equal(p.settings.pendingSyncLifecycleAttempts[0].attemptId, 'fresh-attempt');
+    assert.equal(p.settings.cloudFallbackJobs.length, 0);
+    assert.equal(p.settings.cloudFallbackAcks.length, 0);
+    const restarted = plugin();
+    restarted.settings = JSON.parse(JSON.stringify(p.settings));
+    restarted.writeRecord = p.writeRecord;
+    restarted.requestJson = p.requestJson;
+    const second = await restarted.syncBinding(binding, false);
+    assert.equal(second.written.length, 0);
+    assert.equal(restarted.settings.pendingSyncLifecycleAttempts.length, 0);
+    assert.equal(restarted.settings.completedSyncReceipts.length, 1);
+    assert.deepEqual(attempts, ['fresh-attempt', 'fresh-attempt']);
+    assert.deepEqual(events, ['claim', 'write', 'ack', 'complete', 'complete']);
+    await restarted.replayPendingSyncLifecycleAttempts(binding);
+    assert.equal(attempts.length, 2);
+  });
+  await test('unclaimed legacy completion and missing delete route remain distinct', async () => {
+    const p = plugin(), sent = [];
+    p.requestJson = async (url, method, body) => {
+      if (url.endsWith('/delete')) throw Object.assign(Error('Route not found'), { status: 404 });
+      assert.equal(url, '/records/' + record.id + '/synced');
+      sent.push(body);
+      return { data: { status: 'deleted' } };
+    };
+    const legacy = await p.claimSyncRecordProcessing(record.id, binding, false);
+    assert.equal(legacy.enabled, false);
+    await p.reportSyncRecordCompletion(record.id, 'fixture', binding, legacy);
+    assert.deepEqual(sent, [{ noteTitle: 'fixture' }]);
+    const result = await p.deleteCloudRecord(record.id, binding);
+    assert.equal(result.usedLegacyCleanupRoute, true);
+    assert.deepEqual(sent[1], {});
+    assert.equal(sent.length, 2);
+  });
+  for (const bad of [undefined, 'invalid']) await test('damaged commit clock expires across restart and waits for a numbered claim: ' + bad, async () => {
+    const clock = Date.now, start = clock(), sent = [];
+    let now = start, available = false, writes = 0;
+    Date.now = () => now;
+    try {
+      const restart = (settings) => {
+        const p = plugin();
+        p.settings = JSON.parse(JSON.stringify(settings));
+        p.requestJson = async (url, method, body) => {
+          if (url.startsWith('/records?')) return { data: [record], meta: { syncLifecycleStatus: true } };
+          if (url.endsWith('/status')) {
+            if (!available) throw Object.assign(Error('route missing'), { status: 405 });
+            return { data: { attemptId: 'next-attempt' } };
+          }
+          if (url.endsWith('/synced')) {
+            sent.push(body.attemptId);
+            if (!available) throw Object.assign(Error('outage'), { status: 404 });
+            return { data: { status: 'deleted' } };
+          }
+          throw Error('unsupported');
+        };
+        p.writeRecord = async () => { writes++; throw Error('unexpected write'); };
+        return p;
+      };
+      const seed = plugin();
+      seed.settings.pendingSyncLifecycleAttempts = [{
+        bindingFingerprint: fingerprint, recordId: record.id, stage: 'committed',
+        attemptId: 'prior-attempt', createdAt: bad, updatedAt: bad,
+      }];
+      let p = restart(seed.settings), saved;
+      p.saveData = async (value) => { saved = JSON.parse(JSON.stringify(value)); };
+      await p.syncBinding(binding, false);
+      assert.equal(Date.parse(saved.pendingSyncLifecycleAttempts[0].updatedAt), start);
+      now += 7 * 24 * 60 * 60 * 1000;
+      p = restart(saved);
+      await p.syncBinding(binding, false);
+      assert.equal(Date.parse(p.settings.pendingSyncLifecycleAttempts[0].updatedAt), start);
+      now++;
+      p = restart(p.settings);
+      const expired = await p.syncBinding(binding, false);
+      assert.equal(p.settings.pendingSyncLifecycleAttempts.length, 0);
+      assert(expired.skipped.some(item => item.reason === 'numbered-claim-required'));
+      assert.deepEqual(sent, ['prior-attempt', 'prior-attempt']);
+      p = restart(p.settings);
+      available = true;
+      await p.syncBinding(binding, false);
+      assert.deepEqual(sent, ['prior-attempt', 'prior-attempt', 'next-attempt']);
+      assert.equal(writes, 0);
+      assert.equal(p.settings.pendingSyncLifecycleAttempts.length, 0);
+    } finally {
+      Date.now = clock;
+    }
   });
   await test('ACK outage cannot turn a committed note into failure', async () => {
     const { p, events } = flow('succeeded', { ackFails: true }); const result = await p.syncBinding(binding, false);

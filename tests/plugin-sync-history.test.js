@@ -1271,16 +1271,43 @@ async function runPendingLifecycleReplayTerminalCleanupTest() {
       stage: 'committed',
       noteTitle: '已经写入的笔记',
     }];
-    plugin.requestJson = async () => {
+    const recordId = `replay-terminal-${status}`;
+    const attemptId = `attempt-terminal-${status}`;
+    const requests = [];
+    const request = async (path, method, body) => {
+      requests.push({ path, method, attemptId: body.attemptId });
+      if (requests.length === 2) return { data: { status: 'deleted' } };
       const error = new Error(`terminal status ${status}`);
       error.status = status;
       if (status === 409) error.code = 'RECORD_BUSY';
       throw error;
     };
-
+    plugin.requestJson = request;
     await plugin.replayPendingSyncLifecycleAttempts(binding);
-
-    assert.deepStrictEqual(plugin.settings.pendingSyncLifecycleAttempts, []);
+    const expected = { path: `/records/${recordId}/synced`, method: 'POST', attemptId };
+    assert.deepStrictEqual(requests, [expected]);
+    if (status === 409) {
+      assert.deepStrictEqual(plugin.settings.pendingSyncLifecycleAttempts, []);
+      assert.strictEqual(plugin.findCompletedSyncReceipt(binding, recordId).requiresNumberedCompletion, true);
+      await plugin.replayPendingSyncLifecycleAttempts(binding);
+      assert.deepStrictEqual(requests, [expected]);
+      continue;
+    }
+    // A missing route is not proof that the numbered write was acknowledged.
+    const cold = createPlugin();
+    cold.settings = helpers.mergeSettings(JSON.parse(JSON.stringify(plugin.savedSettingsSnapshots.at(-1))));
+    assert.strictEqual(cold.settings.pendingSyncLifecycleAttempts.length, 1);
+    const [pending] = cold.settings.pendingSyncLifecycleAttempts;
+    assert.strictEqual(pending.stage, 'committed');
+    assert.strictEqual(pending.attemptId, attemptId);
+    assert.strictEqual(pending.recordId, recordId);
+    assert.strictEqual(pending.bindingFingerprint, helpers.getSyncLifecycleBindingFingerprint(binding.token));
+    cold.requestJson = request;
+    await cold.replayPendingSyncLifecycleAttempts(binding);
+    assert.deepStrictEqual(cold.settings.pendingSyncLifecycleAttempts, []);
+    assert.ok(cold.findCompletedSyncReceipt(binding, recordId));
+    await cold.replayPendingSyncLifecycleAttempts(binding);
+    assert.deepStrictEqual(requests, [expected, expected]);
   }
 }
 

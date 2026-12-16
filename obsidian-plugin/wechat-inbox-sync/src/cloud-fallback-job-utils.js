@@ -151,6 +151,8 @@ function normalizeCloudFallbackJob(value) {
     createdAt: String(value.createdAt || '').trim(),
     updatedAt: String(value.updatedAt || '').trim(),
     completedAt: String(value.completedAt || '').trim(),
+    ...(typeof value.expiresAt === 'string' && Number.isFinite(Date.parse(value.expiresAt))
+      ? { expiresAt: new Date(value.expiresAt).toISOString() } : {}),
     retryCount: Math.max(0, Number(value.retryCount) || 0),
     ...(Number.isFinite(Number(value.recordRetryCount))
       ? { recordRetryCount: Math.max(0, Math.floor(Number(value.recordRetryCount))) }
@@ -160,7 +162,7 @@ function normalizeCloudFallbackJob(value) {
   };
 }
 
-function normalizeCloudFallbackJobs(value) {
+function normalizeCloudFallbackJobs(value, { forDelivery = false, previous = [] } = {}) {
   if (!Array.isArray(value)) return [];
   const seen = new Set();
   const normalized = value.map(normalizeCloudFallbackJob).filter((job) => {
@@ -183,11 +185,26 @@ function normalizeCloudFallbackJobs(value) {
   });
   const pending = normalized.filter((job) => isCloudFallbackPendingStatus(job.status)
     || (job.status === 'failed' && job.retryable === true));
-  const terminal = normalized
-    .filter((job) => isCloudFallbackTerminalStatus(job.status)
-      || (job.status === 'failed' && job.retryable !== true))
-    .slice(-100);
-  return [...pending, ...terminal];
+  const terminal = normalized.filter(isCloudFallbackJobTerminal);
+  // The recovery scan already has a page budget. Its delivery candidates must
+  // survive until scope, source, generation and lease checks have run.
+  const historyLimit = 100;
+  if (forDelivery || terminal.length <= historyLimit) return [...pending, ...terminal];
+
+  // Limit only stored history. Keep outstanding results ahead of failures,
+  // preferring already-held deliveries when the cache cannot fit them all.
+  const key = job => JSON.stringify([job.bindingFingerprint, job.clientId, job.jobId,
+    job.recordId, job.recordRetryCount, job.deliveryKey, job.sourceFingerprint]);
+  const isResult = job => job?.status === 'succeeded' || job?.status === 'no_speech';
+  const held = new Set(Array.isArray(previous) ? previous.filter(isResult).map(key) : []);
+  const history = [], incoming = [], retained = [];
+  for (const job of terminal) {
+    if (!isResult(job)) history.push(job);
+    else if (held.has(key(job))) retained.push(job);
+    else incoming.push(job);
+  }
+  const keep = new Set([...history, ...incoming, ...retained].slice(-historyLimit));
+  return [...pending, ...terminal.filter(job => keep.has(job))];
 }
 
 function isCloudFallbackTerminalStatus(value) {

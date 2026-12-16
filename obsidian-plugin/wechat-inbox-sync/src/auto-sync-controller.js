@@ -17,6 +17,7 @@ function createAutoSyncController({
   intervalMs = DEFAULT_INTERVAL_MS,
   maxIntervalMs = MAX_INTERVAL_MS,
   maxIdleIntervalMs = MAX_IDLE_INTERVAL_MS,
+  nextFallbackCheck = () => Infinity,
 } = {}) {
   let enabled = false;
   let disposed = false;
@@ -88,8 +89,11 @@ function createAutoSyncController({
       ? Math.min(maxIntervalMs, intervalMs * (2 ** failures))
       // Three, five and seven consecutive empty checks progressively slow down.
       : Math.min(maxIdleIntervalMs, intervalMs * (idleRuns >= 7 ? 10 : idleRuns >= 5 ? 5 : idleRuns >= 3 ? 2 : 1));
-    nextAllowedAt = now() + delay;
-    schedule(delay);
+    // The fallback deadline may only shorten the original idle wait.
+    // Never bypass a failed-poll backoff or start another timer.
+    const wait = failures ? delay : Math.min(delay, Math.max(intervalMs, nextFallbackCheck() - now()));
+    nextAllowedAt = now() + wait;
+    schedule(wait);
   }
 
   return {

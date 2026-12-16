@@ -141,6 +141,21 @@ function normalizePendingSyncLifecycleAttempts(value) {
       createdAt: normalizeLifecycleTimestamp(source.createdAt),
       updatedAt: normalizeLifecycleTimestamp(source.updatedAt),
     };
+    // A held result is not an interrupted local transcription. These are
+    // local hints only; the server validates every resumed claim.
+    if (stage === 'cloud-fallback' && source.deliveryWriteUncertain === true) normalized.deliveryWriteUncertain = true;
+    if (stage === 'cloud-fallback' && /^[a-f0-9]{64}$/.test(source.fallbackDeliveryId || '')) {
+      normalized.fallbackDeliveryId = source.fallbackDeliveryId;
+      normalized.deliveryLeaseUntil = normalizeLifecycleTimestamp(source.deliveryLeaseUntil);
+      normalized.deliveryRetryAt = normalizeLifecycleTimestamp(source.deliveryRetryAt);
+      const w = source.deliveryWriter;
+      if (normalized.deliveryWriteUncertain && w && Number.isSafeInteger(w.pid) && w.pid > 0 && w.pid <= 2147483647
+        && typeof w.scope === 'string' && /^[a-f0-9]{64}$/.test(w.scope)
+        && typeof w.target === 'string' && (!w.target || /^[a-f0-9]{64}$/.test(w.target))
+        && typeof w.used === 'boolean') {
+        normalized.deliveryWriter = { pid: w.pid, scope: w.scope, target: w.target, used: w.used };
+      }
+    }
     if (!normalized.code) delete normalized.code;
     if (!normalized.noteTitle) delete normalized.noteTitle;
     byIdentity.set(`${bindingFingerprint}:${recordId}`, normalized);
@@ -164,6 +179,7 @@ function normalizeCompletedSyncReceipts(value) {
     if (/^[a-f0-9]{64}$/.test(String(source.fallbackDeliveryId || ''))) {
       normalized.fallbackDeliveryId = source.fallbackDeliveryId;
     }
+    if (source.requiresNumberedCompletion === true) normalized.requiresNumberedCompletion = true;
     if (!normalized.noteTitle) delete normalized.noteTitle;
     byIdentity.set(`${bindingFingerprint}:${recordId}`, normalized);
   }
