@@ -421,7 +421,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.62';
+const PLUGIN_RUNTIME_VERSION = '1.4.63';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -18626,7 +18626,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       // One notification for every binding on the next normal sync, never a
       // request from an event handler. Ignore short focus changes and bursts.
       let blurredAt = null;
-      let offline = false, lastWake = -Infinity;
+      let offlineAt = null, lastNetwork = -Infinity, lastWake = -Infinity;
       const wake = (network = false) => {
         const now = Date.now();
         if (network || now < lastWake || now - lastWake >= 5 * 60 * 1000) {
@@ -18639,7 +18639,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (network) this.fallbackResumeAt = null;
         wake(network);
       };
-      this.registerDomEvent(window, 'offline', () => { offline = true; });
+      this.registerDomEvent(window, 'offline', () => { offlineAt = Date.now(); });
       this.registerDomEvent(window, 'blur', () => { blurredAt = Date.now(); });
       this.registerDomEvent(window, 'focus', () => {
         const returning = blurredAt !== null && Date.now() - blurredAt >= 60 * 1000;
@@ -18648,8 +18648,14 @@ class WechatObsidianInboxPlugin extends Plugin {
         else wake();
       });
       this.registerDomEvent(window, 'online', () => {
-        resume(offline);
-        offline = false;
+        const now = Date.now();
+        // Distinguish a genuine outage from rapid duplicate link notifications.
+        const network = offlineAt != null && (now < lastNetwork || (now - lastNetwork >= 10 * 60 * 1000
+          && (lastNetwork === -Infinity || this.fallbackResumeAt == null || now - this.fallbackResumeAt >= 10 * 60 * 1000))
+          || now - offlineAt >= 60000);
+        if (offlineAt != null) lastNetwork = now;
+        resume(network);
+        offlineAt = null;
       });
     }
     controller.setEnabled(this.settings.autoSyncEnabled !== false);
@@ -20753,6 +20759,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     // an active hand-off or a due submission always keeps the original path.
     // A newly advertised job/generation must invalidate a quiet day even if
     // nothing except an old terminal failure remains in the local cache.
+    records = Array.isArray(records) ? records : [];
     const hints = records.filter(r => r?.metadata?.cloudFallbackJobId)
       .map(r => [getRecordId(r), r.retryCount, r.syncAttemptId, r.metadata.cloudFallbackJobId,
         r.metadata.cloudFallbackDeliveryKey, r.metadata.cloudFallbackStatus]);
@@ -20766,8 +20773,12 @@ class WechatObsidianInboxPlugin extends Plugin {
       const mine = intents.filter(i => i && i.bindingFingerprint === scope && i.clientId === client);
       const now = Date.now();
       const visible = waiting.some(j => ids.has(j.recordId));
-      const dueAt = mine.reduce((next, i) => i.recordSourceFingerprint && (i.sourceUrl || i.fileID || ids.has(i.recordId))
+      const submitDue = mine.reduce((next, i) => i.recordSourceFingerprint && (i.sourceUrl || i.fileID || ids.has(i.recordId))
         ? Math.min(next, i.notBefore || 0) : next, Infinity);
+      const dueAt = waiting.reduce((next, job) => {
+        const expires = Date.parse(job.expiresAt);
+        return Number.isFinite(expires) ? Math.min(next, expires - 60000) : next;
+      }, submitDue);
       const eligible = !!(scope && client && base && forceRecovery && (!pending || Array.isArray(pending)) && (waiting.length || mine.length))
         && intents.every((i,n) => i && (mine.includes(i) || checkedSubmissions?.get(pending[n]) === base))
         && waiting.every(j => /^[a-f0-9]{64}$/.test(j.deliveryKey || '') && ['queued','acquiring','transcribing','submitting'].includes(j.status)
