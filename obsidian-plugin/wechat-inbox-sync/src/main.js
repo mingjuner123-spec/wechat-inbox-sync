@@ -2,7 +2,7 @@ const imageOcr = require('./image-ocr');
 const { createZhihuDeadline, requestZhihuOnce } = require('./operator-zhihu-deadline');
 const xVideoDownload = require('./x-video-download');
 const { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require('./article-transport-diagnostic');
-const { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require('./cloud-cost-poll-policy');
+const { createCloudCostPollGate, createFallbackQueryCadence, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require('./cloud-cost-poll-policy');
 const { articleFailureKind, recoverMediaUpload } = require('./operator-recovery');
 const { runOperatorDoubaoTask, parseOperatorDoubaoState } = require('./operator-doubao-task');
 const operatorLinuxAsr = require('./operator-linux-asr');
@@ -24,7 +24,7 @@ const {
 } = require('./sync-diagnostic-reporter');
 const channelsDiagnostic = require('./wechat-channels-diagnostic-utils');
 const bilibiliDiagnostic = require('./bilibili-diagnostic-utils');
-const { DAILY_LIMIT, DAILY_MESSAGE, dailyLimitGate, sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure } = require('./fallback-decision');
+const { DAILY_LIMIT, DAILY_MESSAGE, submissionGate, fallbackOutbox, sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure } = require('./fallback-decision');
 const { fallbackDeliveryId, hasFallbackDeliveryMarker, markFallbackDelivery } = require('./fallback-delivery-marker');
 function retainedSyncFailureDiagnostic(value, settings, preserveActiveDiagnostic = false) {
   const specific = channelsDiagnostic.sanitize(value, settings) || bilibiliDiagnostic.sanitize(value) || sanitizePlatformArticleDiagnostic(value);
@@ -136,6 +136,7 @@ const {
   normalizeConnectionTicket,
   isConnectionTicket,
   normalizeCloudFallbackJob,
+  normalizeCloudFallbackStatus,
   normalizeCloudFallbackJobs,
   normalizeCloudFallbackAck,
   normalizeCloudFallbackAcks,
@@ -3928,18 +3929,23 @@ function normalizeCloudFallbackSubmission(value) {
   const clientId = String(value.clientId || '').trim().slice(0, 180);
   const clientRequestId = String(value.clientRequestId || value.idempotencyKey || '').trim().slice(0, 240);
   const sourceUrl = String(value.sourceUrl || value.url || '').trim().slice(0, 4096);
+  const extra = fallbackOutbox.fields(value);
+  const fenced = Boolean(extra.recordSourceFingerprint);
+  if (fenced && (!/^[a-f0-9]{32}$/.test(value.sourceFingerprint || '') || !/^plugin-[a-f0-9]{48}$/.test(clientRequestId))) return null;
   const isUrlSource = isCloudFallbackUrlSourceType(sourceType);
   if ((!isUrlSource && (sourceType !== 'uploaded_file'
-      || !fileID
-      || !isControlledCloudFallbackFileId(fileID)))
-      || (isUrlSource && !/^https?:\/\//i.test(sourceUrl))
+      || (!fileID && !fenced)
+      || (fileID && !isControlledCloudFallbackFileId(fileID))))
+      || (isUrlSource && (!fenced || sourceUrl) && !/^https?:\/\//i.test(sourceUrl))
     || !recordId
     || !bindingFingerprint
     || !clientId
     || !clientRequestId) return null;
   return {
     sourceType,
-    ...(isUrlSource ? { sourceUrl } : { fileID }),
+    ...extra,
+    ...(isUrlSource ? { sourceUrl: fenced ? fallbackOutbox.locator(sourceUrl) : sourceUrl }
+      : { fileID: fenced ? fallbackOutbox.locator(fileID) : fileID }),
     recordId,
     bindingFingerprint,
     clientId,
@@ -3986,12 +3992,15 @@ function dailyLimitError() {
 }
 
 function isCloudFallbackSubmissionUncertain(error) {
-  if (error?.code === DAILY_LIMIT) return false;
-  if (!error || isAbortError(error)) return false;
+  if (!error || error.code === DAILY_LIMIT || error.code === 'CLOUD_FALLBACK_QUEUED'
+    || error.retryable === false || ['CLOUD_FALLBACK_SOURCE_INVALID', 'CLOUD_FALLBACK_RETRY_REQUIRED',
+      'CLOUD_FALLBACK_DISABLED', 'CLOUD_FALLBACK_BINDING_REQUIRED'].includes(error.code)) return false;
+  if (error.code === 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN') return true;
+  if (isAbortError(error) && !fallbackOutbox.timedOut(error)) return false;
   const status = Number(error.statusCode || error.status) || 0;
-  if (status >= 500 || status === 0 || status === 408) return true;
-  if (status >= 400 && status < 500) return false;
-  return /network|网络|request failed|timeout|超时|连接失败|fetch/i.test(String(error.message || ''));
+  if (status >= 500 || status === 408 || status === 429) return true;
+  if (submissionGate(error).gateCode !== 'CLOUD_FALLBACK_SUBMIT_FAILED') return false;
+  return status < 400;
 }
 
 function getCloudFallbackRecordRetryCount(record) {
@@ -4412,6 +4421,95 @@ function throwIfAborted(signal) {
   if (signal && signal.aborted) {
     throw createAbortError();
   }
+}
+
+// Survive plugin reload within the same renderer/vault. Never attach a
+// client, path, binding or note to a waiter. A real restart uses disk markers.
+const deliveryWriteScopes = globalThis[Symbol.for('wechat-inbox-sync.vault-writes.v2')] ||= new WeakMap();
+const deliveryWriteSignals = new WeakMap();
+function deliveryWritesFor(vault) {
+  let locks = deliveryWriteScopes.get(vault);
+  if (!locks) deliveryWriteScopes.set(vault, locks = new Map());
+  return locks;
+}
+// Local-only proof. Never persist a vault path, file name or note text.
+function deliveryDigest(value) {
+  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+function deliveryLocation(plugin, identity) {
+  const adapter = plugin.app?.vault?.adapter;
+  const inbox = normalizeConfiguredVaultPath(plugin.settings.inboxDir);
+  const root = adapter?.getFullPath?.('');
+  const client = String(plugin.settings.clientId || '').trim();
+  if (!root || !path.isAbsolute(root) || !client || !inbox
+    || inbox.split('/').some(s => !s || s === '.' || s === '..' || /[\\:]/.test(s))) return null;
+  const base = path.resolve(root);
+  const dir = path.resolve(base, inbox);
+  if (!dir.startsWith(base + path.sep) || path.resolve(adapter.getFullPath(inbox)) !== dir) return null;
+  return { base, inbox, dir, scope: deliveryDigest([base, inbox, client, identity]) };
+}
+function makeDeliveryWriter(plugin, identity, slot, used) {
+  try {
+    const site = deliveryLocation(plugin, identity);
+    if (site && !slot.partial) return {
+      pid: process.pid, scope: site.scope, target: slot.target || '', used: !!used,
+    };
+  } catch (_) { /* No trusted desktop location. Leave the marker read-only. */ }
+  return null;
+}
+function oldDeliveryWriterGone(writer) {
+  if (!writer || writer.used !== false || writer.pid === process.pid) return false;
+  // Signal zero only probes existence. PID reuse or access denial fails closed.
+  try { process.kill(writer.pid, 0); } catch (e) { return e?.code === 'ESRCH'; }
+  return false;
+}
+async function proveDeliveryMissing(plugin, record, writer, signal) {
+  if (!oldDeliveryWriterGone(writer)) return false;
+  const vault = plugin.app?.vault;
+  const adapter = vault?.adapter;
+  const site = deliveryLocation(plugin, fallbackDeliveryId(record));
+  if (!site || site.scope !== writer.scope || !(plugin.deliveryLayoutReady || plugin.app.workspace?.layoutReady === true)
+    || typeof vault.getMarkdownFiles !== 'function' || typeof adapter.read !== 'function'
+    || typeof adapter.exists !== 'function') return false;
+  // A missing index entry, an incomplete mirror, or an unreadable sibling is
+  // never a negative proof. Stay inside the configured inbox, with hard caps.
+  const indexed = new Set();
+  for (const f of vault.getMarkdownFiles()) {
+    const file = normalizeVaultPath(f.path);
+    if (file.startsWith(site.inbox + '/')) indexed.add(file);
+    if (indexed.size > 1024) return false;
+  }
+  const pending = [site.inbox];
+  let remaining = 2048, folders = 128;
+  const root = await fs.promises.realpath(site.base);
+  while (pending.length) {
+    throwIfAborted(signal);
+    const rel = pending.pop(), abs = path.resolve(site.base, rel);
+    if (--folders < 0 || await fs.promises.realpath(abs) !== path.resolve(root, rel)
+      || !(await adapter.exists(rel))) return false;
+    const folder = await fs.promises.opendir(abs);
+    for await (const entry of folder) {
+      throwIfAborted(signal);
+      if (--remaining < 0 || entry.isSymbolicLink()) return false;
+      const file = rel + '/' + entry.name;
+      if (entry.isDirectory()) { pending.push(file); continue; }
+      if (!entry.isFile()) return false;
+      if (!/\.md$/i.test(file)) continue;
+      if (!indexed.delete(file) || deliveryDigest(file) === writer.target
+        || !(await adapter.exists(file)) || path.resolve(adapter.getFullPath(file)) !== path.resolve(site.base, file)) return false;
+      const text = await adapter.read(file);
+      if (typeof text !== 'string' || !text.trim() || hasRecordIdInFrontmatter(text, getRecordId(record))
+        || hasFallbackDeliveryMarker(text, record)) return false;
+    }
+  }
+  throwIfAborted(signal);
+  return !indexed.size;
+}
+function beginDeliveryCommit(signal) {
+  const slot = deliveryWriteSignals.get(signal);
+  if (!slot) return;
+  throwIfAborted(signal);
+  slot.issued = true;
 }
 
 function waitForPromiseWithAbort(promise, signal) {
@@ -18281,6 +18379,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       const layoutWorkspace = this.app && this.app.workspace;
       if (layoutWorkspace && typeof layoutWorkspace.onLayoutReady === 'function') {
         layoutWorkspace.onLayoutReady(() => {
+          this.deliveryLayoutReady = true;
           setTimeout(() => {
             this.maybePromptSenseVoiceUpgrade().catch(() => {});
           }, 4000);
@@ -18496,8 +18595,17 @@ class WechatObsidianInboxPlugin extends Plugin {
   startAutoSync() {
     if (this.autoSyncController) this.autoSyncController.dispose();
     this.autoSyncDisposed = false;
+    const cadence = this.fallbackQueryCadence = createFallbackQueryCadence();
     this.autoSyncController = createAutoSyncController({
-      run: () => this.syncInbox(false, { automatic: true }),
+      nextFallbackCheck: () => {
+        const resumeDue = !this.fallbackResumePending ? Infinity
+          : this.fallbackResumeAt == null ? 0 : this.fallbackResumeAt + 10 * 60 * 1000;
+        return Math.min(cadence.deadline(), resumeDue);
+      },
+      run: () => {
+        cadence.begin();
+        return this.syncInbox(false, { automatic: true });
+      },
       canRun: () => !this.autoSyncDisposed && this.settings.autoSyncEnabled !== false
         && Boolean(this.settings.apiBase)
         && this.getAutoSyncBindings().length > 0
@@ -18515,8 +18623,34 @@ class WechatObsidianInboxPlugin extends Plugin {
       this.clearSyncProgressNotice();
     });
     if (typeof window !== 'undefined' && typeof this.registerDomEvent === 'function') {
-      this.registerDomEvent(window, 'focus', () => controller.wake());
-      this.registerDomEvent(window, 'online', () => controller.wake());
+      // One notification for every binding on the next normal sync, never a
+      // request from an event handler. Ignore short focus changes and bursts.
+      let blurredAt = null;
+      let offline = false, lastWake = -Infinity;
+      const wake = (network = false) => {
+        const now = Date.now();
+        if (network || now < lastWake || now - lastWake >= 5 * 60 * 1000) {
+          lastWake = now;
+          controller.wake();
+        }
+      };
+      const resume = (network = false) => {
+        this.fallbackResumePending = true;
+        if (network) this.fallbackResumeAt = null;
+        wake(network);
+      };
+      this.registerDomEvent(window, 'offline', () => { offline = true; });
+      this.registerDomEvent(window, 'blur', () => { blurredAt = Date.now(); });
+      this.registerDomEvent(window, 'focus', () => {
+        const returning = blurredAt !== null && Date.now() - blurredAt >= 60 * 1000;
+        blurredAt = null;
+        if (returning) resume();
+        else wake();
+      });
+      this.registerDomEvent(window, 'online', () => {
+        resume(offline);
+        offline = false;
+      });
     }
     controller.setEnabled(this.settings.autoSyncEnabled !== false);
   }
@@ -19754,7 +19888,9 @@ class WechatObsidianInboxPlugin extends Plugin {
 
   async persistCloudFallbackJobs(value) {
     this.ensureSerializedSaveData();
-    const cloudFallbackJobs = normalizeCloudFallbackJobs(value);
+    const cloudFallbackJobs = normalizeCloudFallbackJobs(value, {
+      previous: this.settings?.cloudFallbackJobs,
+    });
     this.settings = { ...(this.settings || {}), cloudFallbackJobs };
     if (typeof this.saveData === 'function') await this.saveData(this.settings);
     return cloudFallbackJobs;
@@ -19827,6 +19963,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     const sameRequest = (item) => item.bindingFingerprint === submission.bindingFingerprint
       && item.clientId === submission.clientId
       && item.recordId === submission.recordId
+      && (!item.recordSourceFingerprint || item.recordRetryCount === submission.recordRetryCount)
       && item.clientRequestId === submission.clientRequestId
       && item.sourceFingerprint === submission.sourceFingerprint;
     return await this.persistCloudFallbackSubmissions([
@@ -19856,7 +19993,8 @@ class WechatObsidianInboxPlugin extends Plugin {
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(this.settings && this.settings.clientId || '').trim();
     const recordId = String(options.recordId || '').trim();
-    const recordRetryCount = normalizeCloudFallbackRecordRetryCount(options.retryCount);
+    const snapshot = this.currentProcessingContext?.recordId === recordId ? this.currentProcessingContext.recordSnapshot : null;
+    const recordRetryCount = normalizeCloudFallbackRecordRetryCount(options.retryCount ?? snapshot?.retryCount);
     const sourceType = normalizeCloudFallbackSourceType(options.sourceType);
     const sourceFingerprint = String(options.sourceFingerprint || '').trim();
     return normalizeCloudFallbackSubmissions(this.settings && this.settings.cloudFallbackSubmissions)
@@ -19865,7 +20003,10 @@ class WechatObsidianInboxPlugin extends Plugin {
         && item.recordId === recordId
         && (sourceType ? item.sourceType === sourceType : true)
         && (sourceFingerprint ? item.sourceFingerprint === sourceFingerprint : true)
-        && (isCloudFallbackUrlSourceType(item.sourceType) || item.recordRetryCount === recordRetryCount));
+        && (!item.recordSourceFingerprint || (item.endpointHash === fallbackOutbox.endpoint(this.settings.apiBase)
+          && (!snapshot || item.recordSourceFingerprint === cloudFallbackRecordSourceFingerprint(snapshot))))
+        && (item.recordRetryCount === recordRetryCount
+          || (!item.recordSourceFingerprint && !snapshot?.type && isCloudFallbackUrlSourceType(item.sourceType))));
   }
 
   async upsertCloudFallbackJob(value) {
@@ -20009,6 +20150,114 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
   }
 
+  pendingFallbackIntents(binding) {
+    const scope = getSyncLifecycleBindingFingerprint(binding?.token);
+    const client = this.settings.clientId;
+    return normalizeCloudFallbackSubmissions(this.settings.cloudFallbackSubmissions)
+      .filter(item => item.recordSourceFingerprint && item.bindingFingerprint === scope && item.clientId === client);
+  }
+
+  async finishFallbackIntent(item, binding, job, code = '') {
+    const marker = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts)
+      .find(x => x.bindingFingerprint === item.bindingFingerprint && x.recordId === item.recordId
+        && x.attemptId === item.sourceAttemptId && x.stage !== 'committed');
+    if (marker && marker.stage !== 'cloud-fallback') {
+      if (job || code) {
+        await this.upsertPendingSyncLifecycleAttempt(binding, {
+          recordId: item.recordId, attemptId: item.sourceAttemptId,
+          stage: job ? 'cloud-fallback' : 'failed', code: job ? 'CLOUD_FALLBACK_' + job.jobId : code,
+        });
+      } else {
+        await this.clearPendingSyncLifecycleAttempt(binding, item.recordId);
+      }
+    }
+    await this.clearCloudFallbackSubmission(item);
+  }
+
+  async flushFallbackIntents(binding, records, jobs) {
+    const pending = this.pendingFallbackIntents(binding);
+    const held = new Set();
+    if (!pending.length) return held;
+    const known = [...(jobs || []), ...normalizeCloudFallbackJobs(this.settings.cloudFallbackJobs)];
+    let budget = 3;
+    for (const item of pending.sort((a, b) => a.notBefore - b.notBefore)) {
+      const { recordId, sourceType, recordRetryCount } = item;
+      const record = records.find(row => getRecordId(row) === recordId);
+      const key = this.getAutoSyncRecordKey(binding, recordId);
+      const stopped = () => this.autoSyncDisposed || this.settings.cloudFallbackEnabled !== true
+        || binding.enabled === false || binding.status === 'unbound'
+        || !this.getActiveBindings().some(x => x.token === binding.token)
+        || this.settings.clientId !== item.clientId || fallbackOutbox.endpoint(this.settings.apiBase) !== item.endpointHash
+        || (this.backgroundSyncActive && this.settings.autoSyncEnabled === false)
+        || this.getPendingStoppedTranscriptionDeletes().has(recordId)
+        || this.settings.autoSyncStoppedRecords?.includes(key)
+        || this.settings.locallyQuarantinedRecordIds?.includes(recordId);
+      try {
+        const job = known.find(x => fallbackOutbox.sameJob(x, item));
+        if (job && (!record || getCloudFallbackRecordRetryCount(record) === recordRetryCount)) {
+          await this.finishFallbackIntent(item, binding, job);
+          held.add(recordId);
+          continue;
+        }
+        if (record && (getCloudFallbackRecordRetryCount(record) !== recordRetryCount
+          || cloudFallbackRecordSourceFingerprint(record) !== item.recordSourceFingerprint
+          || (item.sourceAttemptId && record.syncAttemptId && item.sourceAttemptId !== record.syncAttemptId)
+          || !['pending', 'processing'].includes(record.status || 'pending'))) {
+          await this.finishFallbackIntent(item, binding);
+          continue;
+        }
+        if ((record && this.settings.cloudFallbackEnabled !== true) || this.findCompletedSyncReceipt(binding, recordId) || this.settings.autoSyncStoppedRecords?.includes(key)
+          || this.getPendingStoppedTranscriptionDeletes().has(recordId)) {
+          await this.finishFallbackIntent(item, binding);
+          continue;
+        }
+        held.add(recordId);
+        if (stopped() || item.notBefore > Date.now() || budget <= 0) continue;
+        const isUrl = isCloudFallbackUrlSourceType(sourceType);
+        const meta = record?.metadata || {};
+        const candidates = isUrl ? [item.sourceUrl, meta.url, meta.originalUrl, record?.content]
+          : [item.fileID, record?.fileID, meta.fileID, meta.audioFileID];
+        const source = candidates.find(value => value && this.buildCloudFallbackSourceFingerprint({
+          sourceType, recordId, sourceUrl: value,
+        }) === item.sourceFingerprint);
+        if (!source) {
+          // A signed URL is never saved. While leased wait for the inbox row.
+          // A visible different source must go through the local gates anew.
+          if (record) {
+            await this.finishFallbackIntent(item, binding);
+            held.delete(recordId);
+          }
+          continue;
+        }
+        this.assertNewFallbackAllowed(binding, recordId);
+        budget--;
+        const gate = await this.evaluateCloudFallbackUserGate({
+          binding, requireTranscriptionComponent: item.requiresASR,
+          requireDouyinLogin: sourceType === 'douyin_url', requireDouyinResolver: sourceType === 'douyin_url',
+        });
+        if (stopped()) continue;
+        if (!gate.allowed) {
+          await this.rememberCloudFallbackSubmission({ ...item, ...fallbackOutbox.defer(item, 'GATE') });
+          continue;
+        }
+        await this.submitCloudFallbackJob({
+          binding, recordId, retryCount: recordRetryCount, sourceType, clientRequestId: item.clientRequestId,
+          ...(isUrl ? { sourceUrl: source } : { fileID: source }), recovery: item,
+        });
+      } catch (error) {
+        // A definitive rejection retires only this attempt. Never report a
+        // failure on behalf of a replacement, deletion or previous delivery.
+        if (['CLOUD_FALLBACK_QUEUED', 'FALLBACK_INTENT_STORAGE_FAILED'].includes(error?.code)
+          || isAbortError(error) || isCloudFallbackSubmissionUncertain(error)) continue;
+        const stale = ['RECORD_NOT_FOUND', 'RECORD_NOT_PENDING', 'RECORD_GENERATION_CONFLICT', 'SOURCE_ATTEMPT_CONFLICT',
+          'RECORD_SOURCE_CONFLICT', 'SOURCE_FINGERPRINT_CONFLICT'].includes(error?.code);
+        const decision = sanitizeFallbackDecision({ status: 'not_submitted', code: error?.code });
+        await this.finishFallbackIntent(item, binding, null, stale ? '' : decision.code).catch(() => {});
+      }
+    }
+    return held;
+  }
+
   async submitCloudFallbackJob(options = {}) {
     if (this.settings.cloudFallbackEnabled !== true) {
       const error = new Error('云端兜底尚未启用');
@@ -20087,13 +20336,22 @@ class WechatObsidianInboxPlugin extends Plugin {
       recordId,
     });
     const processingContext = this.currentProcessingContext?.recordId === recordId ? this.currentProcessingContext : null;
+    if (processingContext?.submissionRejected) throw processingContext.submissionRejected;
+    if (processingContext) processingContext.fallbackAttempted = true;
     const retryCount = options.retryCount === undefined && processingContext?.recordSnapshot
       ? getCloudFallbackRecordRetryCount(processingContext.recordSnapshot)
       : Math.max(0, Math.floor(Number(options.retryCount) || 0));
     const pendingSubmission = recordId
       ? this.findCloudFallbackSubmission({ binding, recordId, retryCount, sourceType, sourceFingerprint })
       : null;
-    if (!pendingSubmission) this.assertNewFallbackAllowed(binding, recordId);
+    const recovery = options.recovery;
+    if (recovery && (!pendingSubmission || recovery.clientRequestId !== pendingSubmission.clientRequestId
+      || recovery.recordSourceFingerprint !== pendingSubmission.recordSourceFingerprint
+      || recovery.sourceAttemptId !== pendingSubmission.sourceAttemptId)) throw createAbortError();
+    if (!pendingSubmission || pendingSubmission.recordSourceFingerprint) this.assertNewFallbackAllowed(binding, recordId);
+    if (pendingSubmission?.recordSourceFingerprint && !recovery) {
+      throw Object.assign(new Error('提交待确认，将在同步时自动核对。'), { code: 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN' });
+    }
     const scopedJobs = normalizeCloudFallbackJobs(this.settings && this.settings.cloudFallbackJobs)
       .filter((item) => item.bindingFingerprint === bindingFingerprint
         && item.clientId === clientId
@@ -20103,7 +20361,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         && isCloudFallbackJobForRecord(item, { retryCount }));
     const hasCancelledJob = scopedJobs.some((item) => item.status === 'cancelled');
     const explicitClientRequestId = String(options.clientRequestId || options.idempotencyKey || '').trim();
-    if (hasCancelledJob && !explicitClientRequestId && options.retry !== true && retryCount <= 0) {
+    if (hasCancelledJob && (recovery || (!explicitClientRequestId && options.retry !== true && retryCount <= 0))) {
       const error = new Error('该云端兜底任务已取消，请明确发起新的重试');
       error.code = 'CLOUD_FALLBACK_RETRY_REQUIRED';
       throw error;
@@ -20116,6 +20374,8 @@ class WechatObsidianInboxPlugin extends Plugin {
         ? { sourceAttemptId: String(processingContext.attemptId) }
         : {}),
       ...(processingContext?.recordSnapshot ? { recordSourceFingerprint: cloudFallbackRecordSourceFingerprint(processingContext.recordSnapshot) } : {}),
+      ...(recovery ? { recordSourceFingerprint: recovery.recordSourceFingerprint,
+        ...(recovery.sourceAttemptId ? { sourceAttemptId: recovery.sourceAttemptId } : {}) } : {}),
       clientRequestId: explicitClientRequestId || pendingSubmission && pendingSubmission.clientRequestId || this.buildCloudFallbackClientRequestId({
         ...options,
         sourceType,
@@ -20156,31 +20416,74 @@ class WechatObsidianInboxPlugin extends Plugin {
       sourceFingerprint,
       clientRequestId: requestBody.clientRequestId,
       recordRetryCount: retryCount,
+      ...(requestBody.recordSourceFingerprint ? {
+        recordSourceFingerprint: requestBody.recordSourceFingerprint,
+        sourceAttemptId: requestBody.sourceAttemptId,
+        endpointHash: fallbackOutbox.endpoint(this.settings.apiBase),
+        requiresASR: recovery ? recovery.requiresASR : !sourceType.endsWith('_article') && options.requireTranscriptionComponent !== false,
+        ...fallbackOutbox.defer(pendingSubmission),
+      } : {}),
       createdAt: pendingSubmission && pendingSubmission.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     }) : null;
-    if (submission) await this.rememberCloudFallbackSubmission(submission);
-    let payload;
-    try {
-      payload = await this.requestFallbackCreation('/transcriptions/fallback/jobs', requestBody, binding);
-    } catch (error) {
-      if (submission && isCloudFallbackSubmissionUncertain(error)) {
-        error.code = 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN';
-        error.message = '云端兜底提交结果待确认，插件会继续查询，请勿重复上传。';
-        throw error;
+    if (recordId && !submission) throw Object.assign(new Error('待提交记录无效'), { code: 'CLOUD_FALLBACK_SOURCE_INVALID' });
+    if (submission) {
+      const previous = this.settings.cloudFallbackSubmissions;
+      try {
+        await this.rememberCloudFallbackSubmission(submission);
+      } catch (storageError) {
+        // The first write was not durable. Do not imply that a retry is scheduled.
+        if (this.settings.cloudFallbackSubmissions?.some(x => x.clientRequestId === submission.clientRequestId)) {
+          this.settings.cloudFallbackSubmissions = this.settings.cloudFallbackSubmissions
+            .filter(x => x.clientRequestId !== submission.clientRequestId || x.bindingFingerprint !== bindingFingerprint)
+            .concat((previous || []).filter(x => x.clientRequestId === submission.clientRequestId && x.bindingFingerprint === bindingFingerprint));
+        }
+        throw Object.assign(storageError,
+          { code: 'FALLBACK_INTENT_STORAGE_FAILED', retryable: false });
       }
-      if (submission && !isCloudFallbackSubmissionUncertain(error)) {
-        await this.clearCloudFallbackSubmission({
-          bindingFingerprint,
-          clientId,
-          recordId,
-          recordRetryCount: retryCount,
-          clientRequestId: requestBody.clientRequestId,
-        });
-      }
-      throw error;
     }
-    const data = payload && payload.data ? payload.data : payload;
+    let data;
+    let timer;
+    try {
+      if (this.autoSyncDisposed || (options.signal?.aborted && !fallbackOutbox.watchdog(options.signal))
+        || this.getPendingStoppedTranscriptionDeletes().has(recordId)
+        || (submission?.recordSourceFingerprint && (this.settings.clientId !== clientId
+          || this.settings.cloudFallbackEnabled !== true || fallbackOutbox.endpoint(this.settings.apiBase) !== submission.endpointHash
+          || this.settings.autoSyncStoppedRecords?.includes(this.getAutoSyncRecordKey(binding, recordId))))) throw createAbortError();
+      const payload = await Promise.race([
+        this.requestFallbackCreation('/transcriptions/fallback/jobs', requestBody, binding, { timeoutMs: 30000 }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error('提交超时'), { code: 'ETIMEDOUT' })), 30000);
+        }),
+      ]);
+      data = payload && payload.data ? payload.data : payload;
+      if (!normalizeCloudFallbackJob({ ...data, sourceType, recordId })
+        || (submission?.recordSourceFingerprint && normalizeCloudFallbackStatus(data.status) !== data.status)
+        || (data.recordId && data.recordId !== recordId)
+        || (data.recordRetryCount != null && Number(data.recordRetryCount) !== retryCount)
+        || (data.recordSourceFingerprint && requestBody.recordSourceFingerprint
+          && data.recordSourceFingerprint !== requestBody.recordSourceFingerprint)) {
+        throw Object.assign(new Error('未收到匹配的任务回执'), { code: 'INVALID_FALLBACK_RESPONSE' });
+      }
+    } catch (error) {
+      const stopped = !this.autoSyncDisposed && ((options.signal?.aborted && !fallbackOutbox.watchdog(options.signal))
+        || this.getPendingStoppedTranscriptionDeletes().has(recordId) || this.settings.cloudFallbackEnabled !== true
+        || this.settings.autoSyncStoppedRecords?.includes(this.getAutoSyncRecordKey(binding, recordId)));
+      if (submission && !stopped && (isCloudFallbackSubmissionUncertain(error)
+        || (isAbortError(error) && !Number(error?.statusCode || error?.status)))) {
+        const lastCode = fallbackOutbox.reason(error);
+        if (submission.recordSourceFingerprint) {
+          await this.rememberCloudFallbackSubmission({ ...submission, lastCode }).catch(() => {});
+        }
+        throw Object.assign(new Error('云端兜底提交结果待确认，将自动核对，请勿重复上传。'),
+          { code: 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN', submissionReason: lastCode });
+      }
+      if (processingContext && !stopped) processingContext.submissionRejected = error;
+      if (submission && !recovery) await this.clearCloudFallbackSubmission(submission);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
     const job = normalizeCloudFallbackJob({
       ...data,
       recordId: data && data.recordId || requestBody.recordId,
@@ -20199,13 +20502,8 @@ class WechatObsidianInboxPlugin extends Plugin {
     this.rememberCloudFallbackJobContext(job, { recordId, binding });
     try {
       await this.upsertCloudFallbackJob(job);
-      await this.clearCloudFallbackSubmission({
-        bindingFingerprint,
-        clientId,
-        recordId,
-        recordRetryCount: retryCount,
-        clientRequestId: requestBody.clientRequestId,
-      });
+      if (submission?.recordSourceFingerprint) await this.finishFallbackIntent(submission, binding, job);
+      else if (submission) await this.clearCloudFallbackSubmission(submission);
     } catch (error) {
       // The server already accepted this operation. A settings failure must
       // never cause the caller to upload/submit another media candidate.
@@ -20218,7 +20516,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (this.autoSyncController && typeof this.autoSyncController.wake === 'function') {
       this.autoSyncController.wake();
     }
-    if (options.signal && options.signal.aborted) {
+    if (options.signal && options.signal.aborted && !fallbackOutbox.watchdog(options.signal) && !this.autoSyncDisposed) {
       try {
         await this.cancelCloudFallbackJob(job.jobId, binding);
       } catch (cancelError) {
@@ -20233,6 +20531,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
       throw createAbortError();
     }
+    if (processingContext) processingContext.acceptedFallback = job;
     // Even an immediately reusable result must pass the same scoped claim,
     // write, receipt and ACK path as a result completed on a later poll.
     if (job.status === 'succeeded') {
@@ -20340,7 +20639,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     return { acknowledged };
   }
 
-  async discoverCloudFallbackJobs(binding, { force = false, signature = '' } = {}) {
+  async discoverCloudFallbackJobs(binding, { force = false, signature = '', cadence = null } = {}) {
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(this.settings?.clientId || '').trim();
     if (!bindingFingerprint || !clientId) return { jobs: [], invalidatedJobIds: [] };
@@ -20350,7 +20649,25 @@ class WechatObsidianInboxPlugin extends Plugin {
     let fullScan = !cursor;
     this.cloudCostPollGate ||= createCloudCostPollGate();
     const pollKey = `recovery:${this.settings?.apiBase || ''}:${key}`;
-    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: force || this.backgroundSyncActive !== true })) {
+    // A suspended renderer may miss online/focus. Normal idle polls are at
+    // most ten minutes apart. Recheck once after a longer gap, per scope.
+    this.fallbackVisits ||= new Map();
+    const visit = Date.now();
+    // Keep a trailing wake if another reconnect falls inside the cooldown.
+    if (this.fallbackResumePending && (this.fallbackResumeAt == null || visit < this.fallbackResumeAt
+      || visit - this.fallbackResumeAt >= 10 * 60 * 1000)) {
+      this.fallbackResumeAt = visit;
+      this.fallbackResumePending = false;
+    }
+    const previous = this.fallbackVisits.get(pollKey);
+    if (this.fallbackVisits.size >= 1000 && previous == null) this.fallbackVisits.clear();
+    this.fallbackVisits.set(pollKey, visit);
+    const resumed = previous != null && visit - previous >= 15 * 60 * 1000;
+    signature = JSON.stringify([signature, this.fallbackResumeAt ?? null]);
+    if (cadence?.defer(this.fallbackResumeAt, resumed || !!cursor)) {
+      return { jobs: [], invalidatedJobIds: [], statusSnapshots: new Map(), waitingDeferred: true };
+    }
+    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: resumed || force || this.backgroundSyncActive !== true })) {
       return { jobs: [], invalidatedJobIds: [], statusSnapshots: new Map(), deferred: true };
     }
     const jobs = [], invalidatedJobIds = [], statusSnapshots = new Map();
@@ -20387,7 +20704,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     // The initial check also recovers jobs lost across a crash/restart. Once a
     // complete response contains only finished failures (or nothing), reconcile
     // again on the first normal sync after Shanghai midnight. Active/uncertain
-    // work, manual sync, incomplete pages and errors must remain immediate.
+    // work never uses daily quiet. Only a fully verified waiting set may pace itself.
     this.cloudCostPollGate.settle(pollKey, {
       signature,
       cadence: 'daily',
@@ -20432,8 +20749,43 @@ class WechatObsidianInboxPlugin extends Plugin {
         }
       }
     }
+    // Narrow, memory-only gate. An ambiguous owner, a delivery-ready job,
+    // an active hand-off or a due submission always keeps the original path.
+    // A newly advertised job/generation must invalidate a quiet day even if
+    // nothing except an old terminal failure remains in the local cache.
+    const hints = records.filter(r => r?.metadata?.cloudFallbackJobId)
+      .map(r => [getRecordId(r), r.retryCount, r.syncAttemptId, r.metadata.cloudFallbackJobId,
+        r.metadata.cloudFallbackDeliveryKey, r.metadata.cloudFallbackStatus]);
+    const signature = hints.length ? crypto.createHash('sha256').update(JSON.stringify(hints)).digest('hex') : '';
+    let cadence = null;
+    if (this.fallbackQueryCadence) {
+      const scoped = allJobs.filter(j => j.bindingFingerprint === scope && j.clientId === client && j.status !== 'acknowledged');
+      const waiting = scoped.filter(j => !isQuiescentCloudFailure(j));
+      const ids = new Set(records.map(getRecordId));
+      const intents = Array.isArray(pending) ? pending.map(normalizeCloudFallbackSubmission) : [];
+      const mine = intents.filter(i => i && i.bindingFingerprint === scope && i.clientId === client);
+      const now = Date.now();
+      const visible = waiting.some(j => ids.has(j.recordId));
+      const dueAt = mine.reduce((next, i) => i.recordSourceFingerprint && (i.sourceUrl || i.fileID || ids.has(i.recordId))
+        ? Math.min(next, i.notBefore || 0) : next, Infinity);
+      const eligible = !!(scope && client && base && forceRecovery && (!pending || Array.isArray(pending)) && (waiting.length || mine.length))
+        && intents.every((i,n) => i && (mine.includes(i) || checkedSubmissions?.get(pending[n]) === base))
+        && waiting.every(j => /^[a-f0-9]{64}$/.test(j.deliveryKey || '') && ['queued','acquiring','transcribing','submitting'].includes(j.status)
+          && !(Date.parse(j.syncLeaseUntil) > now))
+        && !(this.settings.cloudFallbackPendingAcks || []).some(a => a.bindingFingerprint === scope && a.clientId === client);
+      const digest = eligible ? crypto.createHash('sha256').update(JSON.stringify([
+        records.map(r => [getRecordId(r), r.retryCount, r.syncAttemptId, cloudFallbackRecordSourceFingerprint(r), r.metadata?.cloudFallbackJobId,
+          r.metadata?.cloudFallbackStatus, r.metadata?.cloudFallbackDeliveryKey]),
+        scoped.map(j => [j.jobId, j.deliveryKey, j.recordRetryCount, j.status, j.updatedAt, j.attemptId]),
+        mine.map(i => [i.clientRequestId, i.recordId, i.recordRetryCount, i.recordSourceFingerprint,
+          i.sourceFingerprint, i.sourceAttemptId, i.endpointHash, i.attempts, i.notBefore]),
+      ])).digest('hex') : '';
+      cadence = this.fallbackQueryCadence.plan(JSON.stringify([base, scope, client]), {
+        automatic: this.backgroundSyncActive === true, digest, visible, dueAt, eligible, waiting: waiting.length || mine.length,
+      });
+    }
     const discovery = typeof this.discoverCloudFallbackJobs === 'function'
-      ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
+      ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery, signature, cadence }) : {};
     if (discovery.fullScan && checkedSubmissions && this.settings?.apiBase === base) {
       for (const item of own) checkedSubmissions.set(item, base);
     }
@@ -20444,6 +20796,17 @@ class WechatObsidianInboxPlugin extends Plugin {
       && job.bindingFingerprint === scope && job.clientId === client).map(job => job.recordId);
     const discovered = recovered.filter(job => !isDailyLimitReceipt(job));
     const invalidated = new Set(discovery.invalidatedJobIds || []);
+    // The active-only endpoint omits expired rows without an invalidation ID.
+    // Retire only scoped terminal results with a server expiry AND a complete
+    // negative scan. Never trust local time alone or infer expiry from age.
+    if (discovery.fullScan && scope && client) {
+      const live = new Set(recovered.map(job => job.jobId));
+      for (const job of allJobs) {
+        if (job.bindingFingerprint === scope && job.clientId === client && job.deliveryKey
+          && ['succeeded', 'no_speech'].includes(job.status) && Date.parse(job.expiresAt) <= Date.now()
+          && !live.has(job.jobId)) invalidated.add(job.jobId);
+      }
+    }
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const discoveryClient = String(this.settings?.clientId || '').trim();
     allJobs = allJobs.filter(job => !(job.bindingFingerprint === discoveryBinding && job.clientId === discoveryClient && invalidated.has(job.jobId)));
@@ -20454,7 +20817,10 @@ class WechatObsidianInboxPlugin extends Plugin {
           syncAttemptId: cached.syncAttemptId, syncLeaseUntil: cached.syncLeaseUntil });
       });
       const foundIds = new Set(discovered.map(job => [job.bindingFingerprint, job.clientId, job.jobId].join(':')));
-      allJobs = normalizeCloudFallbackJobs([...discovered, ...allJobs.filter(job => !foundIds.has([job.bindingFingerprint, job.clientId, job.jobId].join(':')))]);
+      allJobs = normalizeCloudFallbackJobs([
+        ...discovered,
+        ...allJobs.filter(job => !foundIds.has([job.bindingFingerprint, job.clientId, job.jobId].join(':'))),
+      ], { forDelivery: true });
     }
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(this.settings && this.settings.clientId || '').trim();
@@ -20473,6 +20839,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         return !currentRecord || isCloudFallbackJobForRecord(job, currentRecord);
       })());
     if (!currentJobs.length) {
+      cadence?.finish(discovery.fullScan && !invalidated.size && !recovered.length);
       await this.rememberDailyLimits(binding, deniedIds);
       if (invalidated.size) await this.persistCloudFallbackJobs(allJobs);
       return { records, jobs: [] };
@@ -20480,7 +20847,14 @@ class WechatObsidianInboxPlugin extends Plugin {
     let refreshedJobs = [];
     let reusedStatusReads = 0;
     let changed = discovered.length > 0 || invalidated.size > 0;
+    let healthy = discovery.fullScan && !invalidated.size;
     for (const current of currentJobs) {
+      if (discovery.waitingDeferred === true) {
+        // Only pass through the pending marker, never a fresh success or
+        // permission to reuse an earlier HTTP response.
+        refreshedJobs.push(current);
+        continue;
+      }
       if (canReuseCloudFallbackStatusSnapshot(current, discovery.statusSnapshots?.get(current.jobId))) {
         refreshedJobs.push(current);
         reusedStatusReads += 1;
@@ -20513,11 +20887,13 @@ class WechatObsidianInboxPlugin extends Plugin {
           sourceFingerprint: current.sourceFingerprint,
           syncAttemptId: current.syncAttemptId,
           syncLeaseUntil: current.syncLeaseUntil,
+          expiresAt: data?.expiresAt || current.expiresAt,
           recordSnapshot: current.recordSnapshot,
           recordRetryCount: current.recordRetryCount,
           deliveryKey: data?.deliveryKey || current.deliveryKey,
           recordSourceFingerprint: data?.recordSourceFingerprint || current.recordSourceFingerprint,
         });
+        if (!refreshed || payload?.success === false || !data?.status) healthy = false;
         if (refreshed) {
           refreshedJobs.push(refreshed);
           changed = changed || JSON.stringify(refreshed) !== JSON.stringify(current);
@@ -20525,11 +20901,15 @@ class WechatObsidianInboxPlugin extends Plugin {
           refreshedJobs.push(current);
         }
       } catch (error) {
+        healthy = false;
         // A transient backend outage must retain the local job and must not
         // invalidate the binding or silently drop a user's pending result.
         refreshedJobs.push(current);
       }
     }
+    cadence?.finish(healthy && refreshedJobs.every(j => isQuiescentCloudFailure(j)
+      || (['queued','acquiring','transcribing','submitting'].includes(j.status)
+        && discovered.some(d => d.jobId === j.jobId && d.status === j.status && sameCloudFallbackDelivery(d, j)))));
     const refused = refreshedJobs.filter(isDailyLimitReceipt);
     await this.rememberDailyLimits(binding, [...deniedIds, ...refused.map(job => job.recordId)]);
     if (refused.length) refreshedJobs = refreshedJobs.filter(job => !isDailyLimitReceipt(job));
@@ -20861,6 +21241,7 @@ class WechatObsidianInboxPlugin extends Plugin {
 
   showSyncProgress(progress = {}) {
     if (this.autoSyncDisposed) return;
+    if (progress.signal?.aborted && deliveryWriteSignals.has(progress.signal)) return;
     const progressWatch = this.activeRecordProgressWatch;
     if (progressWatch && typeof progressWatch.touch === 'function') progressWatch.touch();
     if (this.backgroundSyncActive && ['fetching', 'empty'].includes(progress.stage)) return;
@@ -22494,6 +22875,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     try {
       const job = await this.submitCloudFallbackJob({
         sourceType: 'xiaohongshu_url',
+        requireTranscriptionComponent,
         sourceUrl: url,
         recordId: getRecordId(record),
         retryCount: record && record.retryCount,
@@ -22514,7 +22896,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) throw createAbortError();
       if (error && ['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error.code)) throw error;
-      return dailyLimitGate(error) || { gateCode: 'CLOUD_FALLBACK_SUBMIT_FAILED', gateMessage: '云端兜底暂未接收任务，请保持插件联网，稍后重试。' };
+      return submissionGate(error);
     }
   }
 
@@ -22560,7 +22942,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       );
     } catch (error) {
       if (error && ['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error.code)) throw error;
-      return dailyLimitGate(error) || { gateCode: 'CLOUD_FALLBACK_SUBMIT_FAILED', gateMessage: '云端兜底暂未接收任务，请保持插件联网，稍后重试。' };
+      return submissionGate(error);
     }
   }
 
@@ -22595,7 +22977,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       throw createCloudFallbackPendingError(job, localError, `云端已接收任务，正在由运营节点提取${label}正文`);
     } catch (error) {
       if (error && ['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error.code)) throw error;
-      return dailyLimitGate(error) || { gateCode: 'CLOUD_FALLBACK_SUBMIT_FAILED', gateMessage: '云端兜底暂未接收任务，请保持插件联网，稍后重试。' };
+      return submissionGate(error);
     }
   }
 
@@ -25106,6 +25488,9 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (this.settings.cloudFallbackEnabled !== true) return null;
     const pending = this.findCloudFallbackSubmission(options);
     if (!pending) return null;
+    if (pending.recordSourceFingerprint) {
+      throw Object.assign(new Error('提交待确认，将在同步时自动核对。'), { code: 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN' });
+    }
     throwIfAborted(options.signal || null);
     let job;
     try {
@@ -25168,6 +25553,9 @@ class WechatObsidianInboxPlugin extends Plugin {
           },
         } : {}),
       };
+      if (this.currentProcessingContext?.recordId === options.recordId && options.recordId) {
+        this.currentProcessingContext.localAsrAttempted = true;
+      }
       const resumedSubmission = await this.resumePendingCloudFallbackSubmission(options);
       if (resumedSubmission) return resumedSubmission;
       try {
@@ -25185,6 +25573,13 @@ class WechatObsidianInboxPlugin extends Plugin {
             : {}),
         };
       } catch (error) {
+        // A watchdog stops the local operation. A user stop, unload or
+        // deletion must never turn into permission to start a cloud job.
+        if (fallbackOutbox.watchdog(options.signal) && !this.autoSyncDisposed && !fallbackOutbox.excluded(error) && !isSetupRequired(error)
+          && !this.getPendingStoppedTranscriptionDeletes().has(options.recordId)) {
+          options = { ...options, signal: null };
+          if (isAbortError(error)) error = Object.assign(new Error('本地转写超时'), { code: 'RECORD_PROCESSING_TIMEOUT' });
+        }
         if ((isAbortError(error) && !isRetryableTranscriptionError(error)) || options.signal?.aborted) throw createAbortError();
         const xiaohongshuSourceUrl = String(options.sourceUrl || '').trim();
         const isXiaohongshuFailure = isXiaohongshuUrl(xiaohongshuSourceUrl)
@@ -25218,8 +25613,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           && !(error && (error.linkExpired === true
             || error.code === 'XIAOHONGSHU_LINK_UNAVAILABLE'
             || error.code === 'XIAOHONGSHU_REDNOTE_REDIRECT'))
-          && error && error.transcriptionSetupRequired !== true
-          && error.channelsTerminal !== true
+          && error && !fallbackOutbox.excluded(error)
           && !isSetupRequired(error)
           && error.code !== 'TRANSCRIPTION_NO_SPEECH'
           && !(isAbortError(error) || options.signal?.aborted)) {
@@ -25275,13 +25669,17 @@ class WechatObsidianInboxPlugin extends Plugin {
           throw error;
         }
 
-        if (isRetryableTranscriptionError(error)) throw error;
+        const controlledFileId = String(options.fileID || options.audioFileID || '').trim();
+        const controlled = !sourceUrl && this.settings.cloudFallbackEnabled === true && options.binding?.token
+          && options.recordId && isControlledCloudFallbackFileId(controlledFileId)
+          && !isSetupRequired(error) && !isAbortError(error) && !fallbackOutbox.excluded(error);
+        if (isRetryableTranscriptionError(error) && !controlled) throw error;
 
         // A downloaded Douyin candidate is retained only for this failed local
         // attempt. Upload failure deliberately falls through to the original
         // URL submission below, so the backend can resolve fresh media itself.
         if (preserveLocalMedia && retainedInputPath && this.settings.cloudFallbackEnabled === true
-          && !sourceUrl) {
+          && !sourceUrl && !fallbackOutbox.excluded(error)) {
           let uploadedArtifactReady = false;
           try {
             const uploaded = await this.uploadLocalMediaForCloudFallback(retainedInputPath, {
@@ -25300,22 +25698,6 @@ class WechatObsidianInboxPlugin extends Plugin {
               fileID: uploaded.fileID,
               recordId: options.recordId,
               retryCount,
-            });
-            await this.rememberCloudFallbackSubmission({
-              sourceType: 'uploaded_file',
-              fileID: uploaded.fileID,
-              recordId: options.recordId,
-              bindingFingerprint: getSyncLifecycleBindingFingerprint((options.binding || {}).token),
-              clientId,
-              sourceFingerprint: this.buildCloudFallbackSourceFingerprint({
-                sourceType: 'uploaded_file',
-                fileID: uploaded.fileID,
-                recordId: options.recordId,
-              }),
-              clientRequestId,
-              recordRetryCount: retryCount,
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
             });
             const job = await this.submitCloudFallbackJob({
               sourceType: 'uploaded_file',
@@ -25354,10 +25736,9 @@ class WechatObsidianInboxPlugin extends Plugin {
           }
         }
 
-        const controlledFileId = String(options.fileID || options.audioFileID || '').trim();
-        if (this.settings.cloudFallbackEnabled === true
-          && controlledFileId
-          && isControlledCloudFallbackFileId(controlledFileId)) {
+        if (controlled) {
+          const gate = await this.evaluateCloudFallbackUserGate({ binding: options.binding });
+          if (!gate.allowed) throw attachFallbackDecision(error, { gateCode: gate.code, gateMessage: gate.message });
           const job = await this.submitCloudFallbackJob({
             sourceType: 'uploaded_file',
             fileID: controlledFileId,
@@ -27074,7 +27455,8 @@ class WechatObsidianInboxPlugin extends Plugin {
           cloudTranscriptionProvider: metadata.transcriptionProvider || metadata.transcriptionSource || 'cloud-pretranscription',
         };
       } catch (error) {
-        if (isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
+        if (['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error?.code)
+          || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
         const message = error.message || String(error);
         nextMetadata = {
           ...nextMetadata,
@@ -27125,7 +27507,8 @@ class WechatObsidianInboxPlugin extends Plugin {
           cloudTranscriptionRemainingSeconds: result.cloudRemainingSeconds || 0,
         };
       } catch (error) {
-        if (isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
+        if (['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error?.code)
+          || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
         const message = error.message || String(error);
         nextMetadata = {
           ...nextMetadata,
@@ -27278,8 +27661,8 @@ class WechatObsidianInboxPlugin extends Plugin {
           nextMetadata.aiMetadataSource = nextMetadata.aiMetadataSource || transcriptProperties.aiMetadataSource;
           nextMetadata.contentCategory = nextMetadata.contentCategory || (['mp4', 'mov', 'm4v'].includes(fileExt) ? '视频' : '音频');
         } catch (error) {
-          if (error && error.code === 'CLOUD_FALLBACK_QUEUED') throw error;
-          if (isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
+          if (['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error?.code)
+          || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
           nextMetadata.transcription = '';
           nextMetadata.transcriptionStatus = 'failed';
           nextMetadata.transcriptionError = error.message || String(error);
@@ -27295,7 +27678,8 @@ class WechatObsidianInboxPlugin extends Plugin {
         metadata: nextMetadata,
       };
     } catch (error) {
-      if (isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
+      if (['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error?.code)
+          || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
       return {
         ...record,
         metadata: {
@@ -27741,6 +28125,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       const attachmentPath = `${attachmentDayDir}/${safeTitle}-${recordShortId}.${extension}`;
       await this.ensureFolder(attachmentRootDir);
       await this.ensureFolder(attachmentDayDir);
+      if (deliveryWriteSignals.has(options.signal)) throwIfAborted(options.signal);
       await this.app.vault.adapter.writeBinary(normalizeVaultPath(attachmentPath), selectedBuffer);
       return {
         ...record,
@@ -27952,7 +28337,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           throw createCloudFallbackPendingError(job, noMediaError);
         } catch (cloudError) {
           if (cloudError && ['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(cloudError.code)) throw cloudError;
-          fallbackDecision = sanitizeFallbackDecision({ status: 'not_submitted', code: dailyLimitGate(cloudError)?.gateCode || 'CLOUD_FALLBACK_SUBMIT_FAILED' });
+          fallbackDecision = sanitizeFallbackDecision({ status: 'not_submitted', code: submissionGate(cloudError).gateCode, stage: submissionGate(cloudError).gateStage });
           // Keep the old failed-record behavior when the optional endpoint is
           // unavailable. The record remains retryable and no success is shown.
           noMediaError = [noMediaError, `云端兜底未提交：${cloudError && cloudError.message || cloudError}`]
@@ -28164,7 +28549,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         && fallbackSourceType
         && binding
         && !linkLevelFailure
-        && error.channelsTerminal !== true
+        && !fallbackOutbox.excluded(error)
         && !isAbortError(error)
         && (windowsPreflight || (error.transcriptionSetupRequired !== true && !isSetupRequired(error)))
         && error.code !== 'TRANSCRIPTION_NO_SPEECH')
@@ -28214,10 +28599,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         } catch (cloudError) {
           if (isAbortError(cloudError) || signal?.aborted) throw createAbortError();
           if (cloudError && ['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(cloudError.code)) throw cloudError;
-          finalError = attachFallbackDecision(error, dailyLimitGate(cloudError) || {
-            gateCode: 'CLOUD_FALLBACK_SUBMIT_FAILED',
-            gateMessage: `云端兜底未提交：${cloudError && cloudError.message || cloudError}`,
-          });
+          finalError = attachFallbackDecision(error, submissionGate(cloudError));
         }
       } else if (fallbackGate) {
         finalError = attachFallbackDecision(error, { gateCode: fallbackGate.code, gateMessage: fallbackGate.message });
@@ -29042,6 +29424,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         retryCount: record.retryCount, title, localError: localMessage, provider: this.settings.aiProvider || '', binding, signal });
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) throw createAbortError();
+      if (error?.code === 'CLOUD_FALLBACK_QUEUED') throw error;
       if (originalFailure?.mediaResolutionDiagnostic) {
         const trace = originalFailure.mediaResolutionDiagnostic;
         // Keep the existing fallback decision enum stable, and retain the exact
@@ -29055,7 +29438,8 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (originalFailure?.mediaResolutionDiagnostic) error.mediaResolutionDiagnostic = originalFailure.mediaResolutionDiagnostic;
         throw error;
       }
-      throw attachFallbackSubmissionFailure(originalFailure || error, error);
+      // X already retains the exact secondary code in the transport trace.
+      throw attachFallbackSubmissionFailure(originalFailure || error, error.code === 'INVALID_SOURCE' ? null : error);
     }
     if (['succeeded', 'no_speech'].includes(job.status) && job.content) {
       return this.buildCloudFallbackContentRecord(record, job, { url, platform: 'X' });
@@ -29106,7 +29490,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     const url = metadata.url || record.content;
     const signal = options.signal;
     if (['succeeded', 'no_speech'].includes(metadata.cloudFallbackStatus) && metadata.cloudFallbackJobId && metadata.markdown) return record;
-    const pendingX = this.findCloudFallbackSubmission({ sourceType: 'x_url', sourceUrl: url, recordId: getRecordId(record), binding });
+    const pendingX = this.findCloudFallbackSubmission({ sourceType: 'x_url', sourceUrl: url, recordId: getRecordId(record), retryCount: record.retryCount, binding });
     if (pendingX) return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title, localError: '恢复 X 视频兜底提交' });
     const request = (endpoint, config) => this.requestXArticleJson(endpoint, config);
     let post;
@@ -29203,6 +29587,11 @@ class WechatObsidianInboxPlugin extends Plugin {
               if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
             }
           } catch (error) {
+            if (fallbackOutbox.watchdog(signal) && post.hasVideo && binding?.token && this.settings.cloudFallbackEnabled === true
+              && !this.autoSyncDisposed && !this.getPendingStoppedTranscriptionDeletes().has(getRecordId(record))
+              && !isSetupRequired(error) && !fallbackOutbox.excluded(error)) {
+              await this.maybeSubmitXVideoCloudFallback(record, { url, binding, title, localError: '本地视频转写超时' });
+            }
             if (isAbortError(error) || signal?.aborted) throw error;
             failures.push(String(error && error.message || '视频转写未完成'));
             firstLocalFailure = firstLocalFailure || error;
@@ -29226,7 +29615,8 @@ class WechatObsidianInboxPlugin extends Plugin {
           videoUrls = [...videoUrls, ...newFallbackUrls].slice(0, 8);
           mediaUrls = videoUrls;
         } catch (error) {
-          if (isAbortError(error) || signal?.aborted) throw error;
+          if (['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(error?.code)
+            || isAbortError(error) || signal?.aborted) throw error;
           const code = String(error && error.code || '');
           if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
         }
@@ -29473,6 +29863,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       return xiaohongshuCommentResult ? { ...record, metadata: { ...metadata, xiaohongshuCommentResult } } : record;
     }
 
+    let sourceAcquisition = true;
     try {
       if (isWechatChannelsUrl(url)) {
         return await this.hydrateWechatChannelsTranscript(record, url, binding, title, { signal, rootDir, dateFolder, pictures: options.pictures });
@@ -29860,6 +30251,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           // 把 feishu-image:{token} 占位关联到 DOM 图片真实 src，让 saveWebpageImageAssets 能下载到本地
           cleanedRenderedMarkdown = replaceFeishuImageTokenPlaceholders(cleanedRenderedMarkdown, rendered.assets, url);
           const renderedImageStats = {};
+          sourceAcquisition = false;
           const markdown = await this.saveWebpageImageAssets(
             cleanedRenderedMarkdown,
             rendered.assets,
@@ -29946,7 +30338,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
 
       if (isBilibiliUrl(url)) {
-        return await this.hydrateBilibiliTranscript(record, url, binding, title);
+        return await this.hydrateBilibiliTranscript(record, url, binding, title, { signal });
       }
 
       if (isXiaohongshuUrl(url) || isDouyinUrl(url)) {
@@ -30065,7 +30457,7 @@ class WechatObsidianInboxPlugin extends Plugin {
                 throw createCloudFallbackPendingError(noteJob, message);
               } catch (noteSubmitError) {
                 if (noteSubmitError && ['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(noteSubmitError.code)) throw noteSubmitError;
-                noteFallbackDecision = dailyLimitGate(noteSubmitError) || { gateCode: 'CLOUD_FALLBACK_SUBMIT_FAILED', gateMessage: '云端兜底暂未接收任务，请保持插件联网后重试。' };
+                noteFallbackDecision = submissionGate(noteSubmitError);
               }
             } else {
               noteFallbackDecision = { gateCode: noteFallbackGate.code, gateMessage: noteFallbackGate.message };
@@ -31076,6 +31468,7 @@ class WechatObsidianInboxPlugin extends Plugin {
             extracted: extractedXiaohongshu,
             mediaUrl,
           })) {
+            sourceAcquisition = false;
             extractedXiaohongshu = await this.enrichXiaohongshuExtractionWithOcr(extractedXiaohongshu, {
               pageUrl: resolvedUrl,
               binding,
@@ -31294,7 +31687,7 @@ class WechatObsidianInboxPlugin extends Plugin {
               throw createCloudFallbackPendingError(job, noMediaError);
             } catch (cloudError) {
               if (cloudError && ['CLOUD_FALLBACK_QUEUED', 'CLOUD_FALLBACK_SUBMISSION_UNCERTAIN'].includes(cloudError.code)) throw cloudError;
-              fallbackDecision = sanitizeFallbackDecision({ status: 'not_submitted', code: dailyLimitGate(cloudError)?.gateCode || 'CLOUD_FALLBACK_SUBMIT_FAILED' });
+              fallbackDecision = sanitizeFallbackDecision({ status: 'not_submitted', code: submissionGate(cloudError).gateCode, stage: submissionGate(cloudError).gateStage });
               noMediaError = [noMediaError, `云端兜底未提交：${cloudError && cloudError.message || cloudError}`].join('；');
             }
             }
@@ -31637,6 +32030,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         let platformMarkdown = String(platformResult.markdown || '').trim();
         const pageTitle = metadata.title || platformResult.title || title || `${platformLabel}文章`;
         const imageLocalizationErrors = [];
+        sourceAcquisition = false;
         platformMarkdown = await this.saveMarkdownRemoteImageAssets(
           platformMarkdown,
           rootDir,
@@ -31960,6 +32354,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           const fallbackTitle = metadata.title || extracted.title || title
             || '公众号文章未提取正文';
           const fallbackImageLocalizationErrors = [];
+          sourceAcquisition = false;
           const fallbackMarkdown = await this.saveMarkdownRemoteImageAssets(
             extracted.markdown,
             rootDir,
@@ -32014,6 +32409,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           ? (extracted.markdown || htmlToMarkdown(extracted.html))
           : htmlToMarkdown(extracted.html);
         if (usesWechatImageAssets) {
+          sourceAcquisition = false;
           markdown = await this.saveWebpageImageAssets(
             markdown,
             extracted.assets,
@@ -32026,6 +32422,7 @@ class WechatObsidianInboxPlugin extends Plugin {
             imageLocalizationErrors.push(`${renderedImageStats.failedCount} image assets could not be localized`);
           }
         } else {
+          sourceAcquisition = false;
           markdown = await this.saveMarkdownRemoteImageAssets(
             markdown,
             rootDir,
@@ -32171,6 +32568,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       const pageMeta = extractWebpageMetadataFromHtml(html, url);
       const imageLocalizationErrors = [];
       if (isWechatArticleUrl(url)) {
+        sourceAcquisition = false;
         markdown = await this.saveMarkdownRemoteImageAssets(
           markdown,
           rootDir,
@@ -32246,6 +32644,42 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
       if (xiaohongshuCommentResult && ['not_attempted', 'running'].includes(xiaohongshuCommentResult.status)) {
         updateCommentResult({ status: isAbortError(error) ? 'aborted' : 'not_attempted', reason: 'content_failed', errorCode: getXiaohongshuCommentErrorCode(error) });
+      }
+      // Only extraction timeouts on supported original sources are eligible.
+      // Do not treat later vault writes, setup or a user cancellation as ASR.
+      const context = this.currentProcessingContext;
+      const timeout = fallbackOutbox.watchdog(signal) || fallbackOutbox.timedOut(error);
+      const eligibleTimeout = timeout && (fallbackOutbox.watchdog(signal) || (!signal?.aborted && !isAbortError(error)))
+        && sourceAcquisition && !options.forceLocal
+        && (!isXiaoyuzhouUrl(url) || this.isNewPreMediaHandoff(record, binding, options))
+        && (!isWechatChannelsUrl(url) || (this.isNewPreMediaHandoff(record, binding, options)
+          && Date.parse(record.createdAt) >= Date.UTC(2026, 11, 2, 3)))
+        && !(Number(error?.status || error?.statusCode) >= 400 && Number(error?.status || error?.statusCode) < 500);
+      if (eligibleTimeout
+        && !this.autoSyncDisposed && !options.operatorNode && !this.getPendingStoppedTranscriptionDeletes().has(getRecordId(record))
+        && this.settings.cloudFallbackEnabled === true && binding?.token && getRecordId(record)
+        && !context?.localAsrAttempted && !context?.fallbackAttempted && !error?.diagnostic?.cloudFallback
+        && !fallbackOutbox.excluded(error)) {
+        const input = { url, binding, title, signal: fallbackOutbox.watchdog(signal) ? null : signal, localError: '本地提取超时' };
+        let decision;
+        if (isWechatArticleUrl(url)) decision = await this.maybeSubmitWechatArticleCloudFallback(record, input);
+        else if (isPlatformArticleUrl(url)) decision = await this.maybeSubmitPlatformArticleCloudFallback(record, input);
+        else if (isXiaohongshuUrl(url) && supportsNewXiaohongshuFallback(record)) {
+          decision = await this.maybeSubmitXiaohongshuCloudFallback(record, { ...input, linkDiagnostic: error.diagnostic });
+        } else {
+          const sourceType = isBilibiliUrl(url) ? 'bilibili_url' : isXiaoyuzhouUrl(url) ? 'xiaoyuzhou_url'
+            : isWechatChannelsUrl(url) ? 'wechat_channels_url' : isDouyinUrl(url) ? 'douyin_url' : '';
+          if (sourceType) {
+            const gate = await this.evaluateCloudFallbackUserGate({ binding, requireDouyinLogin: sourceType === 'douyin_url',
+              requireDouyinResolver: sourceType === 'douyin_url' });
+            if (!gate.allowed) throw attachFallbackDecision(error, { gateCode: gate.code, gateMessage: gate.message });
+            const job = await this.submitCloudFallbackJob({ ...input, sourceType, sourceUrl: url,
+              recordId: getRecordId(record), retryCount: record.retryCount });
+            throw createCloudFallbackPendingError(job, input.localError);
+          }
+        }
+        if (decision?.record) return decision.record;
+        if (decision) throw attachFallbackDecision(error, decision);
       }
       if (isAbortError(error)) throw error;
       // A missing share token is a link-level verdict: the public surface and
@@ -32715,6 +33149,8 @@ class WechatObsidianInboxPlugin extends Plugin {
     const signal = progress.signal || null;
     let verifiedArticleLease = null;
     throwIfAborted(signal);
+    const deliverySlot = deliveryWriteSignals.get(signal);
+    if (deliverySlot) deliverySlot.managed = true;
     const dateFolder = getDateFolderName(record.createdAt);
     const rootDir = normalizeConfiguredVaultPath(this.settings.inboxDir);
     const noteDir = normalizeVaultPath(this.settings.noteSaveMode === 'root' ? rootDir : `${rootDir}/${dateFolder}`);
@@ -32722,9 +33158,12 @@ class WechatObsidianInboxPlugin extends Plugin {
     this.showSyncProgress({ ...progress, stage: 'processing', title: progressTitle });
 
     await this.ensureFolder(rootDir);
+    if (deliverySlot) throwIfAborted(signal);
     await this.ensureFolder(noteDir);
+    if (deliverySlot) throwIfAborted(signal);
 
     let title = await this.nextRecordTitle(noteDir, record);
+    if (deliverySlot) throwIfAborted(signal);
     let localizedImageFolderTitle = title;
     const pictures = imageOcr.enabled(this.settings) ? [] : null;
     let recordForMarkdown = record;
@@ -32819,19 +33258,27 @@ class WechatObsidianInboxPlugin extends Plugin {
     const partialQualityNotePath = normalizeVaultPath(progress.partialQualityNotePath || '');
     if (partialQualityNotePath) {
       throwIfAborted(signal);
+      const updatePartial = (change) => {
+        if (deliverySlot) deliverySlot.partial = true;
+        beginDeliveryCommit(signal);
+        return this.mutateQualityPartialNote(partialQualityNotePath, getRecordId(recordForMarkdown), current => {
+          if (deliverySlot) throwIfAborted(signal);
+          return change(current);
+        });
+      };
       if (qualityRejectedPartial) {
-        await this.mutateQualityPartialNote(partialQualityNotePath, getRecordId(recordForMarkdown), (current) => updateQualityPartialMarker(current, 'partial'));
+        await updatePartial((current) => updateQualityPartialMarker(current, 'partial'));
         throw Object.assign(new Error(QUALITY_PARTIAL_NOTICE), { code: 'TRANSCRIPTION_LOW_QUALITY', diagnostic: recordForMarkdown.metadata && recordForMarkdown.metadata.mediaResolutionDiagnostic, partialSaved: { recordId: getRecordId(recordForMarkdown), filePath: partialQualityNotePath, title: getSyncNoteTitleFromPath(partialQualityNotePath) } });
       }
       const retriedMetadata = recordForMarkdown.metadata || {};
       if (retriedMetadata.transcriptionStatus === 'success' && String(retriedMetadata.transcription || '').trim()) {
         throwIfAborted(signal);
-        await this.mutateQualityPartialNote(partialQualityNotePath, getRecordId(recordForMarkdown), (current) => markFallbackDelivery(completeQualityPartialNote(current, formatTranscriptForReading(retriedMetadata.transcription)), record));
+        await updatePartial((current) => markFallbackDelivery(completeQualityPartialNote(current, formatTranscriptForReading(retriedMetadata.transcription)), record));
         return { recordId: getRecordId(recordForMarkdown), filePath: partialQualityNotePath, title: getSyncNoteTitleFromPath(partialQualityNotePath), committed: true, transcriptionResumed: true, mediaResolutionDiagnostic: retriedMetadata.mediaResolutionDiagnostic || null };
       }
       if (isRecognizedNoSpeechMetadata(retriedMetadata)) {
         throwIfAborted(signal);
-        await this.mutateQualityPartialNote(partialQualityNotePath, getRecordId(recordForMarkdown), (current) => completeQualityPartialNoteNoSpeech(current, retriedMetadata.transcriptionError || '', true));
+        await updatePartial((current) => completeQualityPartialNoteNoSpeech(current, retriedMetadata.transcriptionError || '', true));
         return { recordId: getRecordId(recordForMarkdown), filePath: partialQualityNotePath, title: getSyncNoteTitleFromPath(partialQualityNotePath), committed: true, transcriptionResumed: true, mediaResolutionDiagnostic: retriedMetadata.mediaResolutionDiagnostic || null };
       }
     }
@@ -32892,6 +33339,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       recordForMarkdown = { ...recordForMarkdown, metadata: { ...recordForMarkdown.metadata, transcription: cleanTranscriptionTail(recordForMarkdown.metadata.transcription) } };
     }
     if (!progress.skipAi && !qualityRejectedPartial) recordForMarkdown = await this.enrichRecordMetadataWithAi(recordForMarkdown, binding);
+    if (deliverySlot) throwIfAborted(signal);
     if (!progress.skipAi && !qualityRejectedPartial) recordForMarkdown = await this.prepareAdvancedAiRecord(recordForMarkdown, title, signal);
     throwIfAborted(signal);
     const noteIdentity = applyTranscriptionNoteIdentity(recordForMarkdown, {
@@ -32908,6 +33356,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       recordUrl,
       this.getEffectiveArticleImageMode(recordUrl),
     );
+    if (deliverySlot) throwIfAborted(signal);
     const alignedImageFolder = await this.alignSocialArticleImageFolder(recordForMarkdown, {
       sourceUrl: recordUrl,
       noteDir,
@@ -32981,6 +33430,23 @@ class WechatObsidianInboxPlugin extends Plugin {
       if (typeof adapter.exists === 'function' && await adapter.exists(filePath)) {
         throw new Error(`笔记目标路径已存在，已停止写入以避免覆盖：${filePath}`);
       }
+      // exists() may have returned long after cancellation. No await
+      // between this fence and issuing the exclusive create/copy.
+      if (deliverySlot) {
+        deliverySlot.target = deliveryDigest(filePath);
+        const restore = deliverySlot.restore;
+        if (restore) {
+          let safe = false;
+          try {
+            safe = (!restore.target || restore.target === deliverySlot.target)
+              && await proveDeliveryMissing(this, record, restore, signal)
+              && (await adapter.exists(filePath)) === false
+              && Date.parse(deliverySlot.leaseUntil) > Date.now();
+          } catch (_) { /* Fail closed on disk/index uncertainty. */ }
+          if (!safe) throw Object.assign(new Error('重开写入前缺少可靠的文件或租约证据'), { code: 'DELIVERY_RECOVERY_UNCERTAIN' });
+        }
+      }
+      beginDeliveryCommit(signal);
       if (typeof adapter.getFullPath === 'function') {
         await fs.promises.copyFile(
           adapter.getFullPath(temporaryFilePath),
@@ -33121,6 +33587,11 @@ class WechatObsidianInboxPlugin extends Plugin {
         attemptId,
         bindingFingerprint,
         stage: value.stage || 'processing',
+        fallbackDeliveryId: value.fallbackDeliveryId,
+        deliveryLeaseUntil: value.deliveryLeaseUntil,
+        deliveryRetryAt: value.deliveryRetryAt,
+        deliveryWriteUncertain: value.deliveryWriteUncertain,
+        deliveryWriter: value.deliveryWriter,
         code: value.code,
         noteTitle: value.noteTitle,
         createdAt: previous && previous.createdAt ? previous.createdAt : now,
@@ -33148,6 +33619,25 @@ class WechatObsidianInboxPlugin extends Plugin {
 
   async persistCommittedSyncLifecycleAttemptBestEffort(binding, value = {}) {
     try {
+      // Persist both identities in the same settings snapshot as committed.
+      // A crash before either outbound request can then retry both safely.
+      if (value.delivery && value.delivery.id) {
+        const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding.token);
+        const clientId = String(this.settings.clientId || '').trim();
+        const ack = { bindingFingerprint, clientId, jobId: value.delivery.jobId,
+          recordId: value.recordId, queuedAt: new Date().toISOString(), attempts: 0 };
+        this.settings = {
+          ...this.settings,
+          cloudFallbackPendingAcks: normalizeCloudFallbackAcks([
+            ...normalizeCloudFallbackAcks(this.settings.cloudFallbackPendingAcks), ack,
+          ]),
+          completedSyncReceipts: normalizeCompletedSyncReceipts([
+            ...normalizeCompletedSyncReceipts(this.settings.completedSyncReceipts),
+            { bindingFingerprint, recordId: value.recordId, noteTitle: value.noteTitle,
+              completedAt: ack.queuedAt, fallbackDeliveryId: value.delivery.id },
+          ]),
+        };
+      }
       await this.upsertPendingSyncLifecycleAttempt(binding, {
         ...value,
         stage: 'committed',
@@ -33176,18 +33666,75 @@ class WechatObsidianInboxPlugin extends Plugin {
   async replayPendingSyncLifecycleAttempts(binding) {
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     if (!bindingFingerprint) return { replayed: 0, retained: 0 };
-    const attempts = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts)
-      .filter((item) => item.bindingFingerprint === bindingFingerprint);
+    const intents = normalizeCloudFallbackSubmissions(this.settings.cloudFallbackSubmissions)
+      .filter(x => x.recordSourceFingerprint && x.bindingFingerprint === bindingFingerprint);
+    // Old settings may contain a committed attempt with no usable clock.
+    // Persist its first observation once, before backoff, without touching
+    // other bindings or refreshing valid timestamps on restart.
+    const current = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts);
+    const now = Date.now();
+    const repaired = new Set();
+    for (const item of current) {
+      if (item.bindingFingerprint !== bindingFingerprint || item.stage !== 'committed') continue;
+      const stamp = Date.parse(item.updatedAt || item.createdAt || '');
+      if (Number.isFinite(stamp) && stamp <= now) continue;
+      const created = Date.parse(item.createdAt || '');
+      item.updatedAt = Number.isFinite(created) && created <= now ? item.createdAt : new Date(now).toISOString();
+      repaired.add(item);
+    }
+    let saveFailed = false;
+    if (repaired.size) {
+      const previous = this.settings.pendingSyncLifecycleAttempts;
+      this.settings = { ...this.settings, pendingSyncLifecycleAttempts: current };
+      try {
+        await this.saveData(this.settings);
+      } catch (_) {
+        // Retry persistence on the next pass. Keep the write protected.
+        if (this.settings.pendingSyncLifecycleAttempts === current) this.settings.pendingSyncLifecycleAttempts = previous;
+        saveFailed = true;
+      }
+    }
+    const attempts = current.filter((item) => item.bindingFingerprint === bindingFingerprint
+      && !(saveFailed && repaired.has(item)));
+    // Expiry or a rejected attempt ends replay, not the requirement for a
+    // fresh claim. Keep that fact locally, without inventing a delivery ID.
+    const protectReceipt = async (item) => {
+      if (item.stage !== 'committed') return true;
+      const previous = this.settings.completedSyncReceipts;
+      const receipt = this.findCompletedSyncReceipt(binding, item.recordId) || {
+        bindingFingerprint,
+        recordId: item.recordId,
+        noteTitle: item.noteTitle,
+        completedAt: item.updatedAt || item.createdAt,
+      };
+      if (receipt.requiresNumberedCompletion) return true;
+      const next = normalizeCompletedSyncReceipts([
+        ...normalizeCompletedSyncReceipts(previous),
+        { ...receipt, requiresNumberedCompletion: true },
+      ]);
+      this.settings = { ...this.settings, completedSyncReceipts: next };
+      try {
+        await this.saveData(this.settings);
+        return true;
+      } catch (_) {
+        if (this.settings.completedSyncReceipts === next) this.settings.completedSyncReceipts = previous;
+        return false;
+      }
+    };
     let replayed = 0;
     for (const item of attempts) {
       if (this.autoSyncDisposed || (this.backgroundSyncActive && this.settings.autoSyncEnabled === false)) break;
+      if (item.stage !== 'committed' && intents.some(x => x.recordId === item.recordId && x.sourceAttemptId === item.attemptId)) continue;
       const retryKey = `completion:${this.getAutoSyncRecordKey(binding, item.recordId)}`;
-      if (this.backgroundSyncActive && this.autoSyncController && !this.autoSyncController.canRetry(retryKey)) continue;
+      const deferred = this.backgroundSyncActive && this.autoSyncController && !this.autoSyncController.canRetry(retryKey);
+      if (deferred && item.stage !== 'committed') continue;
       const attemptAt = Date.parse(item.updatedAt || item.createdAt || '');
       if (Number.isFinite(attemptAt) && Date.now() - attemptAt > 7 * 24 * 60 * 60 * 1000) {
+        if (!await protectReceipt(item)) continue;
         await this.clearPendingSyncLifecycleAttemptBestEffort(binding, item.recordId);
         continue;
       }
+      if (deferred) continue;
       try {
         if (item.stage === 'cloud-fallback') {
           // The server record is intentionally still leased while the cloud
@@ -33216,9 +33763,12 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (this.autoSyncController) this.autoSyncController.succeeded(retryKey);
         replayed += 1;
       } catch (error) {
-        if (isRecordNotFoundError(error)
+        // A missing route does not resolve an already committed, numbered write.
+        const keepCommit = item.stage === 'committed' && isLegacySyncLifecycleError(error);
+        if (!keepCommit && (isRecordNotFoundError(error)
           || isLegacySyncLifecycleError(error)
-          || isSyncRecordBusyError(error)) {
+          || isSyncRecordBusyError(error))) {
+          if (isSyncRecordBusyError(error) && !await protectReceipt(item)) continue;
           try {
             await this.clearPendingSyncLifecycleAttempt(binding, item.recordId);
           } catch (clearError) {
@@ -33286,12 +33836,8 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
       return response;
     };
-    try {
-      return await requestCompletion(body);
-    } catch (error) {
-      if (!lifecycle.enabled || !isLegacySyncLifecycleError(error)) throw error;
-      return await requestCompletion(safeNoteTitle ? { noteTitle: safeNoteTitle } : {});
-    }
+    // Never downgrade a claimed write to an unscoped acknowledgement.
+    return requestCompletion(body);
   }
 
   async reportSyncRecordCompletionBestEffort(recordId, noteTitle, binding, lifecycle = {}) {
@@ -33311,7 +33857,8 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
       return null;
     } catch (error) {
-      if (isRecordNotFoundError(error)) return null;
+      const keepCommit = lifecycle.attemptId && isLegacySyncLifecycleError(error);
+      if (!keepCommit && isRecordNotFoundError(error)) return null;
       if (this.autoSyncController) this.autoSyncController.failed(retryKey, true);
       const details = getSyncCompletionWarningDetails(error);
       const reason = details.status
@@ -33359,6 +33906,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
     let records = payload.data || [];
     const cloudFallbackPoll = await this.pollCloudFallbackJobs(binding, records, checkedSubmissions);
+    const heldSubmissions = await this.flushFallbackIntents(binding, records, cloudFallbackPoll.jobs);
     records = cloudFallbackPoll.records;
     const pendingReview = normalizePendingReviewSummary(payload && payload.meta && payload.meta.pendingReview);
     const syncSnapshot = normalizeSyncRecordDiagnosticSnapshot(payload && payload.meta && payload.meta.syncSnapshot);
@@ -33385,12 +33933,26 @@ class WechatObsidianInboxPlugin extends Plugin {
       const cloudFallbackPending = isCloudFallbackPendingRecord(record);
       const cloudFallbackCompleted = isCloudFallbackCompletedRecord(record);
       const cloudFallbackTerminal = isCloudFallbackTerminalRecord(record);
+      const writes = deliveryWritesFor(this.app?.vault || this);
+      if (writes.has(recordId)) {
+        skipped.push({ recordId, reason: 'delivery-write-unsettled' });
+        continue;
+      }
+      let writeSlot = null;
+      let coldRestore = null;
+      const scopedDelivery = /^[a-f0-9]{64}$/.test(record.metadata?.cloudFallbackDeliveryKey || '')
+        && record.metadata.cloudFallbackStatus === 'succeeded' && isCloudFallbackRecordGenerationCurrent(record)
+        ? fallbackDeliveryId(record) : '';
       const autoRetryKey = this.getAutoSyncRecordKey(binding, recordId);
       const previousFailure = this.getRecentSyncFailures().find((item) => (
         item.recordId === recordId && item.bindingToken === normalizeBindCodeInput(binding.token)
       ));
       const previousAttemptId = String(previousFailure && previousFailure.attemptId || '').trim();
       const currentAttemptId = String(record.syncAttemptId || '').trim();
+      if (heldSubmissions.has(recordId) && !cloudFallbackPending && !cloudFallbackCompleted && !cloudFallbackTerminal) {
+        skipped.push({ recordId, reason: 'cloud-fallback-submission-pending' });
+        continue;
+      }
       // A re-upload/retry clears syncAttemptId on the server; a bare "Sync"
       // keeps the failed attempt id. Compare server-side attempt identity
       // instead of client/server wall clocks.
@@ -33408,8 +33970,25 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
       const pendingAttempt = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts)
         .find((item) => item.recordId === recordId
-          && item.bindingFingerprint === getSyncLifecycleBindingFingerprint(binding.token)
-          && item.stage !== 'committed');
+          && item.bindingFingerprint === getSyncLifecycleBindingFingerprint(binding.token));
+      // Recovery runs first. Don't reclaim or rewrite a locally committed record
+      // while its numbered completion is still pending or in backoff.
+      if (pendingAttempt?.stage === 'committed') {
+        skipped.push({ recordId, reason: 'completion-report-pending' });
+        continue;
+      }
+      const resuming = scopedDelivery && pendingAttempt?.stage === 'cloud-fallback'
+        && pendingAttempt.fallbackDeliveryId === scopedDelivery ? pendingAttempt : null;
+      if (pendingAttempt?.deliveryWriteUncertain && !resuming) {
+        skipped.push({ recordId, reason: 'delivery-identity-unverified' });
+        continue;
+      }
+      if (resuming?.deliveryRetryAt && this.backgroundSyncActive
+        && Date.parse(resuming.deliveryRetryAt) > Date.now()
+        && Date.parse(resuming.deliveryRetryAt) - Date.now() <= 5 * 60 * 1000) {
+        skipped.push({ recordId, reason: 'delivery-retry-deferred' });
+        continue;
+      }
       if (pendingAttempt && pendingAttempt.stage !== 'cloud-fallback' && !cloudFallbackPending && !cloudFallbackCompleted
         && String(record.syncAttemptId || '') === pendingAttempt.attemptId) {
         // Failure report could not reach the server. Replay that report without
@@ -33476,6 +34055,9 @@ class WechatObsidianInboxPlugin extends Plugin {
       }
       const processingAbortController = new AbortController();
       let recordProcessingStalled = false;
+      // Only the watchdog detaches a writer. Keep normal user cancellation
+      // and the existing stop/delete protocol on their original path.
+      const writeDeadline = scopedDelivery ? new AbortController() : null;
       let lastRecordProgressAt = Date.now();
       const recordProgressWatch = {
         recordId,
@@ -33490,6 +34072,7 @@ class WechatObsidianInboxPlugin extends Plugin {
             code: 'RECORD_PROCESSING_TIMEOUT',
           }));
         } catch (_) { /* The attempt is marked failed below. */ }
+        writeDeadline?.abort();
       }, RECORD_PROCESSING_PROGRESS_CHECK_MS);
       const processingProgress = {
         ...progress,
@@ -33510,11 +34093,47 @@ class WechatObsidianInboxPlugin extends Plugin {
       this.setTranscriptionStopAvailable(true);
       try {
         throwIfAborted(processingAbortController.signal);
+        if (resuming?.deliveryWriteUncertain) {
+          let found = '';
+          const writer = resuming.deliveryWriter;
+          const signal = processingAbortController.signal;
+          try {
+            const candidate = await waitForPromiseWithAbort(this.findExistingRecordNotePath(record), signal);
+            if (candidate && writer) {
+              const site = deliveryLocation(this, scopedDelivery);
+              const text = await waitForPromiseWithAbort(this.app.vault.adapter.read(candidate), signal);
+              if (site?.scope === writer.scope && hasRecordIdInFrontmatter(text, recordId)
+                && hasFallbackDeliveryMarker(text, record)) found = candidate;
+            } else if (candidate) {
+              found = candidate;
+            } else if (await waitForPromiseWithAbort(proveDeliveryMissing(this, record, writer, signal), signal)) {
+              coldRestore = writer;
+            }
+          } catch (_) { /* Neither a read failure nor a missing index is proof of absence. */ }
+          if ((!found && !coldRestore) || signal.aborted) {
+            skipped.push({ recordId, reason: 'delivery-write-unsettled' });
+            continue;
+          }
+        }
+        const claimRecord = coldRestore
+          ? { ...record, metadata: { ...record.metadata, cloudFallbackSyncAttemptId: '', cloudFallbackSyncLeaseUntil: '' } }
+          : resuming && Date.parse(resuming.deliveryLeaseUntil) > Date.now()
+          ? { ...record, metadata: { ...record.metadata, cloudFallbackSyncAttemptId: resuming.attemptId,
+            cloudFallbackSyncLeaseUntil: resuming.deliveryLeaseUntil } } : record;
         lifecycle = record.metadata?.cloudFallbackDeliveryKey
-          ? await this.claimSyncRecordProcessing(recordId, binding, lifecycleAdvertised, record)
+          ? await this.claimSyncRecordProcessing(recordId, binding, lifecycleAdvertised, claimRecord)
           : (getActiveCloudFallbackLifecycle(record) || await this.claimSyncRecordProcessing(recordId, binding, lifecycleAdvertised));
+        if (coldRestore && (lifecycle.conflict || !lifecycle.enabled || !lifecycle.attemptId
+          || lifecycle.attemptId === resuming.attemptId || !(Date.parse(lifecycle.leaseUntil) > Date.now()))) {
+          skipped.push({ recordId, reason: 'delivery-cold-claim-unverified' });
+          continue;
+        }
         if (lifecycle.conflict) {
           skipped.push({ recordId, reason: 'record-busy' });
+          continue;
+        }
+        if (!lifecycle.attemptId && this.findCompletedSyncReceipt(binding, recordId)?.requiresNumberedCompletion) {
+          skipped.push({ recordId, reason: 'numbered-claim-required' });
           continue;
         }
         if (this.currentProcessingContext && this.currentProcessingContext.recordId === recordId) {
@@ -33530,7 +34149,12 @@ class WechatObsidianInboxPlugin extends Plugin {
           await this.upsertPendingSyncLifecycleAttempt(binding, {
             recordId,
             attemptId: lifecycle.attemptId,
-            stage: 'processing',
+            stage: scopedDelivery ? 'cloud-fallback' : 'processing',
+            fallbackDeliveryId: scopedDelivery,
+            deliveryLeaseUntil: lifecycle.leaseUntil,
+            deliveryRetryAt: resuming?.deliveryRetryAt,
+            deliveryWriteUncertain: resuming?.deliveryWriteUncertain,
+            deliveryWriter: coldRestore ? { ...coldRestore, used: true } : resuming?.deliveryWriter,
           });
         }
         const qualityPartialNote = await this.findQualityPartialNote(record);
@@ -33564,6 +34188,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           let markerWarning = null;
           if (lifecycle.enabled && lifecycle.attemptId) {
             markerWarning = await this.persistCommittedSyncLifecycleAttemptBestEffort(binding, {
+              delivery: scopedDelivery ? { id: scopedDelivery, jobId: record.metadata.cloudFallbackJobId } : null,
               recordId,
               attemptId: lifecycle.attemptId,
               noteTitle: completedReceipt.noteTitle || '',
@@ -33597,6 +34222,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           let markerWarning = null;
           if (lifecycle.enabled && lifecycle.attemptId) {
             markerWarning = await this.persistCommittedSyncLifecycleAttemptBestEffort(binding, {
+              delivery: scopedDelivery ? { id: scopedDelivery, jobId: record.metadata.cloudFallbackJobId } : null,
               recordId,
               attemptId: lifecycle.attemptId,
               noteTitle: existingNoteTitle,
@@ -33637,7 +34263,41 @@ class WechatObsidianInboxPlugin extends Plugin {
             } },
           });
         }
-        const item = await this.writeRecord(record, syncedAt, binding, processingProgress);
+        let item;
+        if (scopedDelivery && lifecycle.enabled && lifecycle.attemptId) {
+          // Recheck after every asynchronous claim/lookup. A timed-out write
+          // owns its slot until the underlying promise actually settles.
+          if ((resuming?.deliveryWriteUncertain && !coldRestore) || writes.has(recordId)
+            || (coldRestore && (qualityPartialNote || !(Date.parse(lifecycle.leaseUntil) > Date.now())))) {
+            skipped.push({ recordId, reason: 'delivery-write-unsettled' });
+            continue;
+          }
+          const signal = processingAbortController.signal;
+          throwIfAborted(signal);
+          const slot = writeSlot = { issued: false, managed: false, settled: false,
+            restore: coldRestore, leaseUntil: lifecycle.leaseUntil };
+          writes.set(recordId, slot);
+          deliveryWriteSignals.set(signal, slot);
+          slot.release = () => {
+            if (slot.ended && slot.settled && !slot.hold && writes.get(recordId) === slot) writes.delete(recordId);
+          };
+          const settle = (success) => {
+            slot.settled = true;
+            slot.resolved = success;
+            slot.release();
+          };
+          // Install the cancellation observer before entering the adapter.
+          // Late completion only releases the fence. No late ACK or mutation
+          // of the next record's progress/controller is allowed.
+          const work = Promise.resolve().then(() => {
+            throwIfAborted(signal);
+            return this.writeRecord(record, syncedAt, binding, processingProgress);
+          });
+          work.then(() => settle(true), () => settle(false));
+          item = await waitForPromiseWithAbort(work, writeDeadline.signal);
+        } else {
+          item = await this.writeRecord(record, syncedAt, binding, processingProgress);
+        }
         if (item.partialSaved) {
           throw Object.assign(new Error(QUALITY_PARTIAL_NOTICE), { code: 'TRANSCRIPTION_LOW_QUALITY', partialSaved: item, diagnostic: item.mediaResolutionDiagnostic || null });
         }
@@ -33647,15 +34307,13 @@ class WechatObsidianInboxPlugin extends Plugin {
         localCommitFact = item;
         if (this.autoSyncController) this.autoSyncController.succeeded(autoRetryKey);
         written.push(item);
-        // The note now exists locally, so the server may drop the media and
-        // transcription it was holding for this record.
-        await this.acknowledgeCloudFallbackJobForRecord(record, binding).catch(() => {});
         if (item.conversionWarning) {
           conversionWarnings.push(item.conversionWarning);
         }
         let markerWarning = null;
         if (lifecycle.enabled && lifecycle.attemptId) {
           markerWarning = await this.persistCommittedSyncLifecycleAttemptBestEffort(binding, {
+            delivery: scopedDelivery ? { id: scopedDelivery, jobId: record.metadata.cloudFallbackJobId } : null,
             recordId: item.recordId,
             attemptId: lifecycle.attemptId,
             noteTitle: item.title,
@@ -33666,6 +34324,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           noteTitle: item.title,
           fallbackDeliveryId: currentDeliveryId,
         });
+        await this.acknowledgeCloudFallbackJobForRecord(record, binding).catch(() => {});
         this.showSyncProgress({ ...progress, stage: 'marking', title: item.title });
         const completionWarning = await this.reportSyncRecordCompletionBestEffort(
           item.recordId,
@@ -33683,7 +34342,48 @@ class WechatObsidianInboxPlugin extends Plugin {
           if (clearWarning) completionWarnings.push({ recordId: item.recordId, ...clearWarning });
         }
       } catch (error) {
-        if (recordProcessingStalled && (!error || error.code !== 'CLOUD_FALLBACK_QUEUED')) {
+        // A failed proof, transport error or second crash must not silently
+        // downgrade an uncertain delivery to the normal blind retry path.
+        if (resuming?.deliveryWriteUncertain && !localCommitFact) {
+          completionWarnings.push({ recordId, code: 'DELIVERY_RECOVERY_UNCERTAIN',
+            message: '云结果的写入状态仍待核对，已保留原记录。' });
+          skipped.push({ recordId, reason: 'delivery-write-unsettled' });
+          continue;
+        }
+        if (!localCommitFact && writeSlot && recordProcessingStalled) {
+          // Allow a cooperative rejection to settle before classifying an
+          // opaque writer. A dispatched commit may still succeed on disk.
+          if (!writeSlot.managed && !writeSlot.settled) await new Promise(done => setTimeout(done, 0));
+          if (writeSlot.issued || (!writeSlot.managed && (!writeSlot.settled || writeSlot.resolved))) {
+            try {
+              await this.upsertPendingSyncLifecycleAttempt(binding, {
+                recordId, attemptId: lifecycle.attemptId, stage: 'cloud-fallback',
+                fallbackDeliveryId: scopedDelivery, deliveryLeaseUntil: lifecycle.leaseUntil,
+                deliveryWriteUncertain: true,
+                deliveryWriter: makeDeliveryWriter(this, scopedDelivery, writeSlot, !!coldRestore),
+              });
+            } catch (_) {
+              // The marker did not persist. Fail closed in this vault.
+              writeSlot.hold = true;
+            }
+            completionWarnings.push({ recordId, code: 'DELIVERY_WRITE_UNCERTAIN',
+              message: '笔记写入结果尚未确认，已隔离这一条，恢复后仅核对落盘记录。' });
+            skipped.push({ recordId, reason: 'delivery-write-unsettled' });
+            continue;
+          }
+        }
+        if (!localCommitFact && this.currentProcessingContext?.acceptedFallback && error?.code !== 'CLOUD_FALLBACK_QUEUED') {
+          error = createCloudFallbackPendingError(this.currentProcessingContext.acceptedFallback, '');
+        }
+        if (!localCommitFact && error?.code !== 'CLOUD_FALLBACK_QUEUED'
+          && this.pendingFallbackIntents(binding).some(x => x.recordId === recordId
+            && x.recordRetryCount === getCloudFallbackRecordRetryCount(record)
+            && (x.sourceAttemptId || '') === (lifecycle.attemptId || ''))
+          && !this.getPendingStoppedTranscriptionDeletes().has(recordId)) {
+          skipped.push({ recordId, reason: 'cloud-fallback-submission-pending' });
+          continue;
+        }
+        if (recordProcessingStalled && !error?.diagnostic?.cloudFallback && (!error || error.code !== 'CLOUD_FALLBACK_QUEUED')) {
           error = Object.assign(new Error('单条记录处理长时间没有进展（超过 15 分钟），已标记失败并继续下一条；请在小程序里重试这条记录。'), {
             code: 'RECORD_PROCESSING_TIMEOUT',
           });
@@ -33748,6 +34448,25 @@ class WechatObsidianInboxPlugin extends Plugin {
           retryCount: record.retryCount,
         sourceUrl: sanitizeSourceLink(getDiagnosticSourceUrl(record)),
         });
+        // An interrupted local write must not close an otherwise deliverable
+        // cloud result. Give a stalled write one persisted retry, not a loop.
+        if (scopedDelivery && lifecycle.enabled && lifecycle.attemptId
+          && (this.autoSyncDisposed || (recordProcessingStalled && !resuming?.deliveryRetryAt))) {
+          if (!this.autoSyncDisposed) {
+            try {
+              await this.upsertPendingSyncLifecycleAttempt(binding, {
+                recordId, attemptId: lifecycle.attemptId, stage: 'cloud-fallback',
+                fallbackDeliveryId: scopedDelivery, deliveryLeaseUntil: lifecycle.leaseUntil,
+                deliveryRetryAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+              });
+            } catch (_) {
+              completionWarnings.push({ recordId, code: 'DELIVERY_RETRY_SAVE_FAILED',
+                message: 'The local delivery retry could not be persisted.' });
+            }
+          }
+          skipped.push({ recordId, reason: 'delivery-retry-deferred' });
+          continue;
+        }
         let lifecycleReportError = null;
         const failureCode = categorizeSyncFailure(error);
         if (lifecycle.enabled && lifecycle.attemptId) {
@@ -33839,6 +34558,10 @@ class WechatObsidianInboxPlugin extends Plugin {
         });
         failed.push(failedItem);
       } finally {
+        if (writeSlot) {
+          writeSlot.ended = true;
+          writeSlot.release();
+        }
         clearInterval(processingProgressCheck);
         if (this.activeRecordProgressWatch === recordProgressWatch) {
           this.activeRecordProgressWatch = null;

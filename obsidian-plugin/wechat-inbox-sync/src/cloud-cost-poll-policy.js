@@ -54,3 +54,45 @@ function quietFailureObservation(recordIds, response, { reconciliationOnly = fal
   return JSON.stringify(rows.map(row => [row.recordId, row.status]).sort((a,b) => a[0].localeCompare(b[0])));
 }
 module.exports = { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure, nextShanghaiMidnight };
+
+// Only schedule the *next* automatic observation. Prior REST replies never
+// authorize a claim, a POST, a confirmation, or the reuse of a result body.
+function createFallbackQueryCadence() {
+  const rows = new Map();
+  let deadline = Infinity;
+  return {
+    begin() { deadline = Infinity; },
+    deadline() { return deadline; },
+    plan(key, { automatic, digest, visible, dueAt, waiting, eligible }) {
+      const previous = rows.get(key);
+      rows.delete(key); // any exception, incomplete read or manual run disarms it
+      if (!automatic || !eligible) return null;
+      const started = Date.now();
+      const cap = visible ? 180000 : 600000;
+      const remind = until => { deadline = Math.min(deadline, until, dueAt > started ? dueAt : Infinity); };
+      let wake;
+      return {
+        defer(resumeAt, bypass) {
+          wake = resumeAt;
+          if (!bypass && previous && previous.digest === digest && previous.wake === wake
+            && started >= previous.at && started < previous.next && started < dueAt) {
+            rows.set(key, previous);
+            remind(previous.at + cap);
+            return true;
+          }
+          return false;
+        },
+        finish(valid) {
+          if (!valid || !waiting) return;
+          const steps = visible ? [60000,120000,180000] : [60000,120000,300000,600000];
+          const step = previous && previous.digest === digest && previous.wake === wake && started >= previous.at
+            ? Math.min(previous.step + 1, steps.length - 1) : 0;
+          if (rows.size >= 256) rows.delete(rows.keys().next().value);
+          rows.set(key, { at: started, digest, wake, step, next: Math.min(started + steps[step], dueAt, nextShanghaiMidnight(started)) });
+          remind(started + cap);
+        },
+      };
+    },
+  };
+}
+module.exports.createFallbackQueryCadence = createFallbackQueryCadence;

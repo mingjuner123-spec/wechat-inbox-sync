@@ -816,6 +816,50 @@ var require_cloud_cost_poll_policy = __commonJS({
     }
     __name(quietFailureObservation2, "quietFailureObservation");
     module2.exports = { createCloudCostPollGate: createCloudCostPollGate2, isDormantCloudFailure: isDormantCloudFailure2, quietFailureObservation: quietFailureObservation2, isQuiescentCloudFailure: isQuiescentCloudFailure2, nextShanghaiMidnight };
+    function createFallbackQueryCadence2() {
+      const rows = /* @__PURE__ */ new Map();
+      let deadline = Infinity;
+      return {
+        begin() {
+          deadline = Infinity;
+        },
+        deadline() {
+          return deadline;
+        },
+        plan(key, { automatic, digest, visible, dueAt, waiting, eligible }) {
+          const previous = rows.get(key);
+          rows.delete(key);
+          if (!automatic || !eligible) return null;
+          const started = Date.now();
+          const cap = visible ? 18e4 : 6e5;
+          const remind = /* @__PURE__ */ __name((until) => {
+            deadline = Math.min(deadline, until, dueAt > started ? dueAt : Infinity);
+          }, "remind");
+          let wake;
+          return {
+            defer(resumeAt, bypass) {
+              wake = resumeAt;
+              if (!bypass && previous && previous.digest === digest && previous.wake === wake && started >= previous.at && started < previous.next && started < dueAt) {
+                rows.set(key, previous);
+                remind(previous.at + cap);
+                return true;
+              }
+              return false;
+            },
+            finish(valid) {
+              if (!valid || !waiting) return;
+              const steps = visible ? [6e4, 12e4, 18e4] : [6e4, 12e4, 3e5, 6e5];
+              const step = previous && previous.digest === digest && previous.wake === wake && started >= previous.at ? Math.min(previous.step + 1, steps.length - 1) : 0;
+              if (rows.size >= 256) rows.delete(rows.keys().next().value);
+              rows.set(key, { at: started, digest, wake, step, next: Math.min(started + steps[step], dueAt, nextShanghaiMidnight(started)) });
+              remind(started + cap);
+            }
+          };
+        }
+      };
+    }
+    __name(createFallbackQueryCadence2, "createFallbackQueryCadence");
+    module2.exports.createFallbackQueryCadence = createFallbackQueryCadence2;
   }
 });
 
@@ -3775,7 +3819,8 @@ var require_auto_sync_controller = __commonJS({
       clearTimer = /* @__PURE__ */ __name((id) => clearTimeout(id), "clearTimer"),
       intervalMs = DEFAULT_INTERVAL_MS,
       maxIntervalMs = MAX_INTERVAL_MS,
-      maxIdleIntervalMs = MAX_IDLE_INTERVAL_MS
+      maxIdleIntervalMs = MAX_IDLE_INTERVAL_MS,
+      nextFallbackCheck = /* @__PURE__ */ __name(() => Infinity, "nextFallbackCheck")
     } = {}) {
       let enabled = false;
       let disposed = false;
@@ -3839,8 +3884,9 @@ var require_auto_sync_controller = __commonJS({
           idleRuns = hadActivity ? 0 : Math.min(idleRuns + 1, 7);
         }
         const delay2 = failures ? Math.min(maxIntervalMs, intervalMs * 2 ** failures) : Math.min(maxIdleIntervalMs, intervalMs * (idleRuns >= 7 ? 10 : idleRuns >= 5 ? 5 : idleRuns >= 3 ? 2 : 1));
-        nextAllowedAt = now() + delay2;
-        schedule(delay2);
+        const wait = failures ? delay2 : Math.min(delay2, Math.max(intervalMs, nextFallbackCheck() - now()));
+        nextAllowedAt = now() + wait;
+        schedule(wait);
       }
       __name(tick, "tick");
       return {
@@ -5669,13 +5715,27 @@ var require_xiaohongshu_diagnostic_utils = __commonJS({
 var require_fallback_decision = __commonJS({
   "src/fallback-decision.js"(exports2, module2) {
     "use strict";
-    var SUBMISSION_CODES = /* @__PURE__ */ new Set(["SOURCE_ATTEMPT_CONFLICT", "RECORD_GENERATION_CONFLICT", "RECORD_SOURCE_CONFLICT", "SOURCE_FINGERPRINT_CONFLICT", "RECORD_NOT_PROCESSABLE"]);
+    var SUBMISSION_CODES = /* @__PURE__ */ new Set([
+      "SOURCE_ATTEMPT_CONFLICT",
+      "RECORD_GENERATION_CONFLICT",
+      "RECORD_SOURCE_CONFLICT",
+      "SOURCE_FINGERPRINT_CONFLICT",
+      "RECORD_NOT_PROCESSABLE",
+      "RECORD_NOT_FOUND",
+      "RECORD_NOT_PENDING",
+      "FALLBACK_ELIGIBILITY_UNAVAILABLE",
+      "PRO_REQUIRED",
+      "DELIVERY_CAPACITY",
+      "IDEMPOTENCY_CONFLICT",
+      "FALLBACK_LEGACY_RECONCILIATION_REQUIRED",
+      "CLOUD_FALLBACK_SOURCE_INVALID"
+    ]);
     var DAILY_LIMIT2 = "FALLBACK_DAILY_LIMIT";
     var DAILY_MESSAGE2 = "这条内容超出上传当天的云端兜底限额，不会自动再次提交。仍可在本地处理和同步。";
-    function dailyLimitGate2(error) {
+    function dailyLimitGate(error) {
       return (error == null ? void 0 : error.code) === DAILY_LIMIT2 ? { gateCode: DAILY_LIMIT2, gateStage: "eligibility", gateMessage: DAILY_MESSAGE2 } : null;
     }
-    __name(dailyLimitGate2, "dailyLimitGate");
+    __name(dailyLimitGate, "dailyLimitGate");
     var GATE_CODES = /* @__PURE__ */ new Set([
       ...SUBMISSION_CODES,
       DAILY_LIMIT2,
@@ -5740,9 +5800,17 @@ var require_fallback_decision = __commonJS({
       return error;
     }
     __name(attachFallbackDecision2, "attachFallbackDecision");
+    function submissionGate2(error) {
+      return dailyLimitGate(error) || {
+        gateCode: SUBMISSION_CODES.has(error == null ? void 0 : error.code) ? error.code : "CLOUD_FALLBACK_SUBMIT_FAILED",
+        gateStage: "submission",
+        gateMessage: "云端兜底未接收任务，请查看同步历史中的具体原因。"
+      };
+    }
+    __name(submissionGate2, "submissionGate");
     function attachFallbackSubmissionFailure2(error, submissionError) {
       var _a, _b;
-      const limit = dailyLimitGate2(submissionError);
+      const limit = dailyLimitGate(submissionError);
       if (limit) {
         if (((_b = (_a = error == null ? void 0 : error.diagnostic) == null ? void 0 : _a.cloudFallback) == null ? void 0 : _b.code) === DAILY_LIMIT2) return error;
         return attachFallbackDecision2(error, limit);
@@ -5752,7 +5820,67 @@ var require_fallback_decision = __commonJS({
       return attachFallbackDecision2(error, { gateCode: code, gateStage: "submission", gateMessage: message });
     }
     __name(attachFallbackSubmissionFailure2, "attachFallbackSubmissionFailure");
-    module2.exports = { DAILY_LIMIT: DAILY_LIMIT2, DAILY_MESSAGE: DAILY_MESSAGE2, dailyLimitGate: dailyLimitGate2, sanitizeFallbackDecision: sanitizeFallbackDecision2, attachFallbackDecision: attachFallbackDecision2, attachFallbackSubmissionFailure: attachFallbackSubmissionFailure2 };
+    var crypto2 = require("crypto");
+    var endpoint = /* @__PURE__ */ __name((base) => crypto2.createHash("sha256").update(String(base || "")).digest("hex"), "endpoint");
+    var digest = /* @__PURE__ */ __name((s) => /^[a-f0-9]{64}$/.test(s || ""), "digest");
+    var attempt = /* @__PURE__ */ __name((s) => /^[A-Za-z0-9_-]{8,128}$/.test(s || ""), "attempt");
+    var reasons = /* @__PURE__ */ new Set(["WAITING", "NETWORK", "TIMEOUT", "RATE_LIMIT", "SERVICE", "RESPONSE", "GATE", "SOURCE"]);
+    var watchdog = /* @__PURE__ */ __name((signal) => {
+      var _a;
+      return (signal == null ? void 0 : signal.aborted) && ((_a = signal.reason) == null ? void 0 : _a.code) === "RECORD_PROCESSING_TIMEOUT";
+    }, "watchdog");
+    var timedOut = /* @__PURE__ */ __name((error) => ["RECORD_PROCESSING_TIMEOUT", "ETIMEDOUT", "ESOCKETTIMEDOUT", "TRANSCRIPTION_TIMEOUT"].includes(error == null ? void 0 : error.code) || (error == null ? void 0 : error.name) === "TimeoutError" || !(error == null ? void 0 : error.code) && /timeout|timed out|超时/i.test((error == null ? void 0 : error.message) || ""), "timedOut");
+    function excluded(error) {
+      return Boolean((error == null ? void 0 : error.linkExpired) || (error == null ? void 0 : error.channelsTerminal) || (error == null ? void 0 : error.transcriptionSetupRequired) || (error == null ? void 0 : error.partialSaved) || /(?:^|_)(?:UNSUPPORTED|NOT_SUPPORTED|NO_SPEECH|TOO_LARGE|CANCELLED)$/.test((error == null ? void 0 : error.code) || "") || [
+        "TRANSCRIPTION_PENDING",
+        "LOCAL_ASR_BUSY",
+        "TRANSCRIPTION_LOW_QUALITY",
+        "LOCAL_COMPONENT_SETUP_REQUIRED",
+        "XIAOHONGSHU_SHARE_TOKEN_MISSING",
+        "XIAOHONGSHU_LINK_UNAVAILABLE",
+        "XIAOHONGSHU_REDNOTE_REDIRECT",
+        "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN",
+        "CLOUD_FALLBACK_QUEUED"
+      ].includes(error == null ? void 0 : error.code));
+    }
+    __name(excluded, "excluded");
+    function reason(error) {
+      const status = Number((error == null ? void 0 : error.statusCode) || (error == null ? void 0 : error.status));
+      if (status === 429) return "RATE_LIMIT";
+      if (status === 408 || timedOut(error)) return "TIMEOUT";
+      if (status >= 500) return "SERVICE";
+      if (status >= 200 || (error == null ? void 0 : error.code) === "INVALID_FALLBACK_RESPONSE") return "RESPONSE";
+      return "NETWORK";
+    }
+    __name(reason, "reason");
+    function locator(source) {
+      return /^(?:https?|cloud):\/\/[a-z0-9._:-]+\/[a-z0-9_./~-]*$/i.test(source || "") ? source : "";
+    }
+    __name(locator, "locator");
+    function fields(value) {
+      if (!digest(value.recordSourceFingerprint) || !digest(value.endpointHash)) return {};
+      return {
+        recordSourceFingerprint: value.recordSourceFingerprint,
+        endpointHash: value.endpointHash,
+        ...attempt(value.sourceAttemptId) ? { sourceAttemptId: value.sourceAttemptId } : {},
+        requiresASR: value.requiresASR !== false,
+        attempts: Math.max(0, Math.min(10, Math.floor(Number(value.attempts) || 0))),
+        notBefore: Math.min(Date.now() + 9e5, Math.max(0, Number(value.notBefore) || 0)),
+        lastCode: reasons.has(value.lastCode) ? value.lastCode : "WAITING"
+      };
+    }
+    __name(fields, "fields");
+    function defer(item, lastCode = "WAITING") {
+      const attempts = Math.min(10, ((item == null ? void 0 : item.attempts) || 0) + 1);
+      return { attempts, notBefore: Date.now() + Math.min(9e5, 3e4 * 2 ** (attempts - 1)), lastCode };
+    }
+    __name(defer, "defer");
+    function sameJob(job, item) {
+      return job.jobId && job.bindingFingerprint === item.bindingFingerprint && job.clientId === item.clientId && job.recordId === item.recordId && job.recordRetryCount === item.recordRetryCount && (job.deliveryKey ? job.recordSourceFingerprint === item.recordSourceFingerprint : job.clientRequestId === item.clientRequestId && job.sourceFingerprint === item.sourceFingerprint);
+    }
+    __name(sameJob, "sameJob");
+    var fallbackOutbox2 = { endpoint, watchdog, timedOut, excluded, reason, locator, fields, defer, sameJob };
+    module2.exports = { fallbackOutbox: fallbackOutbox2, submissionGate: submissionGate2, DAILY_LIMIT: DAILY_LIMIT2, DAILY_MESSAGE: DAILY_MESSAGE2, dailyLimitGate, sanitizeFallbackDecision: sanitizeFallbackDecision2, attachFallbackDecision: attachFallbackDecision2, attachFallbackSubmissionFailure: attachFallbackSubmissionFailure2 };
   }
 });
 
@@ -17014,11 +17142,11 @@ var require_cloud_fallback_job_utils = __commonJS({
       return Boolean(normalizeConnectionTicket2(value));
     }
     __name(isConnectionTicket2, "isConnectionTicket");
-    function normalizeCloudFallbackStatus(value) {
+    function normalizeCloudFallbackStatus2(value) {
       const status = String(value || "").trim().toLowerCase();
       return CLOUD_FALLBACK_STATUSES.has(status) ? status : "failed";
     }
-    __name(normalizeCloudFallbackStatus, "normalizeCloudFallbackStatus");
+    __name(normalizeCloudFallbackStatus2, "normalizeCloudFallbackStatus");
     function normalizeCloudFallbackError(value) {
       if (!value || typeof value !== "object" || Array.isArray(value)) return null;
       const code = String(value.code || "").trim().slice(0, 120);
@@ -17070,7 +17198,7 @@ var require_cloud_fallback_job_utils = __commonJS({
       if (!jobId || jobId.length > 180) return null;
       const sourceType = String(value.sourceType || "").trim().toLowerCase();
       if (!["uploaded_file", ...CLOUD_FALLBACK_URL_SOURCE_TYPES].includes(sourceType)) return null;
-      const status = normalizeCloudFallbackStatus(value.status);
+      const status = normalizeCloudFallbackStatus2(value.status);
       const recordId = String(value.recordId || value.syncRecordId || "").trim().slice(0, 180);
       const sourceUrl = String(value.sourceUrl || value.url || "").trim().slice(0, 4096);
       const fileID = String(value.fileID || value.audioFileID || value.fileId || "").trim().slice(0, 512);
@@ -17105,6 +17233,7 @@ var require_cloud_fallback_job_utils = __commonJS({
         createdAt: String(value.createdAt || "").trim(),
         updatedAt: String(value.updatedAt || "").trim(),
         completedAt: String(value.completedAt || "").trim(),
+        ...typeof value.expiresAt === "string" && Number.isFinite(Date.parse(value.expiresAt)) ? { expiresAt: new Date(value.expiresAt).toISOString() } : {},
         retryCount: Math.max(0, Number(value.retryCount) || 0),
         ...Number.isFinite(Number(value.recordRetryCount)) ? { recordRetryCount: Math.max(0, Math.floor(Number(value.recordRetryCount))) } : {},
         retryable: value.retryable === true,
@@ -17112,7 +17241,7 @@ var require_cloud_fallback_job_utils = __commonJS({
       };
     }
     __name(normalizeCloudFallbackJob2, "normalizeCloudFallbackJob");
-    function normalizeCloudFallbackJobs2(value) {
+    function normalizeCloudFallbackJobs2(value, { forDelivery = false, previous = [] } = {}) {
       if (!Array.isArray(value)) return [];
       const seen = /* @__PURE__ */ new Set();
       const normalized = value.map(normalizeCloudFallbackJob2).filter((job) => {
@@ -17130,8 +17259,28 @@ var require_cloud_fallback_job_utils = __commonJS({
         return true;
       });
       const pending = normalized.filter((job) => isCloudFallbackPendingStatus(job.status) || job.status === "failed" && job.retryable === true);
-      const terminal = normalized.filter((job) => isCloudFallbackTerminalStatus(job.status) || job.status === "failed" && job.retryable !== true).slice(-100);
-      return [...pending, ...terminal];
+      const terminal = normalized.filter(isCloudFallbackJobTerminal2);
+      const historyLimit = 100;
+      if (forDelivery || terminal.length <= historyLimit) return [...pending, ...terminal];
+      const key = /* @__PURE__ */ __name((job) => JSON.stringify([
+        job.bindingFingerprint,
+        job.clientId,
+        job.jobId,
+        job.recordId,
+        job.recordRetryCount,
+        job.deliveryKey,
+        job.sourceFingerprint
+      ]), "key");
+      const isResult = /* @__PURE__ */ __name((job) => (job == null ? void 0 : job.status) === "succeeded" || (job == null ? void 0 : job.status) === "no_speech", "isResult");
+      const held = new Set(Array.isArray(previous) ? previous.filter(isResult).map(key) : []);
+      const history = [], incoming = [], retained = [];
+      for (const job of terminal) {
+        if (!isResult(job)) history.push(job);
+        else if (held.has(key(job))) retained.push(job);
+        else incoming.push(job);
+      }
+      const keep = new Set([...history, ...incoming, ...retained].slice(-historyLimit));
+      return [...pending, ...terminal.filter((job) => keep.has(job))];
     }
     __name(normalizeCloudFallbackJobs2, "normalizeCloudFallbackJobs");
     function isCloudFallbackTerminalStatus(value) {
@@ -17248,7 +17397,7 @@ var require_cloud_fallback_job_utils = __commonJS({
       CONNECTION_TICKET_PAYLOAD_LENGTH,
       normalizeConnectionTicket: normalizeConnectionTicket2,
       isConnectionTicket: isConnectionTicket2,
-      normalizeCloudFallbackStatus,
+      normalizeCloudFallbackStatus: normalizeCloudFallbackStatus2,
       normalizeCloudFallbackError,
       normalizeCloudFallbackRecordSnapshot: normalizeCloudFallbackRecordSnapshot2,
       normalizeCloudFallbackJob: normalizeCloudFallbackJob2,
@@ -21171,6 +21320,16 @@ var require_sync_lifecycle_utils = __commonJS({
           createdAt: normalizeLifecycleTimestamp(source.createdAt),
           updatedAt: normalizeLifecycleTimestamp(source.updatedAt)
         };
+        if (stage === "cloud-fallback" && source.deliveryWriteUncertain === true) normalized.deliveryWriteUncertain = true;
+        if (stage === "cloud-fallback" && /^[a-f0-9]{64}$/.test(source.fallbackDeliveryId || "")) {
+          normalized.fallbackDeliveryId = source.fallbackDeliveryId;
+          normalized.deliveryLeaseUntil = normalizeLifecycleTimestamp(source.deliveryLeaseUntil);
+          normalized.deliveryRetryAt = normalizeLifecycleTimestamp(source.deliveryRetryAt);
+          const w = source.deliveryWriter;
+          if (normalized.deliveryWriteUncertain && w && Number.isSafeInteger(w.pid) && w.pid > 0 && w.pid <= 2147483647 && typeof w.scope === "string" && /^[a-f0-9]{64}$/.test(w.scope) && typeof w.target === "string" && (!w.target || /^[a-f0-9]{64}$/.test(w.target)) && typeof w.used === "boolean") {
+            normalized.deliveryWriter = { pid: w.pid, scope: w.scope, target: w.target, used: w.used };
+          }
+        }
         if (!normalized.code) delete normalized.code;
         if (!normalized.noteTitle) delete normalized.noteTitle;
         byIdentity.set(`${bindingFingerprint}:${recordId}`, normalized);
@@ -21194,6 +21353,7 @@ var require_sync_lifecycle_utils = __commonJS({
         if (/^[a-f0-9]{64}$/.test(String(source.fallbackDeliveryId || ""))) {
           normalized.fallbackDeliveryId = source.fallbackDeliveryId;
         }
+        if (source.requiresNumberedCompletion === true) normalized.requiresNumberedCompletion = true;
         if (!normalized.noteTitle) delete normalized.noteTitle;
         byIdentity.set(`${bindingFingerprint}:${recordId}`, normalized);
       }
@@ -25932,7 +26092,7 @@ var imageOcr = require_image_ocr();
 var { createZhihuDeadline, requestZhihuOnce } = require_operator_zhihu_deadline();
 var xVideoDownload = require_x_video_download();
 var { captureArticleTransportFailure, sanitizeArticleTransportDiagnostic } = require_article_transport_diagnostic();
-var { createCloudCostPollGate, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require_cloud_cost_poll_policy();
+var { createCloudCostPollGate, createFallbackQueryCadence, isDormantCloudFailure, quietFailureObservation, isQuiescentCloudFailure } = require_cloud_cost_poll_policy();
 var { articleFailureKind, recoverMediaUpload } = require_operator_recovery();
 var { runOperatorDoubaoTask, parseOperatorDoubaoState } = require_operator_doubao_task();
 var operatorLinuxAsr = require_operator_linux_asr();
@@ -25954,7 +26114,7 @@ var {
 } = require_sync_diagnostic_reporter();
 var channelsDiagnostic = require_wechat_channels_diagnostic_utils();
 var bilibiliDiagnostic = require_bilibili_diagnostic_utils();
-var { DAILY_LIMIT, DAILY_MESSAGE, dailyLimitGate, sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure } = require_fallback_decision();
+var { DAILY_LIMIT, DAILY_MESSAGE, submissionGate, fallbackOutbox, sanitizeFallbackDecision, attachFallbackDecision, attachFallbackSubmissionFailure } = require_fallback_decision();
 var { fallbackDeliveryId, hasFallbackDeliveryMarker, markFallbackDelivery } = require_fallback_delivery_marker();
 function retainedSyncFailureDiagnostic(value, settings, preserveActiveDiagnostic = false) {
   const specific = channelsDiagnostic.sanitize(value, settings) || bilibiliDiagnostic.sanitize(value) || sanitizePlatformArticleDiagnostic(value);
@@ -26068,6 +26228,7 @@ var {
   normalizeConnectionTicket,
   isConnectionTicket,
   normalizeCloudFallbackJob,
+  normalizeCloudFallbackStatus,
   normalizeCloudFallbackJobs,
   normalizeCloudFallbackAck,
   normalizeCloudFallbackAcks,
@@ -29151,11 +29312,15 @@ function normalizeCloudFallbackSubmission(value) {
   const clientId = String(value.clientId || "").trim().slice(0, 180);
   const clientRequestId = String(value.clientRequestId || value.idempotencyKey || "").trim().slice(0, 240);
   const sourceUrl = String(value.sourceUrl || value.url || "").trim().slice(0, 4096);
+  const extra = fallbackOutbox.fields(value);
+  const fenced = Boolean(extra.recordSourceFingerprint);
+  if (fenced && (!/^[a-f0-9]{32}$/.test(value.sourceFingerprint || "") || !/^plugin-[a-f0-9]{48}$/.test(clientRequestId))) return null;
   const isUrlSource = isCloudFallbackUrlSourceType(sourceType);
-  if (!isUrlSource && (sourceType !== "uploaded_file" || !fileID || !isControlledCloudFallbackFileId(fileID)) || isUrlSource && !/^https?:\/\//i.test(sourceUrl) || !recordId || !bindingFingerprint || !clientId || !clientRequestId) return null;
+  if (!isUrlSource && (sourceType !== "uploaded_file" || !fileID && !fenced || fileID && !isControlledCloudFallbackFileId(fileID)) || isUrlSource && (!fenced || sourceUrl) && !/^https?:\/\//i.test(sourceUrl) || !recordId || !bindingFingerprint || !clientId || !clientRequestId) return null;
   return {
     sourceType,
-    ...isUrlSource ? { sourceUrl } : { fileID },
+    ...extra,
+    ...isUrlSource ? { sourceUrl: fenced ? fallbackOutbox.locator(sourceUrl) : sourceUrl } : { fileID: fenced ? fallbackOutbox.locator(fileID) : fileID },
     recordId,
     bindingFingerprint,
     clientId,
@@ -29202,12 +29367,18 @@ function dailyLimitError() {
 }
 __name(dailyLimitError, "dailyLimitError");
 function isCloudFallbackSubmissionUncertain(error) {
-  if ((error == null ? void 0 : error.code) === DAILY_LIMIT) return false;
-  if (!error || isAbortError(error)) return false;
+  if (!error || error.code === DAILY_LIMIT || error.code === "CLOUD_FALLBACK_QUEUED" || error.retryable === false || [
+    "CLOUD_FALLBACK_SOURCE_INVALID",
+    "CLOUD_FALLBACK_RETRY_REQUIRED",
+    "CLOUD_FALLBACK_DISABLED",
+    "CLOUD_FALLBACK_BINDING_REQUIRED"
+  ].includes(error.code)) return false;
+  if (error.code === "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN") return true;
+  if (isAbortError(error) && !fallbackOutbox.timedOut(error)) return false;
   const status = Number(error.statusCode || error.status) || 0;
-  if (status >= 500 || status === 0 || status === 408) return true;
-  if (status >= 400 && status < 500) return false;
-  return /network|网络|request failed|timeout|超时|连接失败|fetch/i.test(String(error.message || ""));
+  if (status >= 500 || status === 408 || status === 429) return true;
+  if (submissionGate(error).gateCode !== "CLOUD_FALLBACK_SUBMIT_FAILED") return false;
+  return status < 400;
 }
 __name(isCloudFallbackSubmissionUncertain, "isCloudFallbackSubmissionUncertain");
 function getCloudFallbackRecordRetryCount(record) {
@@ -29565,6 +29736,102 @@ function throwIfAborted(signal) {
   }
 }
 __name(throwIfAborted, "throwIfAborted");
+var deliveryWriteScopes = globalThis[/* @__PURE__ */ Symbol.for("wechat-inbox-sync.vault-writes.v2")] ||= /* @__PURE__ */ new WeakMap();
+var deliveryWriteSignals = /* @__PURE__ */ new WeakMap();
+function deliveryWritesFor(vault) {
+  let locks = deliveryWriteScopes.get(vault);
+  if (!locks) deliveryWriteScopes.set(vault, locks = /* @__PURE__ */ new Map());
+  return locks;
+}
+__name(deliveryWritesFor, "deliveryWritesFor");
+function deliveryDigest(value) {
+  return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+__name(deliveryDigest, "deliveryDigest");
+function deliveryLocation(plugin, identity) {
+  var _a, _b, _c;
+  const adapter = (_b = (_a = plugin.app) == null ? void 0 : _a.vault) == null ? void 0 : _b.adapter;
+  const inbox = normalizeConfiguredVaultPath(plugin.settings.inboxDir);
+  const root = (_c = adapter == null ? void 0 : adapter.getFullPath) == null ? void 0 : _c.call(adapter, "");
+  const client = String(plugin.settings.clientId || "").trim();
+  if (!root || !path.isAbsolute(root) || !client || !inbox || inbox.split("/").some((s) => !s || s === "." || s === ".." || /[\\:]/.test(s))) return null;
+  const base = path.resolve(root);
+  const dir = path.resolve(base, inbox);
+  if (!dir.startsWith(base + path.sep) || path.resolve(adapter.getFullPath(inbox)) !== dir) return null;
+  return { base, inbox, dir, scope: deliveryDigest([base, inbox, client, identity]) };
+}
+__name(deliveryLocation, "deliveryLocation");
+function makeDeliveryWriter(plugin, identity, slot, used) {
+  try {
+    const site = deliveryLocation(plugin, identity);
+    if (site && !slot.partial) return {
+      pid: process.pid,
+      scope: site.scope,
+      target: slot.target || "",
+      used: !!used
+    };
+  } catch (_) {
+  }
+  return null;
+}
+__name(makeDeliveryWriter, "makeDeliveryWriter");
+function oldDeliveryWriterGone(writer) {
+  if (!writer || writer.used !== false || writer.pid === process.pid) return false;
+  try {
+    process.kill(writer.pid, 0);
+  } catch (e) {
+    return (e == null ? void 0 : e.code) === "ESRCH";
+  }
+  return false;
+}
+__name(oldDeliveryWriterGone, "oldDeliveryWriterGone");
+async function proveDeliveryMissing(plugin, record, writer, signal) {
+  var _a, _b;
+  if (!oldDeliveryWriterGone(writer)) return false;
+  const vault = (_a = plugin.app) == null ? void 0 : _a.vault;
+  const adapter = vault == null ? void 0 : vault.adapter;
+  const site = deliveryLocation(plugin, fallbackDeliveryId(record));
+  if (!site || site.scope !== writer.scope || !(plugin.deliveryLayoutReady || ((_b = plugin.app.workspace) == null ? void 0 : _b.layoutReady) === true) || typeof vault.getMarkdownFiles !== "function" || typeof adapter.read !== "function" || typeof adapter.exists !== "function") return false;
+  const indexed = /* @__PURE__ */ new Set();
+  for (const f of vault.getMarkdownFiles()) {
+    const file = normalizeVaultPath(f.path);
+    if (file.startsWith(site.inbox + "/")) indexed.add(file);
+    if (indexed.size > 1024) return false;
+  }
+  const pending = [site.inbox];
+  let remaining = 2048, folders = 128;
+  const root = await fs.promises.realpath(site.base);
+  while (pending.length) {
+    throwIfAborted(signal);
+    const rel = pending.pop(), abs = path.resolve(site.base, rel);
+    if (--folders < 0 || await fs.promises.realpath(abs) !== path.resolve(root, rel) || !await adapter.exists(rel)) return false;
+    const folder = await fs.promises.opendir(abs);
+    for await (const entry of folder) {
+      throwIfAborted(signal);
+      if (--remaining < 0 || entry.isSymbolicLink()) return false;
+      const file = rel + "/" + entry.name;
+      if (entry.isDirectory()) {
+        pending.push(file);
+        continue;
+      }
+      if (!entry.isFile()) return false;
+      if (!/\.md$/i.test(file)) continue;
+      if (!indexed.delete(file) || deliveryDigest(file) === writer.target || !await adapter.exists(file) || path.resolve(adapter.getFullPath(file)) !== path.resolve(site.base, file)) return false;
+      const text = await adapter.read(file);
+      if (typeof text !== "string" || !text.trim() || hasRecordIdInFrontmatter(text, getRecordId(record)) || hasFallbackDeliveryMarker(text, record)) return false;
+    }
+  }
+  throwIfAborted(signal);
+  return !indexed.size;
+}
+__name(proveDeliveryMissing, "proveDeliveryMissing");
+function beginDeliveryCommit(signal) {
+  const slot = deliveryWriteSignals.get(signal);
+  if (!slot) return;
+  throwIfAborted(signal);
+  slot.issued = true;
+}
+__name(beginDeliveryCommit, "beginDeliveryCommit");
 function waitForPromiseWithAbort(promise, signal) {
   throwIfAborted(signal);
   if (!signal || typeof signal.addEventListener !== "function") {
@@ -42015,6 +42282,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       const layoutWorkspace = this.app && this.app.workspace;
       if (layoutWorkspace && typeof layoutWorkspace.onLayoutReady === "function") {
         layoutWorkspace.onLayoutReady(() => {
+          this.deliveryLayoutReady = true;
           setTimeout(() => {
             this.maybePromptSenseVoiceUpgrade().catch(() => {
             });
@@ -42209,8 +42477,16 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
   startAutoSync() {
     if (this.autoSyncController) this.autoSyncController.dispose();
     this.autoSyncDisposed = false;
+    const cadence = this.fallbackQueryCadence = createFallbackQueryCadence();
     this.autoSyncController = createAutoSyncController({
-      run: /* @__PURE__ */ __name(() => this.syncInbox(false, { automatic: true }), "run"),
+      nextFallbackCheck: /* @__PURE__ */ __name(() => {
+        const resumeDue = !this.fallbackResumePending ? Infinity : this.fallbackResumeAt == null ? 0 : this.fallbackResumeAt + 10 * 60 * 1e3;
+        return Math.min(cadence.deadline(), resumeDue);
+      }, "nextFallbackCheck"),
+      run: /* @__PURE__ */ __name(() => {
+        cadence.begin();
+        return this.syncInbox(false, { automatic: true });
+      }, "run"),
       canRun: /* @__PURE__ */ __name(() => !this.autoSyncDisposed && this.settings.autoSyncEnabled !== false && Boolean(this.settings.apiBase) && this.getAutoSyncBindings().length > 0 && (typeof navigator === "undefined" || navigator.onLine !== false), "canRun"),
       isBusy: /* @__PURE__ */ __name(() => Boolean(this.syncInboxPromise), "isBusy")
     });
@@ -42225,8 +42501,36 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       this.clearSyncProgressNotice();
     });
     if (typeof window !== "undefined" && typeof this.registerDomEvent === "function") {
-      this.registerDomEvent(window, "focus", () => controller.wake());
-      this.registerDomEvent(window, "online", () => controller.wake());
+      let blurredAt = null;
+      let offline = false, lastWake = -Infinity;
+      const wake = /* @__PURE__ */ __name((network = false) => {
+        const now = Date.now();
+        if (network || now < lastWake || now - lastWake >= 5 * 60 * 1e3) {
+          lastWake = now;
+          controller.wake();
+        }
+      }, "wake");
+      const resume = /* @__PURE__ */ __name((network = false) => {
+        this.fallbackResumePending = true;
+        if (network) this.fallbackResumeAt = null;
+        wake(network);
+      }, "resume");
+      this.registerDomEvent(window, "offline", () => {
+        offline = true;
+      });
+      this.registerDomEvent(window, "blur", () => {
+        blurredAt = Date.now();
+      });
+      this.registerDomEvent(window, "focus", () => {
+        const returning = blurredAt !== null && Date.now() - blurredAt >= 60 * 1e3;
+        blurredAt = null;
+        if (returning) resume();
+        else wake();
+      });
+      this.registerDomEvent(window, "online", () => {
+        resume(offline);
+        offline = false;
+      });
     }
     controller.setEnabled(this.settings.autoSyncEnabled !== false);
   }
@@ -43370,8 +43674,11 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
   }
   async persistCloudFallbackJobs(value) {
+    var _a;
     this.ensureSerializedSaveData();
-    const cloudFallbackJobs = normalizeCloudFallbackJobs(value);
+    const cloudFallbackJobs = normalizeCloudFallbackJobs(value, {
+      previous: (_a = this.settings) == null ? void 0 : _a.cloudFallbackJobs
+    });
     this.settings = { ...this.settings || {}, cloudFallbackJobs };
     if (typeof this.saveData === "function") await this.saveData(this.settings);
     return cloudFallbackJobs;
@@ -43429,7 +43736,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const submission = normalizeCloudFallbackSubmission(value);
     if (!submission) throw new Error("云端兜底待提交记录无效");
     const submissions = normalizeCloudFallbackSubmissions(this.settings && this.settings.cloudFallbackSubmissions);
-    const sameRequest = /* @__PURE__ */ __name((item) => item.bindingFingerprint === submission.bindingFingerprint && item.clientId === submission.clientId && item.recordId === submission.recordId && item.clientRequestId === submission.clientRequestId && item.sourceFingerprint === submission.sourceFingerprint, "sameRequest");
+    const sameRequest = /* @__PURE__ */ __name((item) => item.bindingFingerprint === submission.bindingFingerprint && item.clientId === submission.clientId && item.recordId === submission.recordId && (!item.recordSourceFingerprint || item.recordRetryCount === submission.recordRetryCount) && item.clientRequestId === submission.clientRequestId && item.sourceFingerprint === submission.sourceFingerprint, "sameRequest");
     return await this.persistCloudFallbackSubmissions([
       ...submissions.filter((item) => !sameRequest(item)),
       submission
@@ -43447,14 +43754,16 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     return next;
   }
   findCloudFallbackSubmission(options = {}) {
+    var _a;
     const binding = options.binding || null;
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(this.settings && this.settings.clientId || "").trim();
     const recordId = String(options.recordId || "").trim();
-    const recordRetryCount = normalizeCloudFallbackRecordRetryCount(options.retryCount);
+    const snapshot = ((_a = this.currentProcessingContext) == null ? void 0 : _a.recordId) === recordId ? this.currentProcessingContext.recordSnapshot : null;
+    const recordRetryCount = normalizeCloudFallbackRecordRetryCount(options.retryCount ?? (snapshot == null ? void 0 : snapshot.retryCount));
     const sourceType = normalizeCloudFallbackSourceType(options.sourceType);
     const sourceFingerprint = String(options.sourceFingerprint || "").trim();
-    return normalizeCloudFallbackSubmissions(this.settings && this.settings.cloudFallbackSubmissions).find((item) => item.bindingFingerprint === bindingFingerprint && item.clientId === clientId && item.recordId === recordId && (sourceType ? item.sourceType === sourceType : true) && (sourceFingerprint ? item.sourceFingerprint === sourceFingerprint : true) && (isCloudFallbackUrlSourceType(item.sourceType) || item.recordRetryCount === recordRetryCount));
+    return normalizeCloudFallbackSubmissions(this.settings && this.settings.cloudFallbackSubmissions).find((item) => item.bindingFingerprint === bindingFingerprint && item.clientId === clientId && item.recordId === recordId && (sourceType ? item.sourceType === sourceType : true) && (sourceFingerprint ? item.sourceFingerprint === sourceFingerprint : true) && (!item.recordSourceFingerprint || item.endpointHash === fallbackOutbox.endpoint(this.settings.apiBase) && (!snapshot || item.recordSourceFingerprint === cloudFallbackRecordSourceFingerprint(snapshot))) && (item.recordRetryCount === recordRetryCount || !item.recordSourceFingerprint && !(snapshot == null ? void 0 : snapshot.type) && isCloudFallbackUrlSourceType(item.sourceType)));
   }
   async upsertCloudFallbackJob(value) {
     const job = normalizeCloudFallbackJob(value);
@@ -43579,8 +43888,115 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       throw dailyLimitError();
     }
   }
-  async submitCloudFallbackJob(options = {}) {
+  pendingFallbackIntents(binding) {
+    const scope = getSyncLifecycleBindingFingerprint(binding == null ? void 0 : binding.token);
+    const client = this.settings.clientId;
+    return normalizeCloudFallbackSubmissions(this.settings.cloudFallbackSubmissions).filter((item) => item.recordSourceFingerprint && item.bindingFingerprint === scope && item.clientId === client);
+  }
+  async finishFallbackIntent(item, binding, job, code = "") {
+    const marker = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts).find((x) => x.bindingFingerprint === item.bindingFingerprint && x.recordId === item.recordId && x.attemptId === item.sourceAttemptId && x.stage !== "committed");
+    if (marker && marker.stage !== "cloud-fallback") {
+      if (job || code) {
+        await this.upsertPendingSyncLifecycleAttempt(binding, {
+          recordId: item.recordId,
+          attemptId: item.sourceAttemptId,
+          stage: job ? "cloud-fallback" : "failed",
+          code: job ? "CLOUD_FALLBACK_" + job.jobId : code
+        });
+      } else {
+        await this.clearPendingSyncLifecycleAttempt(binding, item.recordId);
+      }
+    }
+    await this.clearCloudFallbackSubmission(item);
+  }
+  async flushFallbackIntents(binding, records, jobs) {
     var _a;
+    const pending = this.pendingFallbackIntents(binding);
+    const held = /* @__PURE__ */ new Set();
+    if (!pending.length) return held;
+    const known = [...jobs || [], ...normalizeCloudFallbackJobs(this.settings.cloudFallbackJobs)];
+    let budget = 3;
+    for (const item of pending.sort((a, b) => a.notBefore - b.notBefore)) {
+      const { recordId, sourceType, recordRetryCount } = item;
+      const record = records.find((row) => getRecordId(row) === recordId);
+      const key = this.getAutoSyncRecordKey(binding, recordId);
+      const stopped = /* @__PURE__ */ __name(() => {
+        var _a2, _b;
+        return this.autoSyncDisposed || this.settings.cloudFallbackEnabled !== true || binding.enabled === false || binding.status === "unbound" || !this.getActiveBindings().some((x) => x.token === binding.token) || this.settings.clientId !== item.clientId || fallbackOutbox.endpoint(this.settings.apiBase) !== item.endpointHash || this.backgroundSyncActive && this.settings.autoSyncEnabled === false || this.getPendingStoppedTranscriptionDeletes().has(recordId) || ((_a2 = this.settings.autoSyncStoppedRecords) == null ? void 0 : _a2.includes(key)) || ((_b = this.settings.locallyQuarantinedRecordIds) == null ? void 0 : _b.includes(recordId));
+      }, "stopped");
+      try {
+        const job = known.find((x) => fallbackOutbox.sameJob(x, item));
+        if (job && (!record || getCloudFallbackRecordRetryCount(record) === recordRetryCount)) {
+          await this.finishFallbackIntent(item, binding, job);
+          held.add(recordId);
+          continue;
+        }
+        if (record && (getCloudFallbackRecordRetryCount(record) !== recordRetryCount || cloudFallbackRecordSourceFingerprint(record) !== item.recordSourceFingerprint || item.sourceAttemptId && record.syncAttemptId && item.sourceAttemptId !== record.syncAttemptId || !["pending", "processing"].includes(record.status || "pending"))) {
+          await this.finishFallbackIntent(item, binding);
+          continue;
+        }
+        if (record && this.settings.cloudFallbackEnabled !== true || this.findCompletedSyncReceipt(binding, recordId) || ((_a = this.settings.autoSyncStoppedRecords) == null ? void 0 : _a.includes(key)) || this.getPendingStoppedTranscriptionDeletes().has(recordId)) {
+          await this.finishFallbackIntent(item, binding);
+          continue;
+        }
+        held.add(recordId);
+        if (stopped() || item.notBefore > Date.now() || budget <= 0) continue;
+        const isUrl = isCloudFallbackUrlSourceType(sourceType);
+        const meta = (record == null ? void 0 : record.metadata) || {};
+        const candidates = isUrl ? [item.sourceUrl, meta.url, meta.originalUrl, record == null ? void 0 : record.content] : [item.fileID, record == null ? void 0 : record.fileID, meta.fileID, meta.audioFileID];
+        const source = candidates.find((value) => value && this.buildCloudFallbackSourceFingerprint({
+          sourceType,
+          recordId,
+          sourceUrl: value
+        }) === item.sourceFingerprint);
+        if (!source) {
+          if (record) {
+            await this.finishFallbackIntent(item, binding);
+            held.delete(recordId);
+          }
+          continue;
+        }
+        this.assertNewFallbackAllowed(binding, recordId);
+        budget--;
+        const gate = await this.evaluateCloudFallbackUserGate({
+          binding,
+          requireTranscriptionComponent: item.requiresASR,
+          requireDouyinLogin: sourceType === "douyin_url",
+          requireDouyinResolver: sourceType === "douyin_url"
+        });
+        if (stopped()) continue;
+        if (!gate.allowed) {
+          await this.rememberCloudFallbackSubmission({ ...item, ...fallbackOutbox.defer(item, "GATE") });
+          continue;
+        }
+        await this.submitCloudFallbackJob({
+          binding,
+          recordId,
+          retryCount: recordRetryCount,
+          sourceType,
+          clientRequestId: item.clientRequestId,
+          ...isUrl ? { sourceUrl: source } : { fileID: source },
+          recovery: item
+        });
+      } catch (error) {
+        if (["CLOUD_FALLBACK_QUEUED", "FALLBACK_INTENT_STORAGE_FAILED"].includes(error == null ? void 0 : error.code) || isAbortError(error) || isCloudFallbackSubmissionUncertain(error)) continue;
+        const stale = [
+          "RECORD_NOT_FOUND",
+          "RECORD_NOT_PENDING",
+          "RECORD_GENERATION_CONFLICT",
+          "SOURCE_ATTEMPT_CONFLICT",
+          "RECORD_SOURCE_CONFLICT",
+          "SOURCE_FINGERPRINT_CONFLICT"
+        ].includes(error == null ? void 0 : error.code);
+        const decision = sanitizeFallbackDecision({ status: "not_submitted", code: error == null ? void 0 : error.code });
+        await this.finishFallbackIntent(item, binding, null, stale ? "" : decision.code).catch(() => {
+        });
+      }
+    }
+    return held;
+  }
+  async submitCloudFallbackJob(options = {}) {
+    var _a, _b, _c, _d, _e, _f;
     if (this.settings.cloudFallbackEnabled !== true) {
       const error = new Error("云端兜底尚未启用");
       error.code = "CLOUD_FALLBACK_DISABLED";
@@ -43629,13 +44045,20 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       recordId
     });
     const processingContext = ((_a = this.currentProcessingContext) == null ? void 0 : _a.recordId) === recordId ? this.currentProcessingContext : null;
+    if (processingContext == null ? void 0 : processingContext.submissionRejected) throw processingContext.submissionRejected;
+    if (processingContext) processingContext.fallbackAttempted = true;
     const retryCount = options.retryCount === void 0 && (processingContext == null ? void 0 : processingContext.recordSnapshot) ? getCloudFallbackRecordRetryCount(processingContext.recordSnapshot) : Math.max(0, Math.floor(Number(options.retryCount) || 0));
     const pendingSubmission = recordId ? this.findCloudFallbackSubmission({ binding, recordId, retryCount, sourceType, sourceFingerprint }) : null;
-    if (!pendingSubmission) this.assertNewFallbackAllowed(binding, recordId);
+    const recovery = options.recovery;
+    if (recovery && (!pendingSubmission || recovery.clientRequestId !== pendingSubmission.clientRequestId || recovery.recordSourceFingerprint !== pendingSubmission.recordSourceFingerprint || recovery.sourceAttemptId !== pendingSubmission.sourceAttemptId)) throw createAbortError();
+    if (!pendingSubmission || pendingSubmission.recordSourceFingerprint) this.assertNewFallbackAllowed(binding, recordId);
+    if ((pendingSubmission == null ? void 0 : pendingSubmission.recordSourceFingerprint) && !recovery) {
+      throw Object.assign(new Error("提交待确认，将在同步时自动核对。"), { code: "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN" });
+    }
     const scopedJobs = normalizeCloudFallbackJobs(this.settings && this.settings.cloudFallbackJobs).filter((item) => item.bindingFingerprint === bindingFingerprint && item.clientId === clientId && item.recordId === recordId && item.sourceType === sourceType && item.sourceFingerprint === sourceFingerprint && isCloudFallbackJobForRecord(item, { retryCount }));
     const hasCancelledJob = scopedJobs.some((item) => item.status === "cancelled");
     const explicitClientRequestId = String(options.clientRequestId || options.idempotencyKey || "").trim();
-    if (hasCancelledJob && !explicitClientRequestId && options.retry !== true && retryCount <= 0) {
+    if (hasCancelledJob && (recovery || !explicitClientRequestId && options.retry !== true && retryCount <= 0)) {
       const error = new Error("该云端兜底任务已取消，请明确发起新的重试");
       error.code = "CLOUD_FALLBACK_RETRY_REQUIRED";
       throw error;
@@ -43646,6 +44069,10 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       recordRetryCount: retryCount,
       ...(processingContext == null ? void 0 : processingContext.attemptId) && /^[A-Za-z0-9_-]{8,128}$/.test(String(processingContext.attemptId)) ? { sourceAttemptId: String(processingContext.attemptId) } : {},
       ...(processingContext == null ? void 0 : processingContext.recordSnapshot) ? { recordSourceFingerprint: cloudFallbackRecordSourceFingerprint(processingContext.recordSnapshot) } : {},
+      ...recovery ? {
+        recordSourceFingerprint: recovery.recordSourceFingerprint,
+        ...recovery.sourceAttemptId ? { sourceAttemptId: recovery.sourceAttemptId } : {}
+      } : {},
       clientRequestId: explicitClientRequestId || pendingSubmission && pendingSubmission.clientRequestId || this.buildCloudFallbackClientRequestId({
         ...options,
         sourceType,
@@ -43683,31 +44110,64 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       sourceFingerprint,
       clientRequestId: requestBody.clientRequestId,
       recordRetryCount: retryCount,
+      ...requestBody.recordSourceFingerprint ? {
+        recordSourceFingerprint: requestBody.recordSourceFingerprint,
+        sourceAttemptId: requestBody.sourceAttemptId,
+        endpointHash: fallbackOutbox.endpoint(this.settings.apiBase),
+        requiresASR: recovery ? recovery.requiresASR : !sourceType.endsWith("_article") && options.requireTranscriptionComponent !== false,
+        ...fallbackOutbox.defer(pendingSubmission)
+      } : {},
       createdAt: pendingSubmission && pendingSubmission.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
     }) : null;
-    if (submission) await this.rememberCloudFallbackSubmission(submission);
-    let payload;
-    try {
-      payload = await this.requestFallbackCreation("/transcriptions/fallback/jobs", requestBody, binding);
-    } catch (error) {
-      if (submission && isCloudFallbackSubmissionUncertain(error)) {
-        error.code = "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN";
-        error.message = "云端兜底提交结果待确认，插件会继续查询，请勿重复上传。";
-        throw error;
+    if (recordId && !submission) throw Object.assign(new Error("待提交记录无效"), { code: "CLOUD_FALLBACK_SOURCE_INVALID" });
+    if (submission) {
+      const previous = this.settings.cloudFallbackSubmissions;
+      try {
+        await this.rememberCloudFallbackSubmission(submission);
+      } catch (storageError) {
+        if ((_b = this.settings.cloudFallbackSubmissions) == null ? void 0 : _b.some((x) => x.clientRequestId === submission.clientRequestId)) {
+          this.settings.cloudFallbackSubmissions = this.settings.cloudFallbackSubmissions.filter((x) => x.clientRequestId !== submission.clientRequestId || x.bindingFingerprint !== bindingFingerprint).concat((previous || []).filter((x) => x.clientRequestId === submission.clientRequestId && x.bindingFingerprint === bindingFingerprint));
+        }
+        throw Object.assign(
+          storageError,
+          { code: "FALLBACK_INTENT_STORAGE_FAILED", retryable: false }
+        );
       }
-      if (submission && !isCloudFallbackSubmissionUncertain(error)) {
-        await this.clearCloudFallbackSubmission({
-          bindingFingerprint,
-          clientId,
-          recordId,
-          recordRetryCount: retryCount,
-          clientRequestId: requestBody.clientRequestId
-        });
-      }
-      throw error;
     }
-    const data = payload && payload.data ? payload.data : payload;
+    let data;
+    let timer;
+    try {
+      if (this.autoSyncDisposed || ((_c = options.signal) == null ? void 0 : _c.aborted) && !fallbackOutbox.watchdog(options.signal) || this.getPendingStoppedTranscriptionDeletes().has(recordId) || (submission == null ? void 0 : submission.recordSourceFingerprint) && (this.settings.clientId !== clientId || this.settings.cloudFallbackEnabled !== true || fallbackOutbox.endpoint(this.settings.apiBase) !== submission.endpointHash || ((_d = this.settings.autoSyncStoppedRecords) == null ? void 0 : _d.includes(this.getAutoSyncRecordKey(binding, recordId))))) throw createAbortError();
+      const payload = await Promise.race([
+        this.requestFallbackCreation("/transcriptions/fallback/jobs", requestBody, binding, { timeoutMs: 3e4 }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("提交超时"), { code: "ETIMEDOUT" })), 3e4);
+        })
+      ]);
+      data = payload && payload.data ? payload.data : payload;
+      if (!normalizeCloudFallbackJob({ ...data, sourceType, recordId }) || (submission == null ? void 0 : submission.recordSourceFingerprint) && normalizeCloudFallbackStatus(data.status) !== data.status || data.recordId && data.recordId !== recordId || data.recordRetryCount != null && Number(data.recordRetryCount) !== retryCount || data.recordSourceFingerprint && requestBody.recordSourceFingerprint && data.recordSourceFingerprint !== requestBody.recordSourceFingerprint) {
+        throw Object.assign(new Error("未收到匹配的任务回执"), { code: "INVALID_FALLBACK_RESPONSE" });
+      }
+    } catch (error) {
+      const stopped = !this.autoSyncDisposed && (((_e = options.signal) == null ? void 0 : _e.aborted) && !fallbackOutbox.watchdog(options.signal) || this.getPendingStoppedTranscriptionDeletes().has(recordId) || this.settings.cloudFallbackEnabled !== true || ((_f = this.settings.autoSyncStoppedRecords) == null ? void 0 : _f.includes(this.getAutoSyncRecordKey(binding, recordId))));
+      if (submission && !stopped && (isCloudFallbackSubmissionUncertain(error) || isAbortError(error) && !Number((error == null ? void 0 : error.statusCode) || (error == null ? void 0 : error.status)))) {
+        const lastCode = fallbackOutbox.reason(error);
+        if (submission.recordSourceFingerprint) {
+          await this.rememberCloudFallbackSubmission({ ...submission, lastCode }).catch(() => {
+          });
+        }
+        throw Object.assign(
+          new Error("云端兜底提交结果待确认，将自动核对，请勿重复上传。"),
+          { code: "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN", submissionReason: lastCode }
+        );
+      }
+      if (processingContext && !stopped) processingContext.submissionRejected = error;
+      if (submission && !recovery) await this.clearCloudFallbackSubmission(submission);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
     const job = normalizeCloudFallbackJob({
       ...data,
       recordId: data && data.recordId || requestBody.recordId,
@@ -43726,13 +44186,8 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     this.rememberCloudFallbackJobContext(job, { recordId, binding });
     try {
       await this.upsertCloudFallbackJob(job);
-      await this.clearCloudFallbackSubmission({
-        bindingFingerprint,
-        clientId,
-        recordId,
-        recordRetryCount: retryCount,
-        clientRequestId: requestBody.clientRequestId
-      });
+      if (submission == null ? void 0 : submission.recordSourceFingerprint) await this.finishFallbackIntent(submission, binding, job);
+      else if (submission) await this.clearCloudFallbackSubmission(submission);
     } catch (error) {
       const queued = createCloudFallbackPendingError(job, "", "云端已接收任务；本地恢复信息保存失败，将重新领取云端结果");
       queued.persistenceWarning = true;
@@ -43741,7 +44196,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     if (this.autoSyncController && typeof this.autoSyncController.wake === "function") {
       this.autoSyncController.wake();
     }
-    if (options.signal && options.signal.aborted) {
+    if (options.signal && options.signal.aborted && !fallbackOutbox.watchdog(options.signal) && !this.autoSyncDisposed) {
       try {
         await this.cancelCloudFallbackJob(job.jobId, binding);
       } catch (cancelError) {
@@ -43754,6 +44209,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       }
       throw createAbortError();
     }
+    if (processingContext) processingContext.acceptedFallback = job;
     if (job.status === "succeeded") {
       throw createCloudFallbackPendingError(job, "", "云端结果已就绪，正在领取并保存到 Obsidian");
     }
@@ -43845,7 +44301,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
     return { acknowledged };
   }
-  async discoverCloudFallbackJobs(binding, { force = false, signature = "" } = {}) {
+  async discoverCloudFallbackJobs(binding, { force = false, signature = "", cadence = null } = {}) {
     var _a, _b;
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(((_a = this.settings) == null ? void 0 : _a.clientId) || "").trim();
@@ -43856,7 +44312,21 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     let fullScan = !cursor;
     this.cloudCostPollGate ||= createCloudCostPollGate();
     const pollKey = `recovery:${((_b = this.settings) == null ? void 0 : _b.apiBase) || ""}:${key}`;
-    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: force || this.backgroundSyncActive !== true })) {
+    this.fallbackVisits ||= /* @__PURE__ */ new Map();
+    const visit = Date.now();
+    if (this.fallbackResumePending && (this.fallbackResumeAt == null || visit < this.fallbackResumeAt || visit - this.fallbackResumeAt >= 10 * 60 * 1e3)) {
+      this.fallbackResumeAt = visit;
+      this.fallbackResumePending = false;
+    }
+    const previous = this.fallbackVisits.get(pollKey);
+    if (this.fallbackVisits.size >= 1e3 && previous == null) this.fallbackVisits.clear();
+    this.fallbackVisits.set(pollKey, visit);
+    const resumed = previous != null && visit - previous >= 15 * 60 * 1e3;
+    signature = JSON.stringify([signature, this.fallbackResumeAt ?? null]);
+    if (cadence == null ? void 0 : cadence.defer(this.fallbackResumeAt, resumed || !!cursor)) {
+      return { jobs: [], invalidatedJobIds: [], statusSnapshots: /* @__PURE__ */ new Map(), waitingDeferred: true };
+    }
+    if (!cursor && !this.cloudCostPollGate.shouldPoll(pollKey, { signature, force: resumed || force || this.backgroundSyncActive !== true })) {
       return { jobs: [], invalidatedJobIds: [], statusSnapshots: /* @__PURE__ */ new Map(), deferred: true };
     }
     const jobs = [], invalidatedJobIds = [], statusSnapshots = /* @__PURE__ */ new Map();
@@ -43926,7 +44396,65 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         }
       }
     }
-    const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery }) : {};
+    const hints = records.filter((r) => {
+      var _a2;
+      return (_a2 = r == null ? void 0 : r.metadata) == null ? void 0 : _a2.cloudFallbackJobId;
+    }).map((r) => [
+      getRecordId(r),
+      r.retryCount,
+      r.syncAttemptId,
+      r.metadata.cloudFallbackJobId,
+      r.metadata.cloudFallbackDeliveryKey,
+      r.metadata.cloudFallbackStatus
+    ]);
+    const signature = hints.length ? crypto.createHash("sha256").update(JSON.stringify(hints)).digest("hex") : "";
+    let cadence = null;
+    if (this.fallbackQueryCadence) {
+      const scoped = allJobs.filter((j) => j.bindingFingerprint === scope && j.clientId === client && j.status !== "acknowledged");
+      const waiting = scoped.filter((j) => !isQuiescentCloudFailure(j));
+      const ids = new Set(records.map(getRecordId));
+      const intents = Array.isArray(pending) ? pending.map(normalizeCloudFallbackSubmission) : [];
+      const mine = intents.filter((i) => i && i.bindingFingerprint === scope && i.clientId === client);
+      const now = Date.now();
+      const visible = waiting.some((j) => ids.has(j.recordId));
+      const dueAt = mine.reduce((next, i) => i.recordSourceFingerprint && (i.sourceUrl || i.fileID || ids.has(i.recordId)) ? Math.min(next, i.notBefore || 0) : next, Infinity);
+      const eligible = !!(scope && client && base && forceRecovery && (!pending || Array.isArray(pending)) && (waiting.length || mine.length)) && intents.every((i, n) => i && (mine.includes(i) || (checkedSubmissions == null ? void 0 : checkedSubmissions.get(pending[n])) === base)) && waiting.every((j) => /^[a-f0-9]{64}$/.test(j.deliveryKey || "") && ["queued", "acquiring", "transcribing", "submitting"].includes(j.status) && !(Date.parse(j.syncLeaseUntil) > now)) && !(this.settings.cloudFallbackPendingAcks || []).some((a) => a.bindingFingerprint === scope && a.clientId === client);
+      const digest = eligible ? crypto.createHash("sha256").update(JSON.stringify([
+        records.map((r) => {
+          var _a2, _b2, _c2;
+          return [
+            getRecordId(r),
+            r.retryCount,
+            r.syncAttemptId,
+            cloudFallbackRecordSourceFingerprint(r),
+            (_a2 = r.metadata) == null ? void 0 : _a2.cloudFallbackJobId,
+            (_b2 = r.metadata) == null ? void 0 : _b2.cloudFallbackStatus,
+            (_c2 = r.metadata) == null ? void 0 : _c2.cloudFallbackDeliveryKey
+          ];
+        }),
+        scoped.map((j) => [j.jobId, j.deliveryKey, j.recordRetryCount, j.status, j.updatedAt, j.attemptId]),
+        mine.map((i) => [
+          i.clientRequestId,
+          i.recordId,
+          i.recordRetryCount,
+          i.recordSourceFingerprint,
+          i.sourceFingerprint,
+          i.sourceAttemptId,
+          i.endpointHash,
+          i.attempts,
+          i.notBefore
+        ])
+      ])).digest("hex") : "";
+      cadence = this.fallbackQueryCadence.plan(JSON.stringify([base, scope, client]), {
+        automatic: this.backgroundSyncActive === true,
+        digest,
+        visible,
+        dueAt,
+        eligible,
+        waiting: waiting.length || mine.length
+      });
+    }
+    const discovery = typeof this.discoverCloudFallbackJobs === "function" ? await this.discoverCloudFallbackJobs(binding, { force: forceRecovery, signature, cadence }) : {};
     if (discovery.fullScan && checkedSubmissions && ((_d = this.settings) == null ? void 0 : _d.apiBase) === base) {
       for (const item of own) checkedSubmissions.set(item, base);
     }
@@ -43934,6 +44462,12 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const deniedIds = recovered.filter((job) => isDailyLimitReceipt(job) && job.bindingFingerprint === scope && job.clientId === client).map((job) => job.recordId);
     const discovered = recovered.filter((job) => !isDailyLimitReceipt(job));
     const invalidated = new Set(discovery.invalidatedJobIds || []);
+    if (discovery.fullScan && scope && client) {
+      const live = new Set(recovered.map((job) => job.jobId));
+      for (const job of allJobs) {
+        if (job.bindingFingerprint === scope && job.clientId === client && job.deliveryKey && ["succeeded", "no_speech"].includes(job.status) && Date.parse(job.expiresAt) <= Date.now() && !live.has(job.jobId)) invalidated.add(job.jobId);
+      }
+    }
     const discoveryBinding = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const discoveryClient = String(((_e = this.settings) == null ? void 0 : _e.clientId) || "").trim();
     allJobs = allJobs.filter((job) => !(job.bindingFingerprint === discoveryBinding && job.clientId === discoveryClient && invalidated.has(job.jobId)));
@@ -43948,7 +44482,10 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         });
       });
       const foundIds = new Set(discovered.map((job) => [job.bindingFingerprint, job.clientId, job.jobId].join(":")));
-      allJobs = normalizeCloudFallbackJobs([...discovered, ...allJobs.filter((job) => !foundIds.has([job.bindingFingerprint, job.clientId, job.jobId].join(":")))]);
+      allJobs = normalizeCloudFallbackJobs([
+        ...discovered,
+        ...allJobs.filter((job) => !foundIds.has([job.bindingFingerprint, job.clientId, job.jobId].join(":")))
+      ], { forDelivery: true });
     }
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     const clientId = String(this.settings && this.settings.clientId || "").trim();
@@ -43958,6 +44495,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       return !currentRecord || isCloudFallbackJobForRecord(job, currentRecord);
     })());
     if (!currentJobs.length) {
+      cadence == null ? void 0 : cadence.finish(discovery.fullScan && !invalidated.size && !recovered.length);
       await this.rememberDailyLimits(binding, deniedIds);
       if (invalidated.size) await this.persistCloudFallbackJobs(allJobs);
       return { records, jobs: [] };
@@ -43965,7 +44503,12 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     let refreshedJobs = [];
     let reusedStatusReads = 0;
     let changed = discovered.length > 0 || invalidated.size > 0;
+    let healthy = discovery.fullScan && !invalidated.size;
     for (const current of currentJobs) {
+      if (discovery.waitingDeferred === true) {
+        refreshedJobs.push(current);
+        continue;
+      }
       if (canReuseCloudFallbackStatusSnapshot(current, (_f = discovery.statusSnapshots) == null ? void 0 : _f.get(current.jobId))) {
         refreshedJobs.push(current);
         reusedStatusReads += 1;
@@ -43997,11 +44540,13 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
           sourceFingerprint: current.sourceFingerprint,
           syncAttemptId: current.syncAttemptId,
           syncLeaseUntil: current.syncLeaseUntil,
+          expiresAt: (data == null ? void 0 : data.expiresAt) || current.expiresAt,
           recordSnapshot: current.recordSnapshot,
           recordRetryCount: current.recordRetryCount,
           deliveryKey: (data == null ? void 0 : data.deliveryKey) || current.deliveryKey,
           recordSourceFingerprint: (data == null ? void 0 : data.recordSourceFingerprint) || current.recordSourceFingerprint
         });
+        if (!refreshed || (payload == null ? void 0 : payload.success) === false || !(data == null ? void 0 : data.status)) healthy = false;
         if (refreshed) {
           refreshedJobs.push(refreshed);
           changed = changed || JSON.stringify(refreshed) !== JSON.stringify(current);
@@ -44009,9 +44554,11 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
           refreshedJobs.push(current);
         }
       } catch (error) {
+        healthy = false;
         refreshedJobs.push(current);
       }
     }
+    cadence == null ? void 0 : cadence.finish(healthy && refreshedJobs.every((j) => isQuiescentCloudFailure(j) || ["queued", "acquiring", "transcribing", "submitting"].includes(j.status) && discovered.some((d) => d.jobId === j.jobId && d.status === j.status && sameCloudFallbackDelivery(d, j))));
     const refused = refreshedJobs.filter(isDailyLimitReceipt);
     await this.rememberDailyLimits(binding, [...deniedIds, ...refused.map((job) => job.recordId)]);
     if (refused.length) refreshedJobs = refreshedJobs.filter((job) => !isDailyLimitReceipt(job));
@@ -44300,7 +44847,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     };
   }
   showSyncProgress(progress = {}) {
+    var _a;
     if (this.autoSyncDisposed) return;
+    if (((_a = progress.signal) == null ? void 0 : _a.aborted) && deliveryWriteSignals.has(progress.signal)) return;
     const progressWatch = this.activeRecordProgressWatch;
     if (progressWatch && typeof progressWatch.touch === "function") progressWatch.touch();
     if (this.backgroundSyncActive && ["fetching", "empty"].includes(progress.stage)) return;
@@ -45784,6 +46333,7 @@ ${installation}`, "sync-install-diagnostic.txt");
     try {
       const job = await this.submitCloudFallbackJob({
         sourceType: "xiaohongshu_url",
+        requireTranscriptionComponent,
         sourceUrl: url,
         recordId: getRecordId(record),
         retryCount: record && record.retryCount,
@@ -45804,7 +46354,7 @@ ${installation}`, "sync-install-diagnostic.txt");
     } catch (error) {
       if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
       if (error && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error.code)) throw error;
-      return dailyLimitGate(error) || { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
+      return submissionGate(error);
     }
   }
   // WeChat answers a captcha page to the user's network; the operator node
@@ -45849,7 +46399,7 @@ ${installation}`, "sync-install-diagnostic.txt");
       );
     } catch (error) {
       if (error && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error.code)) throw error;
-      return dailyLimitGate(error) || { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
+      return submissionGate(error);
     }
   }
   async maybeSubmitPlatformArticleCloudFallback(record, {
@@ -45891,7 +46441,7 @@ ${installation}`, "sync-install-diagnostic.txt");
       throw createCloudFallbackPendingError(job, localError, `云端已接收任务，正在由运营节点提取${label}正文`);
     } catch (error) {
       if (error && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error.code)) throw error;
-      return dailyLimitGate(error) || { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网，稍后重试。" };
+      return submissionGate(error);
     }
   }
   openTranscriptionSetupSettings() {
@@ -48339,6 +48889,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     if (this.settings.cloudFallbackEnabled !== true) return null;
     const pending = this.findCloudFallbackSubmission(options);
     if (!pending) return null;
+    if (pending.recordSourceFingerprint) {
+      throw Object.assign(new Error("提交待确认，将在同步时自动核对。"), { code: "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN" });
+    }
     throwIfAborted(options.signal || null);
     let job;
     try {
@@ -48380,7 +48933,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     var _a;
     const provider = this.settings.aiProvider;
     const runLocalWithCloudFallback = /* @__PURE__ */ __name(async ({ sourcePrefix = "", includeQualityDetails = false } = {}) => {
-      var _a2, _b, _c, _d;
+      var _a2, _b, _c, _d, _e, _f;
       const preserveLocalMedia = options.preserveLocalMediaForCloudFallback === true;
       let retainedInputPath = "";
       const localOptions = {
@@ -48394,6 +48947,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           }, "onInputPathReady")
         } : {}
       };
+      if (((_a2 = this.currentProcessingContext) == null ? void 0 : _a2.recordId) === options.recordId && options.recordId) {
+        this.currentProcessingContext.localAsrAttempted = true;
+      }
       const resumedSubmission = await this.resumePendingCloudFallbackSubmission(options);
       if (resumedSubmission) return resumedSubmission;
       try {
@@ -48407,12 +48963,16 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           ...Array.isArray(normalizedResult.transcriptionSegments) && normalizedResult.transcriptionSegments.length ? { transcriptionSegments: normalizedResult.transcriptionSegments } : {}
         };
       } catch (error) {
-        if (isAbortError(error) && !isRetryableTranscriptionError(error) || ((_a2 = options.signal) == null ? void 0 : _a2.aborted)) throw createAbortError();
+        if (fallbackOutbox.watchdog(options.signal) && !this.autoSyncDisposed && !fallbackOutbox.excluded(error) && !isSetupRequired(error) && !this.getPendingStoppedTranscriptionDeletes().has(options.recordId)) {
+          options = { ...options, signal: null };
+          if (isAbortError(error)) error = Object.assign(new Error("本地转写超时"), { code: "RECORD_PROCESSING_TIMEOUT" });
+        }
+        if (isAbortError(error) && !isRetryableTranscriptionError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted)) throw createAbortError();
         const xiaohongshuSourceUrl = String(options.sourceUrl || "").trim();
         const isXiaohongshuFailure = isXiaohongshuUrl(xiaohongshuSourceUrl) || isXiaohongshuMediaUrl(audioUrl) || isRetryableXiaohongshuContentError(error);
         const sourceUrl = String(options.sourceUrl || "").trim();
         const fallbackSourceType = isDouyinUrl(sourceUrl) ? "douyin_url" : isXiaohongshuUrl(sourceUrl) ? "xiaohongshu_url" : isWechatChannelsUrl(sourceUrl) ? "wechat_channels_url" : isBilibiliUrl(sourceUrl) ? "bilibili_url" : isXiaoyuzhouUrl(sourceUrl) ? "xiaoyuzhou_url" : "";
-        if (fallbackSourceType && this.settings.cloudFallbackEnabled === true && options.binding && !(error && (error.linkExpired === true || error.code === "XIAOHONGSHU_LINK_UNAVAILABLE" || error.code === "XIAOHONGSHU_REDNOTE_REDIRECT")) && error && error.transcriptionSetupRequired !== true && error.channelsTerminal !== true && !isSetupRequired(error) && error.code !== "TRANSCRIPTION_NO_SPEECH" && !(isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted))) {
+        if (fallbackSourceType && this.settings.cloudFallbackEnabled === true && options.binding && !(error && (error.linkExpired === true || error.code === "XIAOHONGSHU_LINK_UNAVAILABLE" || error.code === "XIAOHONGSHU_REDNOTE_REDIRECT")) && error && !fallbackOutbox.excluded(error) && !isSetupRequired(error) && error.code !== "TRANSCRIPTION_NO_SPEECH" && !(isAbortError(error) || ((_c = options.signal) == null ? void 0 : _c.aborted))) {
           const gate = await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding: options.binding, requireDouyinLogin: true, requireDouyinResolver: true, featureName: "抖音云端兜底" } : { binding: options.binding, featureName: "小红书云端兜底" });
           if (gate.allowed) {
             try {
@@ -48439,7 +48999,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
               throw createCloudFallbackPendingError(job, error && error.message);
             } catch (fallbackError) {
               if (fallbackError && fallbackError.code === "CLOUD_FALLBACK_QUEUED") throw fallbackError;
-              if (isAbortError(fallbackError) || ((_c = options.signal) == null ? void 0 : _c.aborted)) throw createAbortError();
+              if (isAbortError(fallbackError) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw createAbortError();
               if (isCloudFallbackSubmissionUncertain(fallbackError)) {
                 fallbackError.code = "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN";
                 fallbackError.message = "本地转写失败，云端兜底提交结果暂未确认；重试时会沿用同一链接和幂等请求号，避免重复建单。";
@@ -48457,8 +49017,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           if (isXiaohongshuMediaFailure(error)) throw createXiaohongshuMediaUnavailableError(error);
           throw error;
         }
-        if (isRetryableTranscriptionError(error)) throw error;
-        if (preserveLocalMedia && retainedInputPath && this.settings.cloudFallbackEnabled === true && !sourceUrl) {
+        const controlledFileId = String(options.fileID || options.audioFileID || "").trim();
+        const controlled = !sourceUrl && this.settings.cloudFallbackEnabled === true && ((_e = options.binding) == null ? void 0 : _e.token) && options.recordId && isControlledCloudFallbackFileId(controlledFileId) && !isSetupRequired(error) && !isAbortError(error) && !fallbackOutbox.excluded(error);
+        if (isRetryableTranscriptionError(error) && !controlled) throw error;
+        if (preserveLocalMedia && retainedInputPath && this.settings.cloudFallbackEnabled === true && !sourceUrl && !fallbackOutbox.excluded(error)) {
           let uploadedArtifactReady = false;
           try {
             const uploaded = await this.uploadLocalMediaForCloudFallback(retainedInputPath, {
@@ -48477,22 +49039,6 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
               fileID: uploaded.fileID,
               recordId: options.recordId,
               retryCount
-            });
-            await this.rememberCloudFallbackSubmission({
-              sourceType: "uploaded_file",
-              fileID: uploaded.fileID,
-              recordId: options.recordId,
-              bindingFingerprint: getSyncLifecycleBindingFingerprint((options.binding || {}).token),
-              clientId,
-              sourceFingerprint: this.buildCloudFallbackSourceFingerprint({
-                sourceType: "uploaded_file",
-                fileID: uploaded.fileID,
-                recordId: options.recordId
-              }),
-              clientRequestId,
-              recordRetryCount: retryCount,
-              createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-              updatedAt: (/* @__PURE__ */ new Date()).toISOString()
             });
             const job = await this.submitCloudFallbackJob({
               sourceType: "uploaded_file",
@@ -48518,7 +49064,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             throw createCloudFallbackPendingError(job, error && error.message);
           } catch (fallbackError) {
             if (fallbackError && fallbackError.code === "CLOUD_FALLBACK_QUEUED") throw fallbackError;
-            if (isAbortError(fallbackError) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw createAbortError();
+            if (isAbortError(fallbackError) || ((_f = options.signal) == null ? void 0 : _f.aborted)) throw createAbortError();
             if ((fallbackError == null ? void 0 : fallbackError.code) === DAILY_LIMIT) throw attachFallbackSubmissionFailure(error, fallbackError);
             if (uploadedArtifactReady && isCloudFallbackSubmissionUncertain(fallbackError)) {
               fallbackError.code = "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN";
@@ -48527,8 +49073,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             if (uploadedArtifactReady) attachFallbackSubmissionFailure(error, fallbackError);
           }
         }
-        const controlledFileId = String(options.fileID || options.audioFileID || "").trim();
-        if (this.settings.cloudFallbackEnabled === true && controlledFileId && isControlledCloudFallbackFileId(controlledFileId)) {
+        if (controlled) {
+          const gate = await this.evaluateCloudFallbackUserGate({ binding: options.binding });
+          if (!gate.allowed) throw attachFallbackDecision(error, { gateCode: gate.code, gateMessage: gate.message });
           const job = await this.submitCloudFallbackJob({
             sourceType: "uploaded_file",
             fileID: controlledFileId,
@@ -50184,7 +50731,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           cloudTranscriptionProvider: metadata.transcriptionProvider || metadata.transcriptionSource || "cloud-pretranscription"
         };
       } catch (error) {
-        if (isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
+        if (["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error == null ? void 0 : error.code) || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
         const message = error.message || String(error);
         nextMetadata = {
           ...nextMetadata,
@@ -50229,7 +50776,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           cloudTranscriptionRemainingSeconds: result.cloudRemainingSeconds || 0
         };
       } catch (error) {
-        if (isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
+        if (["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error == null ? void 0 : error.code) || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
         const message = error.message || String(error);
         nextMetadata = {
           ...nextMetadata,
@@ -50366,8 +50913,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           nextMetadata.aiMetadataSource = nextMetadata.aiMetadataSource || transcriptProperties.aiMetadataSource;
           nextMetadata.contentCategory = nextMetadata.contentCategory || (["mp4", "mov", "m4v"].includes(fileExt) ? "视频" : "音频");
         } catch (error) {
-          if (error && error.code === "CLOUD_FALLBACK_QUEUED") throw error;
-          if (isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
+          if (["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error == null ? void 0 : error.code) || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
           nextMetadata.transcription = "";
           nextMetadata.transcriptionStatus = "failed";
           nextMetadata.transcriptionError = error.message || String(error);
@@ -50382,7 +50928,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         metadata: nextMetadata
       };
     } catch (error) {
-      if (isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
+      if (["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error == null ? void 0 : error.code) || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
       return {
         ...record,
         metadata: {
@@ -50774,6 +51320,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       const attachmentPath = `${attachmentDayDir}/${safeTitle}-${recordShortId}.${extension}`;
       await this.ensureFolder(attachmentRootDir);
       await this.ensureFolder(attachmentDayDir);
+      if (deliveryWriteSignals.has(options.signal)) throwIfAborted(options.signal);
       await this.app.vault.adapter.writeBinary(normalizeVaultPath(attachmentPath), selectedBuffer);
       return {
         ...record,
@@ -50815,7 +51362,6 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     onOperatorTranscribing = null,
     signal = null
   }) {
-    var _a;
     throwIfAborted(signal);
     const metadata = record.metadata || {};
     const normalizedSourceTitle = String(sourceTitle || metadata.sourceTitle || "").trim();
@@ -50954,7 +51500,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           throw createCloudFallbackPendingError(job, noMediaError);
         } catch (cloudError) {
           if (cloudError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(cloudError.code)) throw cloudError;
-          fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: ((_a = dailyLimitGate(cloudError)) == null ? void 0 : _a.gateCode) || "CLOUD_FALLBACK_SUBMIT_FAILED" });
+          fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: submissionGate(cloudError).gateCode, stage: submissionGate(cloudError).gateStage });
           noMediaError = [noMediaError, `云端兜底未提交：${cloudError && cloudError.message || cloudError}`].filter(Boolean).join("；");
         }
       } else if (fallbackGate) {
@@ -51138,7 +51684,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       let finalError = error;
       const windowsPreflight = supportsNewFailureHandoff(record) && error.code === "LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL";
       const linkLevelFailure = ["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT"].includes(error.code);
-      const fallbackGate2 = this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding && !linkLevelFailure && error.channelsTerminal !== true && !isAbortError(error) && (windowsPreflight || error.transcriptionSetupRequired !== true && !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH" ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
+      const fallbackGate2 = this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding && !linkLevelFailure && !fallbackOutbox.excluded(error) && !isAbortError(error) && (windowsPreflight || error.transcriptionSetupRequired !== true && !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH" ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
       if (fallbackGate2 && fallbackGate2.allowed) {
         try {
           const job = await this.submitCloudFallbackJob({
@@ -51180,10 +51726,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         } catch (cloudError) {
           if (isAbortError(cloudError) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
           if (cloudError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(cloudError.code)) throw cloudError;
-          finalError = attachFallbackDecision(error, dailyLimitGate(cloudError) || {
-            gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED",
-            gateMessage: `云端兜底未提交：${cloudError && cloudError.message || cloudError}`
-          });
+          finalError = attachFallbackDecision(error, submissionGate(cloudError));
         }
       } else if (fallbackGate2) {
         finalError = attachFallbackDecision(error, { gateCode: fallbackGate2.code, gateMessage: fallbackGate2.message });
@@ -51927,6 +52470,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
     } catch (error) {
       if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
+      if ((error == null ? void 0 : error.code) === "CLOUD_FALLBACK_QUEUED") throw error;
       if (originalFailure == null ? void 0 : originalFailure.mediaResolutionDiagnostic) {
         const trace = originalFailure.mediaResolutionDiagnostic;
         trace.stages = [...trace.stages || [], {
@@ -51944,7 +52488,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         if (originalFailure == null ? void 0 : originalFailure.mediaResolutionDiagnostic) error.mediaResolutionDiagnostic = originalFailure.mediaResolutionDiagnostic;
         throw error;
       }
-      throw attachFallbackSubmissionFailure(originalFailure || error, error);
+      throw attachFallbackSubmissionFailure(originalFailure || error, error.code === "INVALID_SOURCE" ? null : error);
     }
     if (["succeeded", "no_speech"].includes(job.status) && job.content) {
       return this.buildCloudFallbackContentRecord(record, job, { url, platform: "X" });
@@ -52008,7 +52552,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const url = metadata.url || record.content;
     const signal = options.signal;
     if (["succeeded", "no_speech"].includes(metadata.cloudFallbackStatus) && metadata.cloudFallbackJobId && metadata.markdown) return record;
-    const pendingX = this.findCloudFallbackSubmission({ sourceType: "x_url", sourceUrl: url, recordId: getRecordId(record), binding });
+    const pendingX = this.findCloudFallbackSubmission({ sourceType: "x_url", sourceUrl: url, recordId: getRecordId(record), retryCount: record.retryCount, binding });
     if (pendingX) return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title, localError: "恢复 X 视频兜底提交" });
     const request = /* @__PURE__ */ __name((endpoint, config) => this.requestXArticleJson(endpoint, config), "request");
     let post;
@@ -52138,6 +52682,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
               if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
             }
           } catch (error) {
+            if (fallbackOutbox.watchdog(signal) && post.hasVideo && (binding == null ? void 0 : binding.token) && this.settings.cloudFallbackEnabled === true && !this.autoSyncDisposed && !this.getPendingStoppedTranscriptionDeletes().has(getRecordId(record)) && !isSetupRequired(error) && !fallbackOutbox.excluded(error)) {
+              await this.maybeSubmitXVideoCloudFallback(record, { url, binding, title, localError: "本地视频转写超时" });
+            }
             if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw error;
             failures.push(String(error && error.message || "视频转写未完成"));
             firstLocalFailure = firstLocalFailure || error;
@@ -52159,7 +52706,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           videoUrls = [...videoUrls, ...newFallbackUrls].slice(0, 8);
           mediaUrls = videoUrls;
         } catch (error) {
-          if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw error;
+          if (["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error == null ? void 0 : error.code) || isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw error;
           const code = String(error && error.code || "");
           if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
         }
@@ -52398,6 +52945,7 @@ ${finalized.markdown}
       if (xiaohongshuBrowserDiagnostic) Object.assign(xiaohongshuBrowserDiagnostic, { finalOutcome: "existing-content", finishedAt: (/* @__PURE__ */ new Date()).toISOString() });
       return xiaohongshuCommentResult ? { ...record, metadata: { ...metadata, xiaohongshuCommentResult } } : record;
     }
+    let sourceAcquisition = true;
     try {
       if (isWechatChannelsUrl(url)) {
         return await this.hydrateWechatChannelsTranscript(record, url, binding, title, { signal, rootDir, dateFolder, pictures: options.pictures });
@@ -52707,6 +53255,7 @@ ${finalized.markdown}
           });
           cleanedRenderedMarkdown = replaceFeishuImageTokenPlaceholders(cleanedRenderedMarkdown, rendered.assets, url);
           const renderedImageStats = {};
+          sourceAcquisition = false;
           const markdown2 = await this.saveWebpageImageAssets(
             cleanedRenderedMarkdown,
             rendered.assets,
@@ -52791,7 +53340,7 @@ ${finalized.markdown}
         return await this.hydrateXiaoyuzhouTranscript(record, url, binding, title, { signal });
       }
       if (isBilibiliUrl(url)) {
-        return await this.hydrateBilibiliTranscript(record, url, binding, title);
+        return await this.hydrateBilibiliTranscript(record, url, binding, title, { signal });
       }
       if (isXiaohongshuUrl(url) || isDouyinUrl(url)) {
         throwIfAborted(signal);
@@ -52895,7 +53444,7 @@ ${finalized.markdown}
                 throw createCloudFallbackPendingError(noteJob, message);
               } catch (noteSubmitError) {
                 if (noteSubmitError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(noteSubmitError.code)) throw noteSubmitError;
-                noteFallbackDecision = dailyLimitGate(noteSubmitError) || { gateCode: "CLOUD_FALLBACK_SUBMIT_FAILED", gateMessage: "云端兜底暂未接收任务，请保持插件联网后重试。" };
+                noteFallbackDecision = submissionGate(noteSubmitError);
               }
             } else {
               noteFallbackDecision = { gateCode: noteFallbackGate.code, gateMessage: noteFallbackGate.message };
@@ -53758,6 +54307,7 @@ ${finalized.markdown}
             extracted: extractedXiaohongshu,
             mediaUrl
           })) {
+            sourceAcquisition = false;
             extractedXiaohongshu = await this.enrichXiaohongshuExtractionWithOcr(extractedXiaohongshu, {
               pageUrl: resolvedUrl,
               binding
@@ -53926,7 +54476,7 @@ ${finalized.markdown}
                 throw createCloudFallbackPendingError(job, noMediaError);
               } catch (cloudError) {
                 if (cloudError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(cloudError.code)) throw cloudError;
-                fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: ((_e = dailyLimitGate(cloudError)) == null ? void 0 : _e.gateCode) || "CLOUD_FALLBACK_SUBMIT_FAILED" });
+                fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: submissionGate(cloudError).gateCode, stage: submissionGate(cloudError).gateStage });
                 noMediaError = [noMediaError, `云端兜底未提交：${cloudError && cloudError.message || cloudError}`].join("；");
               }
             }
@@ -54245,6 +54795,7 @@ ${finalized.markdown}
         let platformMarkdown = String(platformResult.markdown || "").trim();
         const pageTitle2 = metadata.title || platformResult.title || title || `${platformLabel}文章`;
         const imageLocalizationErrors2 = [];
+        sourceAcquisition = false;
         platformMarkdown = await this.saveMarkdownRemoteImageAssets(
           platformMarkdown,
           rootDir,
@@ -54284,7 +54835,7 @@ ${finalized.markdown}
         const requestGate = this.wechatArticleRequestGate || sharedWechatArticleGate;
         const sourceFingerprint = crypto.createHash("sha256").update(articleIdentity(url) || normalizeWechatArticleUrl(url)).digest("hex").slice(0, 24);
         throwIfAborted(options.signal);
-        const verifiedArticle = (_f = this.wechatVerifiedArticleCache) == null ? void 0 : _f.peek(url);
+        const verifiedArticle = (_e = this.wechatVerifiedArticleCache) == null ? void 0 : _e.peek(url);
         const runWechatTransport = /* @__PURE__ */ __name(async (stage, operation) => {
           try {
             return await requestGate.run(operation, { signal: options.signal, context: { stage, sourceFingerprint } });
@@ -54556,6 +55107,7 @@ ${finalized.markdown}
         if (extracted.kind === "fallback") {
           const fallbackTitle = metadata.title || extracted.title || title || "公众号文章未提取正文";
           const fallbackImageLocalizationErrors = [];
+          sourceAcquisition = false;
           const fallbackMarkdown = await this.saveMarkdownRemoteImageAssets(
             extracted.markdown,
             rootDir,
@@ -54602,6 +55154,7 @@ ${finalized.markdown}
         const usesWechatImageAssets = extracted.source === "browser";
         let markdown2 = extracted.source === "browser" ? extracted.markdown || htmlToMarkdown(extracted.html) : htmlToMarkdown(extracted.html);
         if (usesWechatImageAssets) {
+          sourceAcquisition = false;
           markdown2 = await this.saveWebpageImageAssets(
             markdown2,
             extracted.assets,
@@ -54614,6 +55167,7 @@ ${finalized.markdown}
             imageLocalizationErrors2.push(`${renderedImageStats.failedCount} image assets could not be localized`);
           }
         } else {
+          sourceAcquisition = false;
           markdown2 = await this.saveMarkdownRemoteImageAssets(
             markdown2,
             rootDir,
@@ -54740,6 +55294,7 @@ ${finalized.markdown}
       const pageMeta = extractWebpageMetadataFromHtml(html, url);
       const imageLocalizationErrors = [];
       if (isWechatArticleUrl(url)) {
+        sourceAcquisition = false;
         markdown = await this.saveMarkdownRemoteImageAssets(
           markdown,
           rootDir,
@@ -54816,6 +55371,38 @@ ${finalized.markdown}
       }
       if (xiaohongshuCommentResult && ["not_attempted", "running"].includes(xiaohongshuCommentResult.status)) {
         updateCommentResult({ status: isAbortError(error) ? "aborted" : "not_attempted", reason: "content_failed", errorCode: getXiaohongshuCommentErrorCode(error) });
+      }
+      const context = this.currentProcessingContext;
+      const timeout = fallbackOutbox.watchdog(signal) || fallbackOutbox.timedOut(error);
+      const eligibleTimeout = timeout && (fallbackOutbox.watchdog(signal) || !(signal == null ? void 0 : signal.aborted) && !isAbortError(error)) && sourceAcquisition && !options.forceLocal && (!isXiaoyuzhouUrl(url) || this.isNewPreMediaHandoff(record, binding, options)) && (!isWechatChannelsUrl(url) || this.isNewPreMediaHandoff(record, binding, options) && Date.parse(record.createdAt) >= Date.UTC(2026, 11, 2, 3)) && !(Number((error == null ? void 0 : error.status) || (error == null ? void 0 : error.statusCode)) >= 400 && Number((error == null ? void 0 : error.status) || (error == null ? void 0 : error.statusCode)) < 500);
+      if (eligibleTimeout && !this.autoSyncDisposed && !options.operatorNode && !this.getPendingStoppedTranscriptionDeletes().has(getRecordId(record)) && this.settings.cloudFallbackEnabled === true && (binding == null ? void 0 : binding.token) && getRecordId(record) && !(context == null ? void 0 : context.localAsrAttempted) && !(context == null ? void 0 : context.fallbackAttempted) && !((_f = error == null ? void 0 : error.diagnostic) == null ? void 0 : _f.cloudFallback) && !fallbackOutbox.excluded(error)) {
+        const input = { url, binding, title, signal: fallbackOutbox.watchdog(signal) ? null : signal, localError: "本地提取超时" };
+        let decision;
+        if (isWechatArticleUrl(url)) decision = await this.maybeSubmitWechatArticleCloudFallback(record, input);
+        else if (isPlatformArticleUrl(url)) decision = await this.maybeSubmitPlatformArticleCloudFallback(record, input);
+        else if (isXiaohongshuUrl(url) && supportsNewXiaohongshuFallback(record)) {
+          decision = await this.maybeSubmitXiaohongshuCloudFallback(record, { ...input, linkDiagnostic: error.diagnostic });
+        } else {
+          const sourceType = isBilibiliUrl(url) ? "bilibili_url" : isXiaoyuzhouUrl(url) ? "xiaoyuzhou_url" : isWechatChannelsUrl(url) ? "wechat_channels_url" : isDouyinUrl(url) ? "douyin_url" : "";
+          if (sourceType) {
+            const gate = await this.evaluateCloudFallbackUserGate({
+              binding,
+              requireDouyinLogin: sourceType === "douyin_url",
+              requireDouyinResolver: sourceType === "douyin_url"
+            });
+            if (!gate.allowed) throw attachFallbackDecision(error, { gateCode: gate.code, gateMessage: gate.message });
+            const job = await this.submitCloudFallbackJob({
+              ...input,
+              sourceType,
+              sourceUrl: url,
+              recordId: getRecordId(record),
+              retryCount: record.retryCount
+            });
+            throw createCloudFallbackPendingError(job, input.localError);
+          }
+        }
+        if (decision == null ? void 0 : decision.record) return decision.record;
+        if (decision) throw attachFallbackDecision(error, decision);
       }
       if (isAbortError(error)) throw error;
       if (error && error.code === "XIAOHONGSHU_SHARE_TOKEN_MISSING") throw error;
@@ -55267,14 +55854,19 @@ ${finalized.markdown}
     const signal = progress.signal || null;
     let verifiedArticleLease = null;
     throwIfAborted(signal);
+    const deliverySlot = deliveryWriteSignals.get(signal);
+    if (deliverySlot) deliverySlot.managed = true;
     const dateFolder = getDateFolderName(record.createdAt);
     const rootDir = normalizeConfiguredVaultPath(this.settings.inboxDir);
     const noteDir = normalizeVaultPath(this.settings.noteSaveMode === "root" ? rootDir : `${rootDir}/${dateFolder}`);
     const progressTitle = buildRecordTitleBase(record);
     this.showSyncProgress({ ...progress, stage: "processing", title: progressTitle });
     await this.ensureFolder(rootDir);
+    if (deliverySlot) throwIfAborted(signal);
     await this.ensureFolder(noteDir);
+    if (deliverySlot) throwIfAborted(signal);
     let title = await this.nextRecordTitle(noteDir, record);
+    if (deliverySlot) throwIfAborted(signal);
     let localizedImageFolderTitle = title;
     const pictures = imageOcr.enabled(this.settings) ? [] : null;
     let recordForMarkdown = record;
@@ -55358,19 +55950,27 @@ ${finalized.markdown}
     const partialQualityNotePath = normalizeVaultPath(progress.partialQualityNotePath || "");
     if (partialQualityNotePath) {
       throwIfAborted(signal);
+      const updatePartial = /* @__PURE__ */ __name((change) => {
+        if (deliverySlot) deliverySlot.partial = true;
+        beginDeliveryCommit(signal);
+        return this.mutateQualityPartialNote(partialQualityNotePath, getRecordId(recordForMarkdown), (current) => {
+          if (deliverySlot) throwIfAborted(signal);
+          return change(current);
+        });
+      }, "updatePartial");
       if (qualityRejectedPartial) {
-        await this.mutateQualityPartialNote(partialQualityNotePath, getRecordId(recordForMarkdown), (current) => updateQualityPartialMarker(current, "partial"));
+        await updatePartial((current) => updateQualityPartialMarker(current, "partial"));
         throw Object.assign(new Error(QUALITY_PARTIAL_NOTICE), { code: "TRANSCRIPTION_LOW_QUALITY", diagnostic: recordForMarkdown.metadata && recordForMarkdown.metadata.mediaResolutionDiagnostic, partialSaved: { recordId: getRecordId(recordForMarkdown), filePath: partialQualityNotePath, title: getSyncNoteTitleFromPath(partialQualityNotePath) } });
       }
       const retriedMetadata = recordForMarkdown.metadata || {};
       if (retriedMetadata.transcriptionStatus === "success" && String(retriedMetadata.transcription || "").trim()) {
         throwIfAborted(signal);
-        await this.mutateQualityPartialNote(partialQualityNotePath, getRecordId(recordForMarkdown), (current) => markFallbackDelivery(completeQualityPartialNote(current, formatTranscriptForReading(retriedMetadata.transcription)), record));
+        await updatePartial((current) => markFallbackDelivery(completeQualityPartialNote(current, formatTranscriptForReading(retriedMetadata.transcription)), record));
         return { recordId: getRecordId(recordForMarkdown), filePath: partialQualityNotePath, title: getSyncNoteTitleFromPath(partialQualityNotePath), committed: true, transcriptionResumed: true, mediaResolutionDiagnostic: retriedMetadata.mediaResolutionDiagnostic || null };
       }
       if (isRecognizedNoSpeechMetadata(retriedMetadata)) {
         throwIfAborted(signal);
-        await this.mutateQualityPartialNote(partialQualityNotePath, getRecordId(recordForMarkdown), (current) => completeQualityPartialNoteNoSpeech(current, retriedMetadata.transcriptionError || "", true));
+        await updatePartial((current) => completeQualityPartialNoteNoSpeech(current, retriedMetadata.transcriptionError || "", true));
         return { recordId: getRecordId(recordForMarkdown), filePath: partialQualityNotePath, title: getSyncNoteTitleFromPath(partialQualityNotePath), committed: true, transcriptionResumed: true, mediaResolutionDiagnostic: retriedMetadata.mediaResolutionDiagnostic || null };
       }
     }
@@ -55416,6 +56016,7 @@ ${finalized.markdown}
       recordForMarkdown = { ...recordForMarkdown, metadata: { ...recordForMarkdown.metadata, transcription: cleanTranscriptionTail(recordForMarkdown.metadata.transcription) } };
     }
     if (!progress.skipAi && !qualityRejectedPartial) recordForMarkdown = await this.enrichRecordMetadataWithAi(recordForMarkdown, binding);
+    if (deliverySlot) throwIfAborted(signal);
     if (!progress.skipAi && !qualityRejectedPartial) recordForMarkdown = await this.prepareAdvancedAiRecord(recordForMarkdown, title, signal);
     throwIfAborted(signal);
     const noteIdentity = applyTranscriptionNoteIdentity(recordForMarkdown, {
@@ -55429,6 +56030,7 @@ ${finalized.markdown}
       recordUrl,
       this.getEffectiveArticleImageMode(recordUrl)
     );
+    if (deliverySlot) throwIfAborted(signal);
     const alignedImageFolder = await this.alignSocialArticleImageFolder(recordForMarkdown, {
       sourceUrl: recordUrl,
       noteDir,
@@ -55488,6 +56090,19 @@ ${finalized.markdown}
       if (typeof adapter.exists === "function" && await adapter.exists(filePath)) {
         throw new Error(`笔记目标路径已存在，已停止写入以避免覆盖：${filePath}`);
       }
+      if (deliverySlot) {
+        deliverySlot.target = deliveryDigest(filePath);
+        const restore = deliverySlot.restore;
+        if (restore) {
+          let safe = false;
+          try {
+            safe = (!restore.target || restore.target === deliverySlot.target) && await proveDeliveryMissing(this, record, restore, signal) && await adapter.exists(filePath) === false && Date.parse(deliverySlot.leaseUntil) > Date.now();
+          } catch (_) {
+          }
+          if (!safe) throw Object.assign(new Error("重开写入前缺少可靠的文件或租约证据"), { code: "DELIVERY_RECOVERY_UNCERTAIN" });
+        }
+      }
+      beginDeliveryCommit(signal);
       if (typeof adapter.getFullPath === "function") {
         await fs.promises.copyFile(
           adapter.getFullPath(temporaryFilePath),
@@ -55601,6 +56216,11 @@ ${finalized.markdown}
         attemptId,
         bindingFingerprint,
         stage: value.stage || "processing",
+        fallbackDeliveryId: value.fallbackDeliveryId,
+        deliveryLeaseUntil: value.deliveryLeaseUntil,
+        deliveryRetryAt: value.deliveryRetryAt,
+        deliveryWriteUncertain: value.deliveryWriteUncertain,
+        deliveryWriter: value.deliveryWriter,
         code: value.code,
         noteTitle: value.noteTitle,
         createdAt: previous && previous.createdAt ? previous.createdAt : now,
@@ -55622,6 +56242,35 @@ ${finalized.markdown}
   }
   async persistCommittedSyncLifecycleAttemptBestEffort(binding, value = {}) {
     try {
+      if (value.delivery && value.delivery.id) {
+        const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding.token);
+        const clientId = String(this.settings.clientId || "").trim();
+        const ack = {
+          bindingFingerprint,
+          clientId,
+          jobId: value.delivery.jobId,
+          recordId: value.recordId,
+          queuedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          attempts: 0
+        };
+        this.settings = {
+          ...this.settings,
+          cloudFallbackPendingAcks: normalizeCloudFallbackAcks([
+            ...normalizeCloudFallbackAcks(this.settings.cloudFallbackPendingAcks),
+            ack
+          ]),
+          completedSyncReceipts: normalizeCompletedSyncReceipts([
+            ...normalizeCompletedSyncReceipts(this.settings.completedSyncReceipts),
+            {
+              bindingFingerprint,
+              recordId: value.recordId,
+              noteTitle: value.noteTitle,
+              completedAt: ack.queuedAt,
+              fallbackDeliveryId: value.delivery.id
+            }
+          ])
+        };
+      }
       await this.upsertPendingSyncLifecycleAttempt(binding, {
         ...value,
         stage: "committed"
@@ -55649,17 +56298,67 @@ ${finalized.markdown}
     var _a;
     const bindingFingerprint = getSyncLifecycleBindingFingerprint(binding && binding.token);
     if (!bindingFingerprint) return { replayed: 0, retained: 0 };
-    const attempts = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts).filter((item) => item.bindingFingerprint === bindingFingerprint);
+    const intents = normalizeCloudFallbackSubmissions(this.settings.cloudFallbackSubmissions).filter((x) => x.recordSourceFingerprint && x.bindingFingerprint === bindingFingerprint);
+    const current = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts);
+    const now = Date.now();
+    const repaired = /* @__PURE__ */ new Set();
+    for (const item of current) {
+      if (item.bindingFingerprint !== bindingFingerprint || item.stage !== "committed") continue;
+      const stamp = Date.parse(item.updatedAt || item.createdAt || "");
+      if (Number.isFinite(stamp) && stamp <= now) continue;
+      const created = Date.parse(item.createdAt || "");
+      item.updatedAt = Number.isFinite(created) && created <= now ? item.createdAt : new Date(now).toISOString();
+      repaired.add(item);
+    }
+    let saveFailed = false;
+    if (repaired.size) {
+      const previous = this.settings.pendingSyncLifecycleAttempts;
+      this.settings = { ...this.settings, pendingSyncLifecycleAttempts: current };
+      try {
+        await this.saveData(this.settings);
+      } catch (_) {
+        if (this.settings.pendingSyncLifecycleAttempts === current) this.settings.pendingSyncLifecycleAttempts = previous;
+        saveFailed = true;
+      }
+    }
+    const attempts = current.filter((item) => item.bindingFingerprint === bindingFingerprint && !(saveFailed && repaired.has(item)));
+    const protectReceipt = /* @__PURE__ */ __name(async (item) => {
+      if (item.stage !== "committed") return true;
+      const previous = this.settings.completedSyncReceipts;
+      const receipt = this.findCompletedSyncReceipt(binding, item.recordId) || {
+        bindingFingerprint,
+        recordId: item.recordId,
+        noteTitle: item.noteTitle,
+        completedAt: item.updatedAt || item.createdAt
+      };
+      if (receipt.requiresNumberedCompletion) return true;
+      const next = normalizeCompletedSyncReceipts([
+        ...normalizeCompletedSyncReceipts(previous),
+        { ...receipt, requiresNumberedCompletion: true }
+      ]);
+      this.settings = { ...this.settings, completedSyncReceipts: next };
+      try {
+        await this.saveData(this.settings);
+        return true;
+      } catch (_) {
+        if (this.settings.completedSyncReceipts === next) this.settings.completedSyncReceipts = previous;
+        return false;
+      }
+    }, "protectReceipt");
     let replayed = 0;
     for (const item of attempts) {
       if (this.autoSyncDisposed || this.backgroundSyncActive && this.settings.autoSyncEnabled === false) break;
+      if (item.stage !== "committed" && intents.some((x) => x.recordId === item.recordId && x.sourceAttemptId === item.attemptId)) continue;
       const retryKey = `completion:${this.getAutoSyncRecordKey(binding, item.recordId)}`;
-      if (this.backgroundSyncActive && this.autoSyncController && !this.autoSyncController.canRetry(retryKey)) continue;
+      const deferred = this.backgroundSyncActive && this.autoSyncController && !this.autoSyncController.canRetry(retryKey);
+      if (deferred && item.stage !== "committed") continue;
       const attemptAt = Date.parse(item.updatedAt || item.createdAt || "");
       if (Number.isFinite(attemptAt) && Date.now() - attemptAt > 7 * 24 * 60 * 60 * 1e3) {
+        if (!await protectReceipt(item)) continue;
         await this.clearPendingSyncLifecycleAttemptBestEffort(binding, item.recordId);
         continue;
       }
+      if (deferred) continue;
       try {
         if (item.stage === "cloud-fallback") {
           continue;
@@ -55685,7 +56384,9 @@ ${finalized.markdown}
         if (this.autoSyncController) this.autoSyncController.succeeded(retryKey);
         replayed += 1;
       } catch (error) {
-        if (isRecordNotFoundError(error) || isLegacySyncLifecycleError(error) || isSyncRecordBusyError(error)) {
+        const keepCommit = item.stage === "committed" && isLegacySyncLifecycleError(error);
+        if (!keepCommit && (isRecordNotFoundError(error) || isLegacySyncLifecycleError(error) || isSyncRecordBusyError(error))) {
+          if (isSyncRecordBusyError(error) && !await protectReceipt(item)) continue;
           try {
             await this.clearPendingSyncLifecycleAttempt(binding, item.recordId);
           } catch (clearError) {
@@ -55747,12 +56448,7 @@ ${finalized.markdown}
       }
       return response;
     }, "requestCompletion");
-    try {
-      return await requestCompletion(body);
-    } catch (error) {
-      if (!lifecycle.enabled || !isLegacySyncLifecycleError(error)) throw error;
-      return await requestCompletion(safeNoteTitle ? { noteTitle: safeNoteTitle } : {});
-    }
+    return requestCompletion(body);
   }
   async reportSyncRecordCompletionBestEffort(recordId, noteTitle, binding, lifecycle = {}) {
     const retryKey = `completion:${this.getAutoSyncRecordKey(binding, recordId)}`;
@@ -55769,7 +56465,8 @@ ${finalized.markdown}
       }
       return null;
     } catch (error) {
-      if (isRecordNotFoundError(error)) return null;
+      const keepCommit = lifecycle.attemptId && isLegacySyncLifecycleError(error);
+      if (!keepCommit && isRecordNotFoundError(error)) return null;
       if (this.autoSyncController) this.autoSyncController.failed(retryKey, true);
       const details = getSyncCompletionWarningDetails(error);
       const reason = details.status ? `HTTP ${details.status}` : details.serverCode || "request failed";
@@ -55789,7 +56486,7 @@ ${finalized.markdown}
     }, binding);
   }
   async syncBinding(binding, checkedSubmissions = null) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j;
     this.ensureSerializedSaveData();
     clearXiaohongshuRestriction();
     const bindingLabel = binding && (binding.label || binding.token) ? binding.label || binding.token : "";
@@ -55811,6 +56508,7 @@ ${finalized.markdown}
     }
     let records = payload.data || [];
     const cloudFallbackPoll = await this.pollCloudFallbackJobs(binding, records, checkedSubmissions);
+    const heldSubmissions = await this.flushFallbackIntents(binding, records, cloudFallbackPoll.jobs);
     records = cloudFallbackPoll.records;
     const pendingReview = normalizePendingReviewSummary(payload && payload.meta && payload.meta.pendingReview);
     const syncSnapshot = normalizeSyncRecordDiagnosticSnapshot(payload && payload.meta && payload.meta.syncSnapshot);
@@ -55836,10 +56534,22 @@ ${finalized.markdown}
       const cloudFallbackPending2 = isCloudFallbackPendingRecord(record);
       const cloudFallbackCompleted = isCloudFallbackCompletedRecord(record);
       const cloudFallbackTerminal = isCloudFallbackTerminalRecord(record);
+      const writes = deliveryWritesFor(((_a = this.app) == null ? void 0 : _a.vault) || this);
+      if (writes.has(recordId)) {
+        skipped.push({ recordId, reason: "delivery-write-unsettled" });
+        continue;
+      }
+      let writeSlot = null;
+      let coldRestore = null;
+      const scopedDelivery = /^[a-f0-9]{64}$/.test(((_b = record.metadata) == null ? void 0 : _b.cloudFallbackDeliveryKey) || "") && record.metadata.cloudFallbackStatus === "succeeded" && isCloudFallbackRecordGenerationCurrent(record) ? fallbackDeliveryId(record) : "";
       const autoRetryKey = this.getAutoSyncRecordKey(binding, recordId);
       const previousFailure = this.getRecentSyncFailures().find((item) => item.recordId === recordId && item.bindingToken === normalizeBindCodeInput(binding.token));
       const previousAttemptId = String(previousFailure && previousFailure.attemptId || "").trim();
       const currentAttemptId = String(record.syncAttemptId || "").trim();
+      if (heldSubmissions.has(recordId) && !cloudFallbackPending2 && !cloudFallbackCompleted && !cloudFallbackTerminal) {
+        skipped.push({ recordId, reason: "cloud-fallback-submission-pending" });
+        continue;
+      }
       const cloudAttemptSuperseded = Boolean(previousAttemptId) && currentAttemptId !== previousAttemptId;
       if (previousFailure && !cloudAttemptSuperseded && !cloudFallbackCompleted && !cloudFallbackTerminal && (Number(record.retryCount) || 0) <= previousFailure.retryCount && !this.findCompletedSyncReceipt(binding, recordId)) {
         skipped.push({ recordId, reason: "failed-awaiting-manual-retry" });
@@ -55849,7 +56559,20 @@ ${finalized.markdown}
         this.autoSyncController.succeeded(autoRetryKey);
         this.autoSyncController.succeeded(`completion:${autoRetryKey}`);
       }
-      const pendingAttempt = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts).find((item) => item.recordId === recordId && item.bindingFingerprint === getSyncLifecycleBindingFingerprint(binding.token) && item.stage !== "committed");
+      const pendingAttempt = normalizePendingSyncLifecycleAttempts(this.settings.pendingSyncLifecycleAttempts).find((item) => item.recordId === recordId && item.bindingFingerprint === getSyncLifecycleBindingFingerprint(binding.token));
+      if ((pendingAttempt == null ? void 0 : pendingAttempt.stage) === "committed") {
+        skipped.push({ recordId, reason: "completion-report-pending" });
+        continue;
+      }
+      const resuming = scopedDelivery && (pendingAttempt == null ? void 0 : pendingAttempt.stage) === "cloud-fallback" && pendingAttempt.fallbackDeliveryId === scopedDelivery ? pendingAttempt : null;
+      if ((pendingAttempt == null ? void 0 : pendingAttempt.deliveryWriteUncertain) && !resuming) {
+        skipped.push({ recordId, reason: "delivery-identity-unverified" });
+        continue;
+      }
+      if ((resuming == null ? void 0 : resuming.deliveryRetryAt) && this.backgroundSyncActive && Date.parse(resuming.deliveryRetryAt) > Date.now() && Date.parse(resuming.deliveryRetryAt) - Date.now() <= 5 * 60 * 1e3) {
+        skipped.push({ recordId, reason: "delivery-retry-deferred" });
+        continue;
+      }
       if (pendingAttempt && pendingAttempt.stage !== "cloud-fallback" && !cloudFallbackPending2 && !cloudFallbackCompleted && String(record.syncAttemptId || "") === pendingAttempt.attemptId) {
         skipped.push({ recordId, reason: "failure-report-pending" });
         continue;
@@ -55878,8 +56601,8 @@ ${finalized.markdown}
           recordId,
           reason: "cloud-fallback-processing",
           jobId: record.metadata && record.metadata.cloudFallbackJobId,
-          status: (_a = record.metadata) == null ? void 0 : _a.cloudFallbackStatus,
-          updatedAt: ((_b = record.metadata) == null ? void 0 : _b.cloudFallbackUpdatedAt) || ""
+          status: (_c = record.metadata) == null ? void 0 : _c.cloudFallbackStatus,
+          updatedAt: ((_d = record.metadata) == null ? void 0 : _d.cloudFallbackUpdatedAt) || ""
         });
         if (!this.backgroundSyncActive) {
           this.showSyncProgress({ ...progress, stage: "processing", title: `${buildRecordTitleBase(record)} 云端兜底中` });
@@ -55903,6 +56626,7 @@ ${finalized.markdown}
       }
       const processingAbortController = new AbortController();
       let recordProcessingStalled = false;
+      const writeDeadline = scopedDelivery ? new AbortController() : null;
       let lastRecordProgressAt = Date.now();
       const recordProgressWatch = {
         recordId,
@@ -55920,6 +56644,7 @@ ${finalized.markdown}
           }));
         } catch (_) {
         }
+        writeDeadline == null ? void 0 : writeDeadline.abort();
       }, RECORD_PROCESSING_PROGRESS_CHECK_MS);
       const processingProgress = {
         ...progress,
@@ -55940,9 +56665,44 @@ ${finalized.markdown}
       this.setTranscriptionStopAvailable(true);
       try {
         throwIfAborted(processingAbortController.signal);
-        lifecycle = ((_c = record.metadata) == null ? void 0 : _c.cloudFallbackDeliveryKey) ? await this.claimSyncRecordProcessing(recordId, binding, lifecycleAdvertised, record) : getActiveCloudFallbackLifecycle(record) || await this.claimSyncRecordProcessing(recordId, binding, lifecycleAdvertised);
+        if (resuming == null ? void 0 : resuming.deliveryWriteUncertain) {
+          let found = "";
+          const writer = resuming.deliveryWriter;
+          const signal = processingAbortController.signal;
+          try {
+            const candidate = await waitForPromiseWithAbort(this.findExistingRecordNotePath(record), signal);
+            if (candidate && writer) {
+              const site = deliveryLocation(this, scopedDelivery);
+              const text = await waitForPromiseWithAbort(this.app.vault.adapter.read(candidate), signal);
+              if ((site == null ? void 0 : site.scope) === writer.scope && hasRecordIdInFrontmatter(text, recordId) && hasFallbackDeliveryMarker(text, record)) found = candidate;
+            } else if (candidate) {
+              found = candidate;
+            } else if (await waitForPromiseWithAbort(proveDeliveryMissing(this, record, writer, signal), signal)) {
+              coldRestore = writer;
+            }
+          } catch (_) {
+          }
+          if (!found && !coldRestore || signal.aborted) {
+            skipped.push({ recordId, reason: "delivery-write-unsettled" });
+            continue;
+          }
+        }
+        const claimRecord = coldRestore ? { ...record, metadata: { ...record.metadata, cloudFallbackSyncAttemptId: "", cloudFallbackSyncLeaseUntil: "" } } : resuming && Date.parse(resuming.deliveryLeaseUntil) > Date.now() ? { ...record, metadata: {
+          ...record.metadata,
+          cloudFallbackSyncAttemptId: resuming.attemptId,
+          cloudFallbackSyncLeaseUntil: resuming.deliveryLeaseUntil
+        } } : record;
+        lifecycle = ((_e = record.metadata) == null ? void 0 : _e.cloudFallbackDeliveryKey) ? await this.claimSyncRecordProcessing(recordId, binding, lifecycleAdvertised, claimRecord) : getActiveCloudFallbackLifecycle(record) || await this.claimSyncRecordProcessing(recordId, binding, lifecycleAdvertised);
+        if (coldRestore && (lifecycle.conflict || !lifecycle.enabled || !lifecycle.attemptId || lifecycle.attemptId === resuming.attemptId || !(Date.parse(lifecycle.leaseUntil) > Date.now()))) {
+          skipped.push({ recordId, reason: "delivery-cold-claim-unverified" });
+          continue;
+        }
         if (lifecycle.conflict) {
           skipped.push({ recordId, reason: "record-busy" });
+          continue;
+        }
+        if (!lifecycle.attemptId && ((_f = this.findCompletedSyncReceipt(binding, recordId)) == null ? void 0 : _f.requiresNumberedCompletion)) {
+          skipped.push({ recordId, reason: "numbered-claim-required" });
           continue;
         }
         if (this.currentProcessingContext && this.currentProcessingContext.recordId === recordId) {
@@ -55958,7 +56718,12 @@ ${finalized.markdown}
           await this.upsertPendingSyncLifecycleAttempt(binding, {
             recordId,
             attemptId: lifecycle.attemptId,
-            stage: "processing"
+            stage: scopedDelivery ? "cloud-fallback" : "processing",
+            fallbackDeliveryId: scopedDelivery,
+            deliveryLeaseUntil: lifecycle.leaseUntil,
+            deliveryRetryAt: resuming == null ? void 0 : resuming.deliveryRetryAt,
+            deliveryWriteUncertain: resuming == null ? void 0 : resuming.deliveryWriteUncertain,
+            deliveryWriter: coldRestore ? { ...coldRestore, used: true } : resuming == null ? void 0 : resuming.deliveryWriter
           });
         }
         const qualityPartialNote = await this.findQualityPartialNote(record);
@@ -55992,6 +56757,7 @@ ${finalized.markdown}
           let markerWarning2 = null;
           if (lifecycle.enabled && lifecycle.attemptId) {
             markerWarning2 = await this.persistCommittedSyncLifecycleAttemptBestEffort(binding, {
+              delivery: scopedDelivery ? { id: scopedDelivery, jobId: record.metadata.cloudFallbackJobId } : null,
               recordId,
               attemptId: lifecycle.attemptId,
               noteTitle: completedReceipt.noteTitle || ""
@@ -56026,6 +56792,7 @@ ${finalized.markdown}
           let markerWarning2 = null;
           if (lifecycle.enabled && lifecycle.attemptId) {
             markerWarning2 = await this.persistCommittedSyncLifecycleAttemptBestEffort(binding, {
+              delivery: scopedDelivery ? { id: scopedDelivery, jobId: record.metadata.cloudFallbackJobId } : null,
               recordId,
               attemptId: lifecycle.attemptId,
               noteTitle: existingNoteTitle
@@ -56062,14 +56829,47 @@ ${finalized.markdown}
             fallbackStatus: status,
             diagnostic: { cloudFallback: {
               status,
-              code: ((_d = record.metadata.cloudFallbackError) == null ? void 0 : _d.code) || "",
-              stage: ((_e = record.metadata.cloudFallbackError) == null ? void 0 : _e.stage) || "",
+              code: ((_g = record.metadata.cloudFallbackError) == null ? void 0 : _g.code) || "",
+              stage: ((_h = record.metadata.cloudFallbackError) == null ? void 0 : _h.stage) || "",
               jobId: record.metadata.cloudFallbackJobId,
               recordRetryCount: record.metadata.cloudFallbackRecordRetryCount
             } }
           });
         }
-        const item = await this.writeRecord(record, syncedAt, binding, processingProgress);
+        let item;
+        if (scopedDelivery && lifecycle.enabled && lifecycle.attemptId) {
+          if ((resuming == null ? void 0 : resuming.deliveryWriteUncertain) && !coldRestore || writes.has(recordId) || coldRestore && (qualityPartialNote || !(Date.parse(lifecycle.leaseUntil) > Date.now()))) {
+            skipped.push({ recordId, reason: "delivery-write-unsettled" });
+            continue;
+          }
+          const signal = processingAbortController.signal;
+          throwIfAborted(signal);
+          const slot = writeSlot = {
+            issued: false,
+            managed: false,
+            settled: false,
+            restore: coldRestore,
+            leaseUntil: lifecycle.leaseUntil
+          };
+          writes.set(recordId, slot);
+          deliveryWriteSignals.set(signal, slot);
+          slot.release = () => {
+            if (slot.ended && slot.settled && !slot.hold && writes.get(recordId) === slot) writes.delete(recordId);
+          };
+          const settle = /* @__PURE__ */ __name((success) => {
+            slot.settled = true;
+            slot.resolved = success;
+            slot.release();
+          }, "settle");
+          const work = Promise.resolve().then(() => {
+            throwIfAborted(signal);
+            return this.writeRecord(record, syncedAt, binding, processingProgress);
+          });
+          work.then(() => settle(true), () => settle(false));
+          item = await waitForPromiseWithAbort(work, writeDeadline.signal);
+        } else {
+          item = await this.writeRecord(record, syncedAt, binding, processingProgress);
+        }
         if (item.partialSaved) {
           throw Object.assign(new Error(QUALITY_PARTIAL_NOTICE), { code: "TRANSCRIPTION_LOW_QUALITY", partialSaved: item, diagnostic: item.mediaResolutionDiagnostic || null });
         }
@@ -56079,14 +56879,13 @@ ${finalized.markdown}
         localCommitFact = item;
         if (this.autoSyncController) this.autoSyncController.succeeded(autoRetryKey);
         written.push(item);
-        await this.acknowledgeCloudFallbackJobForRecord(record, binding).catch(() => {
-        });
         if (item.conversionWarning) {
           conversionWarnings.push(item.conversionWarning);
         }
         let markerWarning = null;
         if (lifecycle.enabled && lifecycle.attemptId) {
           markerWarning = await this.persistCommittedSyncLifecycleAttemptBestEffort(binding, {
+            delivery: scopedDelivery ? { id: scopedDelivery, jobId: record.metadata.cloudFallbackJobId } : null,
             recordId: item.recordId,
             attemptId: lifecycle.attemptId,
             noteTitle: item.title
@@ -56096,6 +56895,8 @@ ${finalized.markdown}
           recordId: item.recordId,
           noteTitle: item.title,
           fallbackDeliveryId: currentDeliveryId
+        });
+        await this.acknowledgeCloudFallbackJobForRecord(record, binding).catch(() => {
         });
         this.showSyncProgress({ ...progress, stage: "marking", title: item.title });
         const completionWarning = await this.reportSyncRecordCompletionBestEffort(
@@ -56113,7 +56914,48 @@ ${finalized.markdown}
           if (clearWarning) completionWarnings.push({ recordId: item.recordId, ...clearWarning });
         }
       } catch (error) {
-        if (recordProcessingStalled && (!error || error.code !== "CLOUD_FALLBACK_QUEUED")) {
+        if ((resuming == null ? void 0 : resuming.deliveryWriteUncertain) && !localCommitFact) {
+          completionWarnings.push({
+            recordId,
+            code: "DELIVERY_RECOVERY_UNCERTAIN",
+            message: "云结果的写入状态仍待核对，已保留原记录。"
+          });
+          skipped.push({ recordId, reason: "delivery-write-unsettled" });
+          continue;
+        }
+        if (!localCommitFact && writeSlot && recordProcessingStalled) {
+          if (!writeSlot.managed && !writeSlot.settled) await new Promise((done) => setTimeout(done, 0));
+          if (writeSlot.issued || !writeSlot.managed && (!writeSlot.settled || writeSlot.resolved)) {
+            try {
+              await this.upsertPendingSyncLifecycleAttempt(binding, {
+                recordId,
+                attemptId: lifecycle.attemptId,
+                stage: "cloud-fallback",
+                fallbackDeliveryId: scopedDelivery,
+                deliveryLeaseUntil: lifecycle.leaseUntil,
+                deliveryWriteUncertain: true,
+                deliveryWriter: makeDeliveryWriter(this, scopedDelivery, writeSlot, !!coldRestore)
+              });
+            } catch (_) {
+              writeSlot.hold = true;
+            }
+            completionWarnings.push({
+              recordId,
+              code: "DELIVERY_WRITE_UNCERTAIN",
+              message: "笔记写入结果尚未确认，已隔离这一条，恢复后仅核对落盘记录。"
+            });
+            skipped.push({ recordId, reason: "delivery-write-unsettled" });
+            continue;
+          }
+        }
+        if (!localCommitFact && ((_i = this.currentProcessingContext) == null ? void 0 : _i.acceptedFallback) && (error == null ? void 0 : error.code) !== "CLOUD_FALLBACK_QUEUED") {
+          error = createCloudFallbackPendingError(this.currentProcessingContext.acceptedFallback, "");
+        }
+        if (!localCommitFact && (error == null ? void 0 : error.code) !== "CLOUD_FALLBACK_QUEUED" && this.pendingFallbackIntents(binding).some((x) => x.recordId === recordId && x.recordRetryCount === getCloudFallbackRecordRetryCount(record) && (x.sourceAttemptId || "") === (lifecycle.attemptId || "")) && !this.getPendingStoppedTranscriptionDeletes().has(recordId)) {
+          skipped.push({ recordId, reason: "cloud-fallback-submission-pending" });
+          continue;
+        }
+        if (recordProcessingStalled && !((_j = error == null ? void 0 : error.diagnostic) == null ? void 0 : _j.cloudFallback) && (!error || error.code !== "CLOUD_FALLBACK_QUEUED")) {
           error = Object.assign(new Error("单条记录处理长时间没有进展（超过 15 分钟），已标记失败并继续下一条；请在小程序里重试这条记录。"), {
             code: "RECORD_PROCESSING_TIMEOUT"
           });
@@ -56175,6 +57017,28 @@ ${finalized.markdown}
           retryCount: record.retryCount,
           sourceUrl: sanitizeSourceLink(getDiagnosticSourceUrl(record))
         });
+        if (scopedDelivery && lifecycle.enabled && lifecycle.attemptId && (this.autoSyncDisposed || recordProcessingStalled && !(resuming == null ? void 0 : resuming.deliveryRetryAt))) {
+          if (!this.autoSyncDisposed) {
+            try {
+              await this.upsertPendingSyncLifecycleAttempt(binding, {
+                recordId,
+                attemptId: lifecycle.attemptId,
+                stage: "cloud-fallback",
+                fallbackDeliveryId: scopedDelivery,
+                deliveryLeaseUntil: lifecycle.leaseUntil,
+                deliveryRetryAt: new Date(Date.now() + 5 * 60 * 1e3).toISOString()
+              });
+            } catch (_) {
+              completionWarnings.push({
+                recordId,
+                code: "DELIVERY_RETRY_SAVE_FAILED",
+                message: "The local delivery retry could not be persisted."
+              });
+            }
+          }
+          skipped.push({ recordId, reason: "delivery-retry-deferred" });
+          continue;
+        }
         let lifecycleReportError = null;
         const failureCode = categorizeSyncFailure(error);
         if (lifecycle.enabled && lifecycle.attemptId) {
@@ -56263,6 +57127,10 @@ ${finalized.markdown}
         });
         failed.push(failedItem);
       } finally {
+        if (writeSlot) {
+          writeSlot.ended = true;
+          writeSlot.release();
+        }
         clearInterval(processingProgressCheck);
         if (this.activeRecordProgressWatch === recordProgressWatch) {
           this.activeRecordProgressWatch = null;
