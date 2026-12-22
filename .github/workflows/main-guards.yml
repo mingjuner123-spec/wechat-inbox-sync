@@ -96,6 +96,7 @@ jobs:
           node tests/plugin-douyin-note-transcription.test.js
           node tests/plugin-xhs-repeat-local-dedupe.test.js
           node tests/plugin-sync-failure-reconcile.test.js
+          node tests/plugin-binding-recovery.test.js
           node tests/plugin-douyin-browser-safety.test.js
           node tests/plugin-douyin-diagnostics.test.js
           node tests/plugin-audio-repeat-local-dedupe.test.js

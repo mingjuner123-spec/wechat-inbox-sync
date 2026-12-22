@@ -43,6 +43,7 @@ function retainedSyncFailureContext(item = {}) {
 }
 const { createFeishuImageDisplay, parseFeishuImageUrl, MAX_IMAGE_BYTES } = require('./feishu-image-display');
 const crypto = require('crypto');
+const bindingRecoveryUtils = require('./binding-recovery-utils');
 const asrRecovery = require('./asr-recovery-utils');
 const asrTimeoutProcessGroup = require('./asr-timeout-process-group');
 const asrStartupTimeout = require('./asr-startup-timeout');
@@ -421,7 +422,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.63';
+const PLUGIN_RUNTIME_VERSION = '1.4.64';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -18539,6 +18540,54 @@ class WechatObsidianInboxPlugin extends Plugin {
     return path.join(this.getPluginBaseDir(), 'settings-guard.json');
   }
 
+  getDeviceBindingStatePath() {
+    const adapter = this.app && this.app.vault && this.app.vault.adapter;
+    const vaultPath = adapter && adapter.basePath ? String(adapter.basePath) : '';
+    return bindingRecoveryUtils.getDeviceBindingStatePath({
+      homeDir: os.homedir(),
+      vaultPath,
+      platform: process.platform,
+    });
+  }
+
+  readDeviceBindingState() {
+    try {
+      const target = this.getDeviceBindingStatePath();
+      if (!target) return null;
+      return bindingRecoveryUtils.normalizeDeviceBindingState(
+        JSON.parse(fs.readFileSync(target, 'utf8')),
+      );
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  // Device-local copy of the binding identity. Unlike data.json and the guard
+  // next to it, this file lives outside the vault and is never synced, so
+  // another device writing the vault cannot strip this machine's clientId or
+  // bindings.
+  writeDeviceBindingState(settings) {
+    try {
+      const target = this.getDeviceBindingStatePath();
+      if (!target) return;
+      const state = {
+        schema: bindingRecoveryUtils.DEVICE_STATE_SCHEMA,
+        revision: Number(settings && settings.settingsRevision) || 0,
+        updatedAt: new Date().toISOString(),
+        clientId: String(settings && settings.clientId || ''),
+        token: String(settings && settings.token || ''),
+        bindings: Array.isArray(settings && settings.bindings) ? settings.bindings : [],
+        apiBase: String(settings && settings.apiBase || ''),
+      };
+      const temporary = `${target}.tmp-${process.pid}-${Date.now()}`;
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(temporary, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(temporary, target);
+    } catch (_error) {
+      // The device copy is a safety net, never a reason a save fails.
+    }
+  }
+
   writeSettingsGuard(settings) {
     try {
       const guard = {
@@ -18558,36 +18607,73 @@ class WechatObsidianInboxPlugin extends Plugin {
     } catch (_error) {
       // The guard is a safety net, never a reason a save fails.
     }
+    this.writeDeviceBindingState(settings);
   }
 
   async applySettingsRollbackGuard() {
+    const localState = this.readDeviceBindingState();
     let guard = null;
     try {
       guard = JSON.parse(fs.readFileSync(this.getSettingsGuardPath(), 'utf8'));
     } catch (_error) {
       guard = null;
     }
-    if (!guard || typeof guard !== 'object') {
-      this.writeSettingsGuard(this.settings);
+    const guardRevision = Number(guard && guard.revision) || 0;
+    const currentRevision = Number(this.settings.settingsRevision) || 0;
+    const localRevision = Number(localState && localState.revision) || 0;
+    const guardBindings = guard && Array.isArray(guard.bindings)
+      ? normalizeBindings({ bindings: guard.bindings, token: guard.token })
+      : [];
+    const currentBindings = normalizeBindings(this.settings);
+    const localBindings = localState
+      ? normalizeBindings({ bindings: localState.bindings, token: localState.token })
+      : [];
+    const currentHasBinding = currentBindings.length > 0;
+    const bindingLostFromGuard = guardBindings.length > 0 && !currentHasBinding;
+    const revisionWentBack = Boolean(guard) && currentRevision < guardRevision;
+    const useGuard = !localState && guardBindings.length > 0
+      && (bindingLostFromGuard || revisionWentBack);
+    const mergedBindings = normalizeBindings({
+      bindings: bindingRecoveryUtils.mergeBindingLists(
+        localBindings,
+        bindingRecoveryUtils.mergeBindingLists(currentBindings, useGuard ? guardBindings : []),
+      ),
+      token: this.settings.token,
+    });
+    let clientId = String(this.settings.clientId || '').trim();
+    const localClientId = String(localState && localState.clientId || '').trim();
+    const guardClientId = String(guard && guard.clientId || '').trim();
+    if (localClientId) clientId = localClientId;
+    else if (useGuard && guardClientId) clientId = guardClientId;
+    const apiBase = useGuard && guard && guard.apiBase
+      ? normalizeApiBase(guard.apiBase)
+      : this.settings.apiBase;
+    const bindingsChanged = JSON.stringify(mergedBindings) !== JSON.stringify(currentBindings);
+    const clientIdChanged = clientId !== String(this.settings.clientId || '').trim();
+    const apiBaseChanged = apiBase !== this.settings.apiBase;
+    const nextRevision = Math.max(currentRevision, localRevision, useGuard ? guardRevision : 0);
+    const revisionChanged = nextRevision > currentRevision;
+    if (!bindingsChanged && !clientIdChanged && !apiBaseChanged && !revisionChanged) {
+      if (!localState || Number(localState.revision) !== currentRevision) {
+        this.writeDeviceBindingState(this.settings);
+      }
+      if (!guard) this.writeSettingsGuard(this.settings);
       return;
     }
-    const guardRevision = Number(guard.revision) || 0;
-    const currentRevision = Number(this.settings.settingsRevision) || 0;
-    const guardBindings = Array.isArray(guard.bindings) ? guard.bindings.filter((item) => item && item.token) : [];
-    const currentBindings = Array.isArray(this.settings.bindings) ? this.settings.bindings : [];
-    const bindingLost = guardBindings.length > 0 && !currentBindings.some((item) => item && item.token);
-    const revisionWentBack = currentRevision < guardRevision;
-    if (!bindingLost && !revisionWentBack) return;
     const repaired = { ...this.settings };
-    if (guardBindings.length) {
-      repaired.bindings = guardBindings;
-      repaired.token = String(guard.token || '') || getPrimaryBoundToken(guardBindings);
+    if (bindingsChanged) {
+      repaired.bindings = mergedBindings;
+      repaired.token = getPrimaryBoundToken(mergedBindings);
     }
-    if (guard.clientId) repaired.clientId = String(guard.clientId);
-    if (guard.apiBase) repaired.apiBase = normalizeApiBase(guard.apiBase);
-    repaired.settingsRevision = Math.max(guardRevision, currentRevision);
+    if (clientIdChanged) repaired.clientId = clientId;
+    if (apiBaseChanged) repaired.apiBase = apiBase;
+    repaired.settingsRevision = nextRevision;
     try {
-      new Notice('检测到本机设置被回退（例如恢复了旧备份），已自动恢复绑定与设备标识。', 10000);
+      if (bindingsChanged && localBindings.length && !currentHasBinding) {
+        new Notice('检测到本机绑定丢失，已从本机设备记录自动恢复绑定与设备标识。', 10000);
+      } else if (useGuard) {
+        new Notice('检测到本机设置被回退（例如恢复了旧备份），已自动恢复绑定与设备标识。', 10000);
+      }
     } catch (_error) { /* notice is optional */ }
     await this.saveSettings(repaired);
   }
@@ -19349,6 +19435,9 @@ class WechatObsidianInboxPlugin extends Plugin {
         throw new Error('本地设备标识缺失，请更新到最新版插件并重启 Obsidian 后再绑定');
       }
       if (isBindingInvalidMessage(message)) {
+        if (requestPath !== '/bind' && requestPath !== '/unbind-self') {
+          this.recordBindingInvalidEvent(requestPath, response.status, message);
+        }
         throw new Error('绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」');
       }
       const requestError = createSyncApiRequestError(payload, response.status, message);
@@ -19362,6 +19451,9 @@ class WechatObsidianInboxPlugin extends Plugin {
         throw new Error('本地设备标识缺失，请更新到最新版插件并重启 Obsidian 后再绑定');
       }
       if (isBindingInvalidMessage(message)) {
+        if (requestPath !== '/bind' && requestPath !== '/unbind-self') {
+          this.recordBindingInvalidEvent(requestPath, response.status, message);
+        }
         throw new Error('绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」');
       }
       const requestError = createSyncApiRequestError(payload, response.status, message);
@@ -21085,6 +21177,100 @@ class WechatObsidianInboxPlugin extends Plugin {
     await this.saveSettings(nextSettings);
   }
 
+  recordBindingInvalidEvent(requestPath, status, rawMessage) {
+    try {
+      const event = bindingRecoveryUtils.normalizeBindingInvalidEvent({
+        at: new Date().toISOString(),
+        path: requestPath,
+        status: Number(status) || 0,
+        message: rawMessage,
+      });
+      if (!event) return;
+      this.lastBindingInvalidEvent = event;
+      if (this.settings && typeof this.settings === 'object') {
+        this.settings.lastBindingInvalid = event;
+      }
+    } catch (_error) { /* diagnostics only */ }
+  }
+
+  isBindLimitFullMessage(message) {
+    return /Bind code already bound|already[- ]bound|status\s*409\b/i.test(String(message || ''));
+  }
+
+  isTransientBindRecoveryError(error) {
+    const message = String(error && error.message || error || '');
+    if (isBindingInvalidMessage(message)) return false;
+    if (this.isBindLimitFullMessage(message)) return false;
+    if (error && (error.code === 'PLUGIN_BINDING_LIMIT_EXCEEDED' || error.code === 'INVALID_BIND_CODE')) return false;
+    if (/PLUGIN_BINDING_LIMIT_EXCEEDED|最多绑定/.test(message)) return false;
+    const status = Number(error && (error.statusCode || error.status) || 0);
+    if (status === 429 || status >= 500) return true;
+    if (status >= 400 && status < 500) return false;
+    return true;
+  }
+
+  // A binding is rejected only when the server no longer lists this clientId
+  // (for example another synced device overwrote data.json, or the device slot
+  // was reset). Re-register silently only into a free slot first; replace the
+  // oldest device only when the server reports the device limit is full. A
+  // transient network/server failure leaves the binding active so the next
+  // sync retries instead of disabling it.
+  async trySilentRebindBinding(binding) {
+    const normalizedToken = normalizeBindCodeInput(binding && binding.token);
+    if (!normalizedToken) return { status: 'failed' };
+    const deviceState = this.readDeviceBindingState();
+    if (!deviceState || !deviceState.clientId) return { status: 'failed' };
+    const isCurrentBindingActive = () => normalizeBindings(this.settings).some((item) => (
+      item.token === normalizedToken
+      && item.enabled !== false
+      && !['paused', 'unbound', 'needs_rebind'].includes(item.status)
+    ));
+    if (!isCurrentBindingActive()) return { status: 'cancelled' };
+    let clientId = String(this.settings && this.settings.clientId || '').trim();
+    if (!clientId) {
+      clientId = createClientId();
+      await this.saveSettings({ ...this.settings, clientId });
+    }
+    try {
+      await this.requestJson('/bind', 'POST', { clientId }, { token: normalizedToken });
+    } catch (firstError) {
+      const firstMessage = firstError && firstError.message ? firstError.message : String(firstError || '');
+      if (!this.isBindLimitFullMessage(firstMessage)) {
+        if (this.isTransientBindRecoveryError(firstError)) throw firstError;
+        return { status: 'failed', message: firstMessage };
+      }
+      if (!isCurrentBindingActive()) return { status: 'cancelled' };
+      try {
+        await this.requestJson('/bind', 'POST', { clientId, replaceOldest: true }, { token: normalizedToken });
+      } catch (replaceError) {
+        if (this.isTransientBindRecoveryError(replaceError)) throw replaceError;
+        return {
+          status: 'failed',
+          message: replaceError && replaceError.message ? replaceError.message : String(replaceError || ''),
+        };
+      }
+    }
+    if (!isCurrentBindingActive()) {
+      try {
+        await this.requestJson('/unbind-self', 'POST', { clientId }, { token: normalizedToken });
+      } catch (_error) { /* best-effort cleanup */ }
+      return { status: 'cancelled' };
+    }
+    const nextBindings = normalizeBindings(this.settings).map((item) => (
+      item.token === normalizedToken
+        ? { ...item, enabled: true, status: 'bound', lastError: '', unboundAt: '' }
+        : item
+    ));
+    const restored = nextBindings.find((item) => item.token === normalizedToken);
+    if (!restored) return { status: 'cancelled' };
+    await this.saveSettings({
+      ...this.settings,
+      token: getPrimaryBoundToken(nextBindings),
+      bindings: nextBindings,
+    });
+    return { status: 'recovered', binding: restored };
+  }
+
   async markBindingNeedsRebind(binding, reason = '') {
     const normalizedToken = normalizeBindCodeInput(binding && binding.token);
     if (!normalizedToken) return '';
@@ -22378,6 +22564,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       `最近权限查询失败：${this.settings.proEntitlementLastError
         ? `${this.settings.proEntitlementLastErrorAt || '时间未知'} ${this.settings.proEntitlementLastError}`
         : '无'}`,
+      `最近绑定失效：${bindingRecoveryUtils.formatBindingInvalidDiagnostic(this.settings.lastBindingInvalid)}`,
       ...(options.installationOnly ? [] : [
         '最近同步状态：',
         lastSyncText || syncLogText || '暂无 sync-last.log',
@@ -34654,9 +34841,12 @@ class WechatObsidianInboxPlugin extends Plugin {
       this.syncProgressNotice = null;
       this.showSyncProgress({ stage: 'fetching' });
 
-      for (const binding of bindings) {
+      for (const listedBinding of bindings) {
         if (this.autoSyncDisposed || (this.backgroundSyncActive && this.settings.autoSyncEnabled === false)) break;
-        if (this.backgroundSyncActive && binding.status === 'needs_rebind') continue;
+        if (this.backgroundSyncActive && listedBinding.status === 'needs_rebind') continue;
+        let binding = listedBinding;
+        let bindingRecoveryAttempted = false;
+        for (;;) {
         try {
           const result = await this.syncBinding(binding, checkedSubmissions);
           written.push(...result.written);
@@ -34707,19 +34897,46 @@ class WechatObsidianInboxPlugin extends Plugin {
             syncSnapshots.push(result.syncSnapshot);
           }
           cloudFallbackPending += Math.max(0, Number(result.cloudFallbackPending) || 0);
+          break;
         } catch (error) {
           const message = error.message || String(error);
-          pollFailed = true;
           if (isBindingInvalidMessage(message)) {
+            if (!bindingRecoveryAttempted) {
+              bindingRecoveryAttempted = true;
+              let recovery = null;
+              try {
+                // eslint-disable-next-line no-await-in-loop
+                recovery = await this.trySilentRebindBinding(binding);
+              } catch (recoveryError) {
+                pollFailed = true;
+                failed.push({
+                  recordId: binding.label || binding.token,
+                  message: `${binding.label || binding.token}：${recoveryError.message || String(recoveryError)}`,
+                });
+                break;
+              }
+              if (recovery && recovery.status === 'recovered' && recovery.binding) {
+                binding = recovery.binding;
+                continue;
+              }
+              if (recovery && recovery.status === 'cancelled') {
+                pollFailed = true;
+                break;
+              }
+            }
+            pollFailed = true;
             // eslint-disable-next-line no-await-in-loop
             const actionMessage = await this.markBindingNeedsRebind(binding, message);
             if (actionMessage) conversionWarnings.push(actionMessage);
-            continue;
+            break;
           }
+          pollFailed = true;
           failed.push({
             recordId: binding.label || binding.token,
             message: `${binding.label || binding.token}：${message}`,
           });
+          break;
+        }
         }
       }
 

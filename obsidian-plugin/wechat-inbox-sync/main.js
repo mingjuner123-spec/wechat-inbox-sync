@@ -8319,6 +8319,104 @@ var require_feishu_image_display = __commonJS({
   }
 });
 
+// src/binding-recovery-utils.js
+var require_binding_recovery_utils = __commonJS({
+  "src/binding-recovery-utils.js"(exports2, module2) {
+    "use strict";
+    var crypto2 = require("crypto");
+    var path2 = require("path");
+    var DEVICE_STATE_SCHEMA = 1;
+    function normalizeVaultScopePath(vaultPath, platform = process.platform) {
+      const raw = String(vaultPath || "").trim();
+      if (!raw) return "";
+      const resolved = path2.resolve(raw);
+      return platform === "win32" ? resolved.toLowerCase() : resolved;
+    }
+    __name(normalizeVaultScopePath, "normalizeVaultScopePath");
+    function getDeviceBindingStatePath({ homeDir, vaultPath, platform = process.platform } = {}) {
+      const home = String(homeDir || "").trim();
+      const scopeSource = normalizeVaultScopePath(vaultPath, platform);
+      if (!home || !scopeSource) return "";
+      const scope = crypto2.createHash("sha256").update(scopeSource).digest("hex").slice(0, 12);
+      return path2.join(home, ".wechat-inbox-sync", `device-bindings-${scope}.json`);
+    }
+    __name(getDeviceBindingStatePath, "getDeviceBindingStatePath");
+    function normalizeDeviceBindingState(raw) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const clientId = String(raw.clientId || "").trim();
+      const bindings = Array.isArray(raw.bindings) ? raw.bindings.filter((item) => item && typeof item === "object" && String(item.token || "").trim()) : [];
+      if (!clientId && !bindings.length) return null;
+      return {
+        schema: DEVICE_STATE_SCHEMA,
+        revision: Number(raw.revision) || 0,
+        updatedAt: String(raw.updatedAt || "").trim(),
+        clientId,
+        token: String(raw.token || "").trim(),
+        bindings,
+        apiBase: String(raw.apiBase || "").trim()
+      };
+    }
+    __name(normalizeDeviceBindingState, "normalizeDeviceBindingState");
+    function mergeBindingLists(primary, secondary) {
+      const result = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const list of [primary, secondary]) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          if (!item || typeof item !== "object") continue;
+          const token = String(item.token || "").trim();
+          if (!token || seen.has(token)) continue;
+          seen.add(token);
+          result.push(item);
+        }
+      }
+      return result;
+    }
+    __name(mergeBindingLists, "mergeBindingLists");
+    function sanitizeBindingInvalidPath(requestPath) {
+      const raw = String(requestPath || "").split("?")[0].split("#")[0].trim();
+      if (!raw) return "";
+      return ("/" + raw.replace(/^\/+/, "")).slice(0, 120);
+    }
+    __name(sanitizeBindingInvalidPath, "sanitizeBindingInvalidPath");
+    function normalizeBindingInvalidEvent(event) {
+      if (!event || typeof event !== "object") return null;
+      const message = String(event.message || "").replace(/\s+/g, " ").trim().slice(0, 200);
+      const status = Number(event.status);
+      const at = String(event.at || "").trim().slice(0, 40);
+      const requestPath = sanitizeBindingInvalidPath(event.path);
+      if (!message && !status && !requestPath) return null;
+      return {
+        at,
+        path: requestPath,
+        status: Number.isFinite(status) && status > 0 ? status : 0,
+        message
+      };
+    }
+    __name(normalizeBindingInvalidEvent, "normalizeBindingInvalidEvent");
+    function formatBindingInvalidDiagnostic(event) {
+      const normalized = normalizeBindingInvalidEvent(event);
+      if (!normalized) return "无";
+      return [
+        normalized.at || "时间未知",
+        normalized.path || "/",
+        normalized.status ? String(normalized.status) : "无状态码",
+        normalized.message || "无原始信息"
+      ].join(" ");
+    }
+    __name(formatBindingInvalidDiagnostic, "formatBindingInvalidDiagnostic");
+    module2.exports = {
+      DEVICE_STATE_SCHEMA,
+      getDeviceBindingStatePath,
+      normalizeDeviceBindingState,
+      mergeBindingLists,
+      sanitizeBindingInvalidPath,
+      normalizeBindingInvalidEvent,
+      formatBindingInvalidDiagnostic
+    };
+  }
+});
+
 // src/asr-timeout-process-group.js
 var require_asr_timeout_process_group = __commonJS({
   "src/asr-timeout-process-group.js"(exports2, module2) {
@@ -26137,6 +26235,7 @@ function retainedSyncFailureContext(item = {}) {
 __name(retainedSyncFailureContext, "retainedSyncFailureContext");
 var { createFeishuImageDisplay, parseFeishuImageUrl, MAX_IMAGE_BYTES } = require_feishu_image_display();
 var crypto = require("crypto");
+var bindingRecoveryUtils = require_binding_recovery_utils();
 var asrRecovery = require_asr_recovery_utils();
 var asrTimeoutProcessGroup = require_asr_timeout_process_group();
 var asrStartupTimeout = require_asr_startup_timeout();
@@ -26500,7 +26599,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.63";
+var PLUGIN_RUNTIME_VERSION = "1.4.64";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -42425,6 +42524,50 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
   getSettingsGuardPath() {
     return path.join(this.getPluginBaseDir(), "settings-guard.json");
   }
+  getDeviceBindingStatePath() {
+    const adapter = this.app && this.app.vault && this.app.vault.adapter;
+    const vaultPath = adapter && adapter.basePath ? String(adapter.basePath) : "";
+    return bindingRecoveryUtils.getDeviceBindingStatePath({
+      homeDir: os.homedir(),
+      vaultPath,
+      platform: process.platform
+    });
+  }
+  readDeviceBindingState() {
+    try {
+      const target = this.getDeviceBindingStatePath();
+      if (!target) return null;
+      return bindingRecoveryUtils.normalizeDeviceBindingState(
+        JSON.parse(fs.readFileSync(target, "utf8"))
+      );
+    } catch (_error) {
+      return null;
+    }
+  }
+  // Device-local copy of the binding identity. Unlike data.json and the guard
+  // next to it, this file lives outside the vault and is never synced, so
+  // another device writing the vault cannot strip this machine's clientId or
+  // bindings.
+  writeDeviceBindingState(settings) {
+    try {
+      const target = this.getDeviceBindingStatePath();
+      if (!target) return;
+      const state = {
+        schema: bindingRecoveryUtils.DEVICE_STATE_SCHEMA,
+        revision: Number(settings && settings.settingsRevision) || 0,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        clientId: String(settings && settings.clientId || ""),
+        token: String(settings && settings.token || ""),
+        bindings: Array.isArray(settings && settings.bindings) ? settings.bindings : [],
+        apiBase: String(settings && settings.apiBase || "")
+      };
+      const temporary = `${target}.tmp-${process.pid}-${Date.now()}`;
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(temporary, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 384 });
+      fs.renameSync(temporary, target);
+    } catch (_error) {
+    }
+  }
   writeSettingsGuard(settings) {
     try {
       const guard = {
@@ -42443,35 +42586,65 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       fs.renameSync(temporary, target);
     } catch (_error) {
     }
+    this.writeDeviceBindingState(settings);
   }
   async applySettingsRollbackGuard() {
+    const localState = this.readDeviceBindingState();
     let guard = null;
     try {
       guard = JSON.parse(fs.readFileSync(this.getSettingsGuardPath(), "utf8"));
     } catch (_error) {
       guard = null;
     }
-    if (!guard || typeof guard !== "object") {
-      this.writeSettingsGuard(this.settings);
+    const guardRevision = Number(guard && guard.revision) || 0;
+    const currentRevision = Number(this.settings.settingsRevision) || 0;
+    const localRevision = Number(localState && localState.revision) || 0;
+    const guardBindings = guard && Array.isArray(guard.bindings) ? normalizeBindings({ bindings: guard.bindings, token: guard.token }) : [];
+    const currentBindings = normalizeBindings(this.settings);
+    const localBindings = localState ? normalizeBindings({ bindings: localState.bindings, token: localState.token }) : [];
+    const currentHasBinding = currentBindings.length > 0;
+    const bindingLostFromGuard = guardBindings.length > 0 && !currentHasBinding;
+    const revisionWentBack = Boolean(guard) && currentRevision < guardRevision;
+    const useGuard = !localState && guardBindings.length > 0 && (bindingLostFromGuard || revisionWentBack);
+    const mergedBindings = normalizeBindings({
+      bindings: bindingRecoveryUtils.mergeBindingLists(
+        localBindings,
+        bindingRecoveryUtils.mergeBindingLists(currentBindings, useGuard ? guardBindings : [])
+      ),
+      token: this.settings.token
+    });
+    let clientId = String(this.settings.clientId || "").trim();
+    const localClientId = String(localState && localState.clientId || "").trim();
+    const guardClientId = String(guard && guard.clientId || "").trim();
+    if (localClientId) clientId = localClientId;
+    else if (useGuard && guardClientId) clientId = guardClientId;
+    const apiBase = useGuard && guard && guard.apiBase ? normalizeApiBase(guard.apiBase) : this.settings.apiBase;
+    const bindingsChanged = JSON.stringify(mergedBindings) !== JSON.stringify(currentBindings);
+    const clientIdChanged = clientId !== String(this.settings.clientId || "").trim();
+    const apiBaseChanged = apiBase !== this.settings.apiBase;
+    const nextRevision = Math.max(currentRevision, localRevision, useGuard ? guardRevision : 0);
+    const revisionChanged = nextRevision > currentRevision;
+    if (!bindingsChanged && !clientIdChanged && !apiBaseChanged && !revisionChanged) {
+      if (!localState || Number(localState.revision) !== currentRevision) {
+        this.writeDeviceBindingState(this.settings);
+      }
+      if (!guard) this.writeSettingsGuard(this.settings);
       return;
     }
-    const guardRevision = Number(guard.revision) || 0;
-    const currentRevision = Number(this.settings.settingsRevision) || 0;
-    const guardBindings = Array.isArray(guard.bindings) ? guard.bindings.filter((item) => item && item.token) : [];
-    const currentBindings = Array.isArray(this.settings.bindings) ? this.settings.bindings : [];
-    const bindingLost = guardBindings.length > 0 && !currentBindings.some((item) => item && item.token);
-    const revisionWentBack = currentRevision < guardRevision;
-    if (!bindingLost && !revisionWentBack) return;
     const repaired = { ...this.settings };
-    if (guardBindings.length) {
-      repaired.bindings = guardBindings;
-      repaired.token = String(guard.token || "") || getPrimaryBoundToken(guardBindings);
+    if (bindingsChanged) {
+      repaired.bindings = mergedBindings;
+      repaired.token = getPrimaryBoundToken(mergedBindings);
     }
-    if (guard.clientId) repaired.clientId = String(guard.clientId);
-    if (guard.apiBase) repaired.apiBase = normalizeApiBase(guard.apiBase);
-    repaired.settingsRevision = Math.max(guardRevision, currentRevision);
+    if (clientIdChanged) repaired.clientId = clientId;
+    if (apiBaseChanged) repaired.apiBase = apiBase;
+    repaired.settingsRevision = nextRevision;
     try {
-      new Notice("检测到本机设置被回退（例如恢复了旧备份），已自动恢复绑定与设备标识。", 1e4);
+      if (bindingsChanged && localBindings.length && !currentHasBinding) {
+        new Notice("检测到本机绑定丢失，已从本机设备记录自动恢复绑定与设备标识。", 1e4);
+      } else if (useGuard) {
+        new Notice("检测到本机设置被回退（例如恢复了旧备份），已自动恢复绑定与设备标识。", 1e4);
+      }
     } catch (_error) {
     }
     await this.saveSettings(repaired);
@@ -43190,6 +43363,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         throw new Error("本地设备标识缺失，请更新到最新版插件并重启 Obsidian 后再绑定");
       }
       if (isBindingInvalidMessage(message)) {
+        if (requestPath !== "/bind" && requestPath !== "/unbind-self") {
+          this.recordBindingInvalidEvent(requestPath, response.status, message);
+        }
         throw new Error("绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」");
       }
       const requestError = createSyncApiRequestError(payload, response.status, message);
@@ -43203,6 +43379,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         throw new Error("本地设备标识缺失，请更新到最新版插件并重启 Obsidian 后再绑定");
       }
       if (isBindingInvalidMessage(message)) {
+        if (requestPath !== "/bind" && requestPath !== "/unbind-self") {
+          this.recordBindingInvalidEvent(requestPath, response.status, message);
+        }
         throw new Error("绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」");
       }
       const requestError = createSyncApiRequestError(payload, response.status, message);
@@ -44714,6 +44893,90 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
     await this.saveSettings(nextSettings);
   }
+  recordBindingInvalidEvent(requestPath, status, rawMessage) {
+    try {
+      const event = bindingRecoveryUtils.normalizeBindingInvalidEvent({
+        at: (/* @__PURE__ */ new Date()).toISOString(),
+        path: requestPath,
+        status: Number(status) || 0,
+        message: rawMessage
+      });
+      if (!event) return;
+      this.lastBindingInvalidEvent = event;
+      if (this.settings && typeof this.settings === "object") {
+        this.settings.lastBindingInvalid = event;
+      }
+    } catch (_error) {
+    }
+  }
+  isBindLimitFullMessage(message) {
+    return /Bind code already bound|already[- ]bound|status\s*409\b/i.test(String(message || ""));
+  }
+  isTransientBindRecoveryError(error) {
+    const message = String(error && error.message || error || "");
+    if (isBindingInvalidMessage(message)) return false;
+    if (this.isBindLimitFullMessage(message)) return false;
+    if (error && (error.code === "PLUGIN_BINDING_LIMIT_EXCEEDED" || error.code === "INVALID_BIND_CODE")) return false;
+    if (/PLUGIN_BINDING_LIMIT_EXCEEDED|最多绑定/.test(message)) return false;
+    const status = Number(error && (error.statusCode || error.status) || 0);
+    if (status === 429 || status >= 500) return true;
+    if (status >= 400 && status < 500) return false;
+    return true;
+  }
+  // A binding is rejected only when the server no longer lists this clientId
+  // (for example another synced device overwrote data.json, or the device slot
+  // was reset). Re-register silently only into a free slot first; replace the
+  // oldest device only when the server reports the device limit is full. A
+  // transient network/server failure leaves the binding active so the next
+  // sync retries instead of disabling it.
+  async trySilentRebindBinding(binding) {
+    const normalizedToken = normalizeBindCodeInput(binding && binding.token);
+    if (!normalizedToken) return { status: "failed" };
+    const deviceState = this.readDeviceBindingState();
+    if (!deviceState || !deviceState.clientId) return { status: "failed" };
+    const isCurrentBindingActive = /* @__PURE__ */ __name(() => normalizeBindings(this.settings).some((item) => item.token === normalizedToken && item.enabled !== false && !["paused", "unbound", "needs_rebind"].includes(item.status)), "isCurrentBindingActive");
+    if (!isCurrentBindingActive()) return { status: "cancelled" };
+    let clientId = String(this.settings && this.settings.clientId || "").trim();
+    if (!clientId) {
+      clientId = createClientId();
+      await this.saveSettings({ ...this.settings, clientId });
+    }
+    try {
+      await this.requestJson("/bind", "POST", { clientId }, { token: normalizedToken });
+    } catch (firstError) {
+      const firstMessage = firstError && firstError.message ? firstError.message : String(firstError || "");
+      if (!this.isBindLimitFullMessage(firstMessage)) {
+        if (this.isTransientBindRecoveryError(firstError)) throw firstError;
+        return { status: "failed", message: firstMessage };
+      }
+      if (!isCurrentBindingActive()) return { status: "cancelled" };
+      try {
+        await this.requestJson("/bind", "POST", { clientId, replaceOldest: true }, { token: normalizedToken });
+      } catch (replaceError) {
+        if (this.isTransientBindRecoveryError(replaceError)) throw replaceError;
+        return {
+          status: "failed",
+          message: replaceError && replaceError.message ? replaceError.message : String(replaceError || "")
+        };
+      }
+    }
+    if (!isCurrentBindingActive()) {
+      try {
+        await this.requestJson("/unbind-self", "POST", { clientId }, { token: normalizedToken });
+      } catch (_error) {
+      }
+      return { status: "cancelled" };
+    }
+    const nextBindings = normalizeBindings(this.settings).map((item) => item.token === normalizedToken ? { ...item, enabled: true, status: "bound", lastError: "", unboundAt: "" } : item);
+    const restored = nextBindings.find((item) => item.token === normalizedToken);
+    if (!restored) return { status: "cancelled" };
+    await this.saveSettings({
+      ...this.settings,
+      token: getPrimaryBoundToken(nextBindings),
+      bindings: nextBindings
+    });
+    return { status: "recovered", binding: restored };
+  }
   async markBindingNeedsRebind(binding, reason = "") {
     const normalizedToken = normalizeBindCodeInput(binding && binding.token);
     if (!normalizedToken) return "";
@@ -45865,6 +46128,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       `绑定码：${this.getActiveBindings().map((item) => `${item.label || ""}:[REDACTED]`).join(", ") || "-"}`,
       `权限缓存：${JSON.stringify(redactSensitiveObject(this.settings.localTranscriptionEntitlementStatus || {}))}`,
       `最近权限查询失败：${this.settings.proEntitlementLastError ? `${this.settings.proEntitlementLastErrorAt || "时间未知"} ${this.settings.proEntitlementLastError}` : "无"}`,
+      `最近绑定失效：${bindingRecoveryUtils.formatBindingInvalidDiagnostic(this.settings.lastBindingInvalid)}`,
       ...options.installationOnly ? [] : [
         "最近同步状态：",
         lastSyncText || syncLogText || "暂无 sync-last.log",
@@ -57211,71 +57475,100 @@ ${finalized.markdown}
       let cloudFallbackPending = 0;
       this.syncProgressNotice = null;
       this.showSyncProgress({ stage: "fetching" });
-      for (const binding of bindings) {
+      for (const listedBinding of bindings) {
         if (this.autoSyncDisposed || this.backgroundSyncActive && this.settings.autoSyncEnabled === false) break;
-        if (this.backgroundSyncActive && binding.status === "needs_rebind") continue;
-        try {
-          const result = await this.syncBinding(binding, checkedSubmissions);
-          written.push(...result.written);
-          failed.push(...result.failed);
-          partialSavedNotes.push(...result.failed.filter((item) => item.partialSaved).map((item) => item.partialSaved));
-          result.written.forEach((item) => {
-            const recordId = getRecordId(item);
-            if (recordId) recentResolvedEntries.push({ recordId, bindingToken: binding.token });
-          });
-          result.failed.forEach((item) => {
-            const recordId = String(item && item.recordId || "").trim();
-            if (!recordId) return;
-            recentFailureEntries.push({
-              recordId,
-              bindingToken: binding.token,
-              bindingLabel: binding.label,
-              message: item.message,
-              ...retainedSyncFailureContext(item),
-              retryCount: item.retryCount,
-              ...item.setupRequired ? { setupRequired: true, setupCode: item.setupCode } : {},
-              ...retainedSyncFailureDiagnostic(item.diagnostic, this.settings) ? { diagnostic: retainedSyncFailureDiagnostic(item.diagnostic, this.settings) } : {}
+        if (this.backgroundSyncActive && listedBinding.status === "needs_rebind") continue;
+        let binding = listedBinding;
+        let bindingRecoveryAttempted = false;
+        for (; ; ) {
+          try {
+            const result = await this.syncBinding(binding, checkedSubmissions);
+            written.push(...result.written);
+            failed.push(...result.failed);
+            partialSavedNotes.push(...result.failed.filter((item) => item.partialSaved).map((item) => item.partialSaved));
+            result.written.forEach((item) => {
+              const recordId = getRecordId(item);
+              if (recordId) recentResolvedEntries.push({ recordId, bindingToken: binding.token });
             });
-          });
-          if (result.skipped && result.skipped.length) {
-            skipped.push(...result.skipped);
-            result.skipped.forEach((item) => {
+            result.failed.forEach((item) => {
               const recordId = String(item && item.recordId || "").trim();
-              const reason = String(item && item.reason || "").trim();
-              if (!recordId || ![
-                "already-committed-local-receipt",
-                "already-synced-local",
-                "deleted-current-transcription",
-                "deleted-expired-xhs-shortlink"
-              ].includes(reason)) return;
-              recentResolvedEntries.push({ recordId, bindingToken: binding.token });
+              if (!recordId) return;
+              recentFailureEntries.push({
+                recordId,
+                bindingToken: binding.token,
+                bindingLabel: binding.label,
+                message: item.message,
+                ...retainedSyncFailureContext(item),
+                retryCount: item.retryCount,
+                ...item.setupRequired ? { setupRequired: true, setupCode: item.setupCode } : {},
+                ...retainedSyncFailureDiagnostic(item.diagnostic, this.settings) ? { diagnostic: retainedSyncFailureDiagnostic(item.diagnostic, this.settings) } : {}
+              });
             });
+            if (result.skipped && result.skipped.length) {
+              skipped.push(...result.skipped);
+              result.skipped.forEach((item) => {
+                const recordId = String(item && item.recordId || "").trim();
+                const reason = String(item && item.reason || "").trim();
+                if (!recordId || ![
+                  "already-committed-local-receipt",
+                  "already-synced-local",
+                  "deleted-current-transcription",
+                  "deleted-expired-xhs-shortlink"
+                ].includes(reason)) return;
+                recentResolvedEntries.push({ recordId, bindingToken: binding.token });
+              });
+            }
+            if (result.conversionWarnings && result.conversionWarnings.length) {
+              conversionWarnings.push(...result.conversionWarnings);
+            }
+            if (result.completionWarnings && result.completionWarnings.length) {
+              completionWarnings.push(...result.completionWarnings);
+            }
+            if (result.pendingReview && (result.pendingReview.total || result.pendingReview.audioVideoCount)) {
+              pendingReviews.push(result.pendingReview);
+            }
+            if (result.syncSnapshot) {
+              syncSnapshots.push(result.syncSnapshot);
+            }
+            cloudFallbackPending += Math.max(0, Number(result.cloudFallbackPending) || 0);
+            break;
+          } catch (error) {
+            const message = error.message || String(error);
+            if (isBindingInvalidMessage(message)) {
+              if (!bindingRecoveryAttempted) {
+                bindingRecoveryAttempted = true;
+                let recovery = null;
+                try {
+                  recovery = await this.trySilentRebindBinding(binding);
+                } catch (recoveryError) {
+                  pollFailed = true;
+                  failed.push({
+                    recordId: binding.label || binding.token,
+                    message: `${binding.label || binding.token}：${recoveryError.message || String(recoveryError)}`
+                  });
+                  break;
+                }
+                if (recovery && recovery.status === "recovered" && recovery.binding) {
+                  binding = recovery.binding;
+                  continue;
+                }
+                if (recovery && recovery.status === "cancelled") {
+                  pollFailed = true;
+                  break;
+                }
+              }
+              pollFailed = true;
+              const actionMessage = await this.markBindingNeedsRebind(binding, message);
+              if (actionMessage) conversionWarnings.push(actionMessage);
+              break;
+            }
+            pollFailed = true;
+            failed.push({
+              recordId: binding.label || binding.token,
+              message: `${binding.label || binding.token}：${message}`
+            });
+            break;
           }
-          if (result.conversionWarnings && result.conversionWarnings.length) {
-            conversionWarnings.push(...result.conversionWarnings);
-          }
-          if (result.completionWarnings && result.completionWarnings.length) {
-            completionWarnings.push(...result.completionWarnings);
-          }
-          if (result.pendingReview && (result.pendingReview.total || result.pendingReview.audioVideoCount)) {
-            pendingReviews.push(result.pendingReview);
-          }
-          if (result.syncSnapshot) {
-            syncSnapshots.push(result.syncSnapshot);
-          }
-          cloudFallbackPending += Math.max(0, Number(result.cloudFallbackPending) || 0);
-        } catch (error) {
-          const message = error.message || String(error);
-          pollFailed = true;
-          if (isBindingInvalidMessage(message)) {
-            const actionMessage = await this.markBindingNeedsRebind(binding, message);
-            if (actionMessage) conversionWarnings.push(actionMessage);
-            continue;
-          }
-          failed.push({
-            recordId: binding.label || binding.token,
-            message: `${binding.label || binding.token}：${message}`
-          });
         }
       }
       const currentFailureKeys = new Set(recentFailureEntries.map((item) => `${normalizeBindCodeInput(item.bindingToken)}:${String(item.recordId || "").trim()}`));
