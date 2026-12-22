@@ -19435,7 +19435,9 @@ class WechatObsidianInboxPlugin extends Plugin {
         throw new Error('本地设备标识缺失，请更新到最新版插件并重启 Obsidian 后再绑定');
       }
       if (isBindingInvalidMessage(message)) {
-        this.recordBindingInvalidEvent(requestPath, response.status, message);
+        if (requestPath !== '/bind' && requestPath !== '/unbind-self') {
+          this.recordBindingInvalidEvent(requestPath, response.status, message);
+        }
         throw new Error('绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」');
       }
       const requestError = createSyncApiRequestError(payload, response.status, message);
@@ -19449,7 +19451,9 @@ class WechatObsidianInboxPlugin extends Plugin {
         throw new Error('本地设备标识缺失，请更新到最新版插件并重启 Obsidian 后再绑定');
       }
       if (isBindingInvalidMessage(message)) {
-        this.recordBindingInvalidEvent(requestPath, response.status, message);
+        if (requestPath !== '/bind' && requestPath !== '/unbind-self') {
+          this.recordBindingInvalidEvent(requestPath, response.status, message);
+        }
         throw new Error('绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」');
       }
       const requestError = createSyncApiRequestError(payload, response.status, message);
@@ -21189,23 +21193,62 @@ class WechatObsidianInboxPlugin extends Plugin {
     } catch (_error) { /* diagnostics only */ }
   }
 
+  isBindLimitFullMessage(message) {
+    return /Bind code already bound|already[- ]bound|status\s*409\b/i.test(String(message || ''));
+  }
+
+  isTransientBindRecoveryError(error) {
+    const message = String(error && error.message || error || '');
+    if (isBindingInvalidMessage(message)) return false;
+    if (this.isBindLimitFullMessage(message)) return false;
+    if (error && (error.code === 'PLUGIN_BINDING_LIMIT_EXCEEDED' || error.code === 'INVALID_BIND_CODE')) return false;
+    if (/PLUGIN_BINDING_LIMIT_EXCEEDED|最多绑定/.test(message)) return false;
+    const status = Number(error && (error.statusCode || error.status) || 0);
+    if (status === 429 || status >= 500) return true;
+    if (status >= 400 && status < 500) return false;
+    return true;
+  }
+
   // A binding is rejected only when the server no longer lists this clientId
   // (for example another synced device overwrote data.json, or the device slot
-  // was reset). If the bind code itself is still active and a slot is free,
-  // /bind re-registers this client silently instead of forcing the user to
-  // rebind. Any failure falls back to the existing needs_rebind flow.
+  // was reset). Re-register silently only into a free slot first; replace the
+  // oldest device only when the server reports the device limit is full. A
+  // transient network/server failure leaves the binding active so the next
+  // sync retries instead of disabling it.
   async trySilentRebindBinding(binding) {
     const normalizedToken = normalizeBindCodeInput(binding && binding.token);
-    if (!normalizedToken) return null;
+    if (!normalizedToken) return { status: 'failed' };
+    const hasCurrentBinding = () => normalizeBindings(this.settings)
+      .some((item) => item.token === normalizedToken);
+    if (!hasCurrentBinding()) return { status: 'cancelled' };
     let clientId = String(this.settings && this.settings.clientId || '').trim();
     if (!clientId) {
       clientId = createClientId();
       await this.saveSettings({ ...this.settings, clientId });
     }
     try {
-      await this.requestJson('/bind', 'POST', { clientId, replaceOldest: true }, { token: normalizedToken });
-    } catch (_error) {
-      return null;
+      await this.requestJson('/bind', 'POST', { clientId }, { token: normalizedToken });
+    } catch (firstError) {
+      const firstMessage = firstError && firstError.message ? firstError.message : String(firstError || '');
+      if (!this.isBindLimitFullMessage(firstMessage)) {
+        if (this.isTransientBindRecoveryError(firstError)) throw firstError;
+        return { status: 'failed', message: firstMessage };
+      }
+      try {
+        await this.requestJson('/bind', 'POST', { clientId, replaceOldest: true }, { token: normalizedToken });
+      } catch (replaceError) {
+        if (this.isTransientBindRecoveryError(replaceError)) throw replaceError;
+        return {
+          status: 'failed',
+          message: replaceError && replaceError.message ? replaceError.message : String(replaceError || ''),
+        };
+      }
+    }
+    if (!hasCurrentBinding()) {
+      try {
+        await this.requestJson('/unbind-self', 'POST', { clientId }, { token: normalizedToken });
+      } catch (_error) { /* best-effort cleanup */ }
+      return { status: 'cancelled' };
     }
     const nextBindings = normalizeBindings(this.settings).map((item) => (
       item.token === normalizedToken
@@ -21213,13 +21256,13 @@ class WechatObsidianInboxPlugin extends Plugin {
         : item
     ));
     const restored = nextBindings.find((item) => item.token === normalizedToken);
-    if (!restored) return null;
+    if (!restored) return { status: 'cancelled' };
     await this.saveSettings({
       ...this.settings,
       token: getPrimaryBoundToken(nextBindings),
       bindings: nextBindings,
     });
-    return restored;
+    return { status: 'recovered', binding: restored };
   }
 
   async markBindingNeedsRebind(binding, reason = '') {
@@ -34854,11 +34897,25 @@ class WechatObsidianInboxPlugin extends Plugin {
           if (isBindingInvalidMessage(message)) {
             if (!bindingRecoveryAttempted) {
               bindingRecoveryAttempted = true;
-              // eslint-disable-next-line no-await-in-loop
-              const recoveredBinding = await this.trySilentRebindBinding(binding);
-              if (recoveredBinding) {
-                binding = recoveredBinding;
+              let recovery = null;
+              try {
+                // eslint-disable-next-line no-await-in-loop
+                recovery = await this.trySilentRebindBinding(binding);
+              } catch (recoveryError) {
+                pollFailed = true;
+                failed.push({
+                  recordId: binding.label || binding.token,
+                  message: `${binding.label || binding.token}：${recoveryError.message || String(recoveryError)}`,
+                });
+                break;
+              }
+              if (recovery && recovery.status === 'recovered' && recovery.binding) {
+                binding = recovery.binding;
                 continue;
+              }
+              if (recovery && recovery.status === 'cancelled') {
+                pollFailed = true;
+                break;
               }
             }
             pollFailed = true;

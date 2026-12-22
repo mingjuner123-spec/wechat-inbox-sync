@@ -17,11 +17,9 @@ function normalizeVaultScopePath(vaultPath, platform = process.platform) {
 // overwriting another device's clientId and bindings.
 function getDeviceBindingStatePath({ homeDir, vaultPath, platform = process.platform } = {}) {
   const home = String(homeDir || '').trim();
-  if (!home) return '';
   const scopeSource = normalizeVaultScopePath(vaultPath, platform);
-  const scope = scopeSource
-    ? crypto.createHash('sha256').update(scopeSource).digest('hex').slice(0, 12)
-    : 'default';
+  if (!home || !scopeSource) return '';
+  const scope = crypto.createHash('sha256').update(scopeSource).digest('hex').slice(0, 12);
   return path.join(home, '.wechat-inbox-sync', `device-bindings-${scope}.json`);
 }
 

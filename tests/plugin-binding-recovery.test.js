@@ -34,6 +34,14 @@ assert.notStrictEqual(
 );
 assert.strictEqual(
   bindingRecoveryUtils.getDeviceBindingStatePath({
+    homeDir: '/home/user',
+    vaultPath: '',
+    platform: 'linux',
+  }),
+  '',
+);
+assert.strictEqual(
+  bindingRecoveryUtils.getDeviceBindingStatePath({
     homeDir: 'C:\\Users\\Dev',
     vaultPath: 'C:\\Vaults\\Notes',
     platform: 'win32',
@@ -249,23 +257,21 @@ async function main() {
     };
   }
 
-  // D. When a sync fails because this clientId is no longer registered, the
-  // plugin re-registers the same bind code once and continues without marking
-  // needs_rebind or asking the user to rebind.
-  {
-    const paths = makePaths('silent-recover');
-    const plugin = await createPlugin({
+  function createRecoveryPlugin(label, clientId) {
+    const paths = makePaths(label);
+    return createPlugin({
       settings: {
         apiBase: originalSyncBase,
-        clientId: 'obsidian-recover',
+        clientId,
         token: bindingA.token,
         bindings: [bindingA],
       },
       paths,
     });
-    stubSyncRunPlugin(plugin);
+  }
+
+  function stubInvalidThenOkSync(plugin) {
     const syncAttempts = [];
-    const bindRequests = [];
     plugin.getActiveBindings = () => plugin.settings.bindings;
     plugin.syncBinding = async (binding) => {
       syncAttempts.push(binding.status);
@@ -274,6 +280,22 @@ async function main() {
       }
       return emptySyncResult();
     };
+    return syncAttempts;
+  }
+
+  function createBindLimitError(message = 'Bind code already bound') {
+    const error = new Error(message);
+    error.status = 409;
+    error.statusCode = 409;
+    return error;
+  }
+
+  // D. A free device slot is used first: plain /bind without replaceOldest.
+  {
+    const plugin = await createRecoveryPlugin('silent-recover-free', 'obsidian-recover');
+    stubSyncRunPlugin(plugin);
+    const syncAttempts = stubInvalidThenOkSync(plugin);
+    const bindRequests = [];
     plugin.requestJson = async (requestPath, method, body, binding) => {
       bindRequests.push({ requestPath, method, body, binding });
       return { success: true };
@@ -284,13 +306,87 @@ async function main() {
     assert.strictEqual(bindRequests[0].requestPath, '/bind');
     assert.strictEqual(bindRequests[0].method, 'POST');
     assert.strictEqual(bindRequests[0].body.clientId, 'obsidian-recover');
-    assert.strictEqual(bindRequests[0].body.replaceOldest, true);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(bindRequests[0].body, 'replaceOldest'), false);
     assert.strictEqual(bindRequests[0].binding.token, bindingA.token);
     assert.deepStrictEqual(syncAttempts, ['bound', 'bound']);
     assert.strictEqual(plugin.settings.bindings[0].status, 'bound');
     assert.strictEqual(plugin.settings.bindings[0].enabled, true);
     assert.strictEqual(result.pollFailed, false);
     assert.strictEqual(notices.some((message) => message.includes('已失效')), false);
+  }
+
+  // D2. When the device limit is full (409), replace the oldest device once.
+  {
+    const plugin = await createRecoveryPlugin('silent-recover-full', 'obsidian-recover-full');
+    stubSyncRunPlugin(plugin);
+    const syncAttempts = stubInvalidThenOkSync(plugin);
+    const bindRequests = [];
+    plugin.requestJson = async (requestPath, method, body, binding) => {
+      bindRequests.push({ requestPath, method, body, binding });
+      if (requestPath === '/bind' && body.replaceOldest !== true) {
+        throw createBindLimitError();
+      }
+      return { success: true };
+    };
+    notices.length = 0;
+    const result = await plugin.runSyncInboxOnce(false);
+    assert.strictEqual(bindRequests.length, 2);
+    assert.strictEqual(bindRequests[0].requestPath, '/bind');
+    assert.strictEqual(bindRequests[0].body.clientId, 'obsidian-recover-full');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(bindRequests[0].body, 'replaceOldest'), false);
+    assert.strictEqual(bindRequests[1].requestPath, '/bind');
+    assert.strictEqual(bindRequests[1].body.clientId, 'obsidian-recover-full');
+    assert.strictEqual(bindRequests[1].body.replaceOldest, true);
+    assert.deepStrictEqual(syncAttempts, ['bound', 'bound']);
+    assert.strictEqual(plugin.settings.bindings[0].status, 'bound');
+    assert.strictEqual(result.pollFailed, false);
+  }
+
+  // F. A transient failure during recovery must not disable the binding.
+  {
+    const plugin = await createRecoveryPlugin('silent-transient', 'obsidian-transient');
+    stubSyncRunPlugin(plugin);
+    let syncCalls = 0;
+    let bindCalls = 0;
+    plugin.getActiveBindings = () => plugin.settings.bindings;
+    plugin.syncBinding = async () => {
+      syncCalls += 1;
+      throw new Error('绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」');
+    };
+    plugin.requestJson = async () => {
+      bindCalls += 1;
+      throw new Error('网络连接失败：timeout');
+    };
+    const result = await plugin.runSyncInboxOnce(false);
+    assert.strictEqual(bindCalls, 1);
+    assert.strictEqual(syncCalls, 1);
+    assert.strictEqual(plugin.settings.bindings[0].status, 'bound');
+    assert.strictEqual(plugin.settings.bindings[0].enabled, true);
+    assert.strictEqual(result.pollFailed, true);
+  }
+
+  // G. If the user unbinds while /bind is in flight, undo the server bind
+  // instead of silently resurrecting the binding.
+  {
+    const plugin = await createRecoveryPlugin('silent-race', 'obsidian-race');
+    stubSyncRunPlugin(plugin);
+    plugin.getActiveBindings = () => plugin.settings.bindings;
+    plugin.syncBinding = async () => {
+      throw new Error('绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」');
+    };
+    const requests = [];
+    plugin.requestJson = async (requestPath, method, body) => {
+      requests.push({ requestPath, method, body });
+      if (requestPath === '/bind') {
+        plugin.settings = { ...plugin.settings, token: '', bindings: [] };
+      }
+      return { success: true };
+    };
+    const result = await plugin.runSyncInboxOnce(false);
+    assert.deepStrictEqual(requests.map((item) => item.requestPath), ['/bind', '/unbind-self']);
+    assert.strictEqual(requests[1].body.clientId, 'obsidian-race');
+    assert.strictEqual(plugin.settings.bindings.length, 0);
+    assert.strictEqual(result.pollFailed, true);
   }
 
   // E. When silent re-registration is rejected, the existing needs_rebind
