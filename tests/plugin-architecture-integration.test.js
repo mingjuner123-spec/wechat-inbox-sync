@@ -24,6 +24,7 @@ const expectedModules = [
   'asr-startup-timeout',
   'asr-timeout-process-group',
   'auto-sync-controller',
+  'binding-recovery-utils',
   'bilibili-diagnostic-utils',
   'channels-asr-quality-recovery',
   'channels-feed-kind-utils',
