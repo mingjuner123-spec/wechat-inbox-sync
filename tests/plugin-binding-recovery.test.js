@@ -342,6 +342,33 @@ async function main() {
     assert.strictEqual(result.pollFailed, false);
   }
 
+  // D3. Pausing/unbinding after the 409 must cancel before any destructive replace.
+  {
+    const plugin = await createRecoveryPlugin("silent-pause-race", "obsidian-pause-race");
+    stubSyncRunPlugin(plugin);
+    plugin.getActiveBindings = () => plugin.settings.bindings;
+    let syncCalls = 0;
+    plugin.syncBinding = async () => {
+      syncCalls += 1;
+      throw new Error("绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」");
+    };
+    const bindRequests = [];
+    plugin.requestJson = async (requestPath, method, body) => {
+      bindRequests.push({ requestPath, body });
+      plugin.settings = {
+        ...plugin.settings,
+        bindings: plugin.settings.bindings.map((item) => ({ ...item, enabled: false, status: "paused" })),
+      };
+      throw createBindLimitError();
+    };
+    const result = await plugin.runSyncInboxOnce(false);
+    assert.strictEqual(bindRequests.length, 1);
+    assert.strictEqual(plugin.settings.bindings[0].status, "paused");
+    assert.strictEqual(plugin.settings.bindings[0].enabled, false);
+    assert.strictEqual(syncCalls, 1);
+    assert.strictEqual(result.pollFailed, true);
+  }
+
   // F. A transient failure during recovery must not disable the binding.
   {
     const plugin = await createRecoveryPlugin('silent-transient', 'obsidian-transient');
@@ -361,6 +388,27 @@ async function main() {
     assert.strictEqual(bindCalls, 1);
     assert.strictEqual(syncCalls, 1);
     assert.strictEqual(plugin.settings.bindings[0].status, 'bound');
+    assert.strictEqual(plugin.settings.bindings[0].enabled, true);
+    assert.strictEqual(result.pollFailed, true);
+  }
+
+  // F2. A transient failure on the replace retry also keeps the binding active.
+  {
+    const plugin = await createRecoveryPlugin("silent-transient-replace", "obsidian-transient-replace");
+    stubSyncRunPlugin(plugin);
+    plugin.getActiveBindings = () => plugin.settings.bindings;
+    plugin.syncBinding = async () => {
+      throw new Error("绑定码未绑定或已失效，请在插件设置里粘贴小程序绑定码后点击「立即绑定」");
+    };
+    let bindCalls = 0;
+    plugin.requestJson = async (requestPath, method, body) => {
+      bindCalls += 1;
+      if (body.replaceOldest === true) throw new Error("网络连接失败：reset");
+      throw createBindLimitError();
+    };
+    const result = await plugin.runSyncInboxOnce(false);
+    assert.strictEqual(bindCalls, 2);
+    assert.strictEqual(plugin.settings.bindings[0].status, "bound");
     assert.strictEqual(plugin.settings.bindings[0].enabled, true);
     assert.strictEqual(result.pollFailed, true);
   }

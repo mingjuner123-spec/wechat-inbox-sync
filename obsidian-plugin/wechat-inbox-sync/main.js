@@ -42605,7 +42605,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const currentHasBinding = currentBindings.length > 0;
     const bindingLostFromGuard = guardBindings.length > 0 && !currentHasBinding;
     const revisionWentBack = Boolean(guard) && currentRevision < guardRevision;
-    const useGuard = !localBindings.length && guardBindings.length > 0 && (bindingLostFromGuard || revisionWentBack);
+    const useGuard = !localState && guardBindings.length > 0 && (bindingLostFromGuard || revisionWentBack);
     const mergedBindings = normalizeBindings({
       bindings: bindingRecoveryUtils.mergeBindingLists(
         localBindings,
@@ -44932,8 +44932,8 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
   async trySilentRebindBinding(binding) {
     const normalizedToken = normalizeBindCodeInput(binding && binding.token);
     if (!normalizedToken) return { status: "failed" };
-    const hasCurrentBinding = /* @__PURE__ */ __name(() => normalizeBindings(this.settings).some((item) => item.token === normalizedToken), "hasCurrentBinding");
-    if (!hasCurrentBinding()) return { status: "cancelled" };
+    const isCurrentBindingActive = /* @__PURE__ */ __name(() => normalizeBindings(this.settings).some((item) => item.token === normalizedToken && item.enabled !== false && !["paused", "unbound", "needs_rebind"].includes(item.status)), "isCurrentBindingActive");
+    if (!isCurrentBindingActive()) return { status: "cancelled" };
     let clientId = String(this.settings && this.settings.clientId || "").trim();
     if (!clientId) {
       clientId = createClientId();
@@ -44947,6 +44947,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         if (this.isTransientBindRecoveryError(firstError)) throw firstError;
         return { status: "failed", message: firstMessage };
       }
+      if (!isCurrentBindingActive()) return { status: "cancelled" };
       try {
         await this.requestJson("/bind", "POST", { clientId, replaceOldest: true }, { token: normalizedToken });
       } catch (replaceError) {
@@ -44957,7 +44958,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         };
       }
     }
-    if (!hasCurrentBinding()) {
+    if (!isCurrentBindingActive()) {
       try {
         await this.requestJson("/unbind-self", "POST", { clientId }, { token: normalizedToken });
       } catch (_error) {
