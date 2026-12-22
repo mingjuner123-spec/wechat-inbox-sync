@@ -21218,6 +21218,8 @@ class WechatObsidianInboxPlugin extends Plugin {
   async trySilentRebindBinding(binding) {
     const normalizedToken = normalizeBindCodeInput(binding && binding.token);
     if (!normalizedToken) return { status: 'failed' };
+    const deviceState = this.readDeviceBindingState();
+    if (!deviceState || !deviceState.clientId) return { status: 'failed' };
     const isCurrentBindingActive = () => normalizeBindings(this.settings).some((item) => (
       item.token === normalizedToken
       && item.enabled !== false

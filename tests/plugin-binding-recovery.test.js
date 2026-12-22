@@ -257,9 +257,9 @@ async function main() {
     };
   }
 
-  function createRecoveryPlugin(label, clientId) {
+  async function createRecoveryPlugin(label, clientId) {
     const paths = makePaths(label);
-    return createPlugin({
+    const plugin = await createPlugin({
       settings: {
         apiBase: originalSyncBase,
         clientId,
@@ -268,6 +268,8 @@ async function main() {
       },
       paths,
     });
+    await plugin.saveSettings(plugin.settings);
+    return plugin;
   }
 
   function stubInvalidThenOkSync(plugin) {
@@ -440,16 +442,7 @@ async function main() {
   // E. When silent re-registration is rejected, the existing needs_rebind
   // behavior is preserved.
   {
-    const paths = makePaths('silent-reject');
-    const plugin = await createPlugin({
-      settings: {
-        apiBase: originalSyncBase,
-        clientId: 'obsidian-reject',
-        token: bindingA.token,
-        bindings: [bindingA],
-      },
-      paths,
-    });
+    const plugin = await createRecoveryPlugin('silent-reject', 'obsidian-reject');
     stubSyncRunPlugin(plugin);
     let syncCalls = 0;
     let bindCalls = 0;
