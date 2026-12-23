@@ -32,7 +32,27 @@ async function run(){
   }
 
   {const p=resolverFixture(path.join(root,'update'));const first=await p.ensureLocalDouyinResolver();let downloads=0;p.downloadLocalDouyinResolverAsset=async()=>{downloads++;return bytes;};await p.ensureLocalDouyinResolver({force:true});assert.equal(downloads,0,'same hash must reuse bytes');const updated=Buffer.from('new synthetic resolver binary'),digest=crypto.createHash('sha256').update(updated).digest('hex');p.getAuthorizedLocalComponentManifest=async()=>({version:'fixture-2',assets:[{id:'resolver',downloadUrl:asset.url,sha256:digest,byteLength:updated.length}]});p.downloadLocalDouyinResolverAsset=async()=>{downloads++;return updated;};await p.ensureLocalDouyinResolver({force:true});assert.equal(downloads,1);assert.deepEqual(fs.readFileSync(first.executablePath),updated);assert.equal(p.getLocalDouyinResolverInstallStatus().version,'fixture-2');p.getAuthorizedLocalComponentManifest=async()=>{throw Error('synthetic network failure');};await assert.rejects(p.ensureLocalDouyinResolver({force:true}));assert.deepEqual(fs.readFileSync(first.executablePath),updated);assert.equal(p.getLocalDouyinResolverInstallStatus().ready,true);checks++;}
-  for(const status of [401,403,429]){const p=resolverFixture(path.join(root,'binary-deny-'+status));p.downloadLocalDouyinResolverAsset=async()=>{throw Object.assign(Error('denied'),{status});};await assert.rejects(p.ensureLocalDouyinResolver(),e=>e.status===status);assert.equal(p.getLocalDouyinResolverInstallStatus().ready,false);checks++;}
+  // Manifest denials are terminal. A storage denial is eligible for a verified
+  // official mirror only after the manifest has already authorized the download.
+  for (const status of [401, 403, 429]) {
+    for (const mirrorAvailable of [true, false]) {
+      const p = resolverFixture(path.join(root, 'binary-deny-' + status + '-' + mirrorAvailable));
+      const sources = [];
+      p.getOfficialLocalDouyinResolverManifest = async () => ({
+        manifest: { schemaVersion: 1, version: 'fixture-2', assets: { 'win32-x64': { url: asset.url, sha256: sha } } },
+      });
+      p.downloadLocalDouyinResolverAsset = async candidate => {
+        sources.push(candidate.source);
+        if (!mirrorAvailable || candidate.source === 'cloudbase') throw Object.assign(Error('denied'), { status });
+        return bytes;
+      };
+      if (mirrorAvailable) assert.equal((await p.ensureLocalDouyinResolver()).source, 'github');
+      else await assert.rejects(p.ensureLocalDouyinResolver(), e => e.source === 'github' && e.stage === 'download');
+      assert.deepEqual(sources, ['cloudbase', 'github']);
+      assert.equal(p.getLocalDouyinResolverInstallStatus().ready, mirrorAvailable);
+      checks++;
+    }
+  }
   {const dir=path.join(root,'rollback'),target=path.join(dir,'yt-dlp.exe');h.commitVerifiedResolver(target,bytes,asset,'win32','x64');const rename=fs.renameSync;fs.renameSync=(from,to)=>{if(to===target+'.verified.json')throw Object.assign(Error('read-only receipt'),{code:'EACCES'});return rename(from,to);};try{await assert.rejects(async()=>h.commitVerifiedResolver(target,Buffer.from('new'),{...asset,sha256:crypto.createHash('sha256').update('new').digest('hex')},'win32','x64'));}finally{fs.renameSync=rename;}assert.deepEqual(fs.readFileSync(target),bytes);assert.equal(h.getVerifiedResolverStatus(target,'win32','x64').ready,true);checks++;}
   {const p=resolverFixture(path.join(root,'fallback'));let official=0;p.getAuthorizedLocalComponentManifest=async()=>null;p.getOfficialLocalDouyinResolverManifest=async()=>{official++;return {manifest:{schemaVersion:1,version:'fixture-2',assets:{'win32-x64':{url:asset.url,sha256:sha}}}};};await p.ensureLocalDouyinResolver();assert.equal(official,1);assert.ok(p.getLocalDouyinResolverInstallDiagnostic().some(e=>e.source==='cloudbase'&&e.status==='failed'));assert.ok(p.getLocalDouyinResolverInstallDiagnostic().some(e=>e.source==='github'&&e.status==='complete'));checks++;}
   {const p=resolverFixture(path.join(root,'binary-fallback'));let attempts=[];p.downloadLocalDouyinResolverAsset=async a=>{attempts.push(a.source);if(a.source==='cloudbase')throw Object.assign(Error('temporary'),{code:'ECONNRESET'});return bytes;};p.getOfficialLocalDouyinResolverManifest=async()=>({manifest:{schemaVersion:1,version:'fixture-3',assets:{'win32-x64':{url:asset.url,sha256:sha}}}});await p.ensureLocalDouyinResolver();assert.deepEqual(attempts,['cloudbase','github']);checks++;}

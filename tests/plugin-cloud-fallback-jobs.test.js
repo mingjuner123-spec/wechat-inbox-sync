@@ -646,7 +646,7 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
   const noSpeechPlugin = makePlugin();
   let noSpeechSubmitted = false;
   noSpeechPlugin.runLocalTranscription = async () => {
-    throw Object.assign(new Error('未检测到语音'), { code: 'TRANSCRIPTION_NO_SPEECH' });
+    throw Object.assign(new Error('未检测到语音'), { code: 'TRANSCRIPTION_NO_SPEECH', noSpeechEvidence:'full-decode-and-vad-no-speech-segments' });
   };
   noSpeechPlugin.submitCloudFallbackJob = async () => {
     noSpeechSubmitted = true;
@@ -660,6 +660,15 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
     error => error && error.code === 'TRANSCRIPTION_NO_SPEECH',
   );
   assert.strictEqual(noSpeechSubmitted, false, 'no-speech must not submit paid fallback work');
+  let weakWrites=0, weakAcks=0;
+  noSpeechPlugin.writeRecord=async()=>{weakWrites++;};
+  noSpeechPlugin.acknowledgeCloudFallbackJobForRecord=async()=>{weakAcks++;};
+  noSpeechPlugin.runLocalTranscription=async()=>{throw Object.assign(Error('unknown'),{code:'TRANSCRIPTION_NO_SPEECH'});};
+  await assert.rejects(noSpeechPlugin.runConfiguredTranscription('https://cdn.example.test/audio.mp3',{
+    fileID:'cloud://bucket/audio-1',binding:noSpeechPlugin.settings.bindings[0],
+  }),{code:'TRANSCRIPTION_EMPTY_OUTPUT'});
+  assert.deepEqual([weakWrites,weakAcks,noSpeechSubmitted],[0,0,false]);
+
 
   const douyinCandidatePlugin = makePlugin();
   const douyinUrl = 'https://www.douyin.com/video/1234567890';
@@ -1299,7 +1308,7 @@ function makePlugin({ jobs = [], bindingToken = 'ABC-123' } = {}) {
   let noSpeechUploadCount = 0;
   noSpeechUploadPlugin.runLocalTranscription = async (_audioUrl, options) => {
     await options.onInputPathReady(mediaPath);
-    throw Object.assign(new Error('未检测到语音'), { code: 'TRANSCRIPTION_NO_SPEECH' });
+    throw Object.assign(new Error('未检测到语音'), { code: 'TRANSCRIPTION_NO_SPEECH', noSpeechEvidence:'full-decode-and-vad-no-speech-segments' });
   };
   noSpeechUploadPlugin.uploadLocalMediaForCloudFallback = async () => {
     noSpeechUploadCount += 1;

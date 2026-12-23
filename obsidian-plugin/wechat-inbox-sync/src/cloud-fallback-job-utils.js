@@ -118,7 +118,12 @@ function normalizeCloudFallbackJob(value) {
   const recordId = String(value.recordId || value.syncRecordId || '').trim().slice(0, 180);
   const sourceUrl = String(value.sourceUrl || value.url || '').trim().slice(0, 4096);
   const fileID = String(value.fileID || value.audioFileID || value.fileId || '').trim().slice(0, 512);
-  const transcription = String(value.transcription || '').trim().slice(0, 200000);
+  const transcription = String(value.transcription || '').trim();
+  if (transcription.length > 2 * 1024 * 1024 || String(value.content?.markdown || '').length > 1024 * 1024) {
+    // A malformed cached result must not break settings startup for other
+    // records. Leave the identity discoverable, but never write a prefix.
+    return normalizeCloudFallbackJob({ ...value, transcription: '', content: null });
+  }
   const content = normalizeCloudFallbackContent(value.content);
   const recordSnapshot = normalizeCloudFallbackRecordSnapshot(value.recordSnapshot);
   return {
@@ -146,6 +151,10 @@ function normalizeCloudFallbackJob(value) {
     providerRequestId: String(value.providerRequestId || '').trim().slice(0, 180),
     ...(transcription ? { transcription } : {}),
     ...(content ? { content } : {}),
+    ...(status === 'no_speech' && value.error?.stage === 'doubao-20000003'
+      && value.backend === 'doubao' && value.phase === 'asr' && value.mediaReady === true
+      && value.mediaFormat === 'mp3' && Number.isSafeInteger(value.mediaSize) && value.mediaSize > 0
+      ? { backend:'doubao', phase:'asr', mediaReady:true, mediaSize:value.mediaSize, mediaFormat:'mp3' } : {}),
     error: normalizeCloudFallbackError(value.error),
     clientRequestId: String(value.clientRequestId || value.idempotencyKey || '').trim().slice(0, 240),
     createdAt: String(value.createdAt || '').trim(),
@@ -249,7 +258,9 @@ function selectCloudFallbackDelivery(jobs, record) {
     || candidates.slice().sort((a, b) => timestamp(b) - timestamp(a))[0];
   if (!anchor) return null;
   const equivalent = candidates.filter(job => job.jobId === anchor.jobId || sameCloudFallbackDelivery(job, anchor));
-  return equivalent.find(job => job.status === 'succeeded' && (job.transcription || job.content))
+  return equivalent.find(job => job.status === 'succeeded' && String(job.transcription || '').trim())
+    || equivalent.find(job => job.status === 'succeeded' && job.content)
+    || (anchor.status === 'no_speech' && equivalent.find(job => job.status === 'succeeded'))
     || equivalent.find(isCloudFallbackJobPending) || anchor;
 }
 
@@ -285,7 +296,7 @@ function normalizeCloudFallbackAcks(value) {
 }
 
 const CLOUD_FALLBACK_URL_SOURCE_TYPES = ['x_url', 'douyin_url', 'xiaohongshu_url', 'wechat_article', 'zhihu_article', 'toutiao_article', 'wechat_channels_url', 'bilibili_url', 'xiaoyuzhou_url'];
-const MAX_CLOUD_FALLBACK_CONTENT_MARKDOWN = 400000;
+const MAX_CLOUD_FALLBACK_CONTENT_MARKDOWN = 1024 * 1024;
 const MAX_CLOUD_FALLBACK_CONTENT_IMAGES = 60;
 const MAX_CLOUD_FALLBACK_CONTENT_TAGS = 40;
 
@@ -323,6 +334,9 @@ function normalizeCloudFallbackContent(value) {
   return {
     title: String(value.title || '').trim().slice(0, 300),
     author: String(value.author || '').trim().slice(0, 160),
+    ...(Number.isInteger(value.videoCount) && value.videoCount > 0 && value.videoCount <= 8
+      && value.noSpeechVideoCount === value.videoCount
+      ? {videoCount:value.videoCount, noSpeechVideoCount:value.videoCount} : {}),
     markdown,
     imageUrls,
     tags,

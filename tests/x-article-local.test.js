@@ -125,11 +125,14 @@ async function main() {
   assert.throws(() => x.normalizeTweet(tweet, '999'), /目标推文/);
   assert.throws(() => x.normalizeTweet({}, '123456'), /目标推文/);
   assert.throws(() => x.normalizeTweet({ ...tweet, truncated: true }, '123456'), /完整正文/);
-  assert.throws(() => x.normalizeTweet({ ...tweet, photos: [{ url: 'http://localhost/a.jpg' }] }, '123456'), /图片地址/);
-  assert.throws(() => x.normalizeTweet({ ...tweet, photos: [{}] }, '123456'), /图片地址/,
-    'a declared photo without a usable URL must not be silently dropped');
-  assert.throws(() => x.normalizeTweet({ ...tweet, mediaDetails: [{ type: 'photo' }] }, '123456'), /图片地址/,
-    'a declared photo media item without a usable URL must fail extraction');
+  for (const invalid of [{ photos: [{ url: 'http://localhost/a.jpg' }] }, { photos: [{}] }, { mediaDetails: [{ type: 'photo' }] }]) {
+    const partial = x.normalizeTweet({ ...tweet, ...invalid }, '123456');
+    assert.equal(partial.text, tweet.text);
+    assert.deepEqual(partial.images, post.images);
+    assert.equal(partial.imageWarnings, 1);
+    assert.doesNotMatch(x.renderPost(partial), /localhost/);
+  }
+  assert.throws(() => x.normalizeTweet({ ...tweet, text: '', photos: [{}], mediaDetails: [] }, '123456'), { code: 'X_IMAGE_INCOMPLETE' });
   assert.throws(() => x.normalizeTweet({ ...tweet, text: '', photos: [], mediaDetails: [] }, '123456'), /图文或视频内容/);
   const quoted = x.normalizeTweet({ ...tweet, quoted_tweet: { ...tweet, id_str: '987', text: 'Quoted.' } }, '123456');
   assert.match(x.renderPost(quoted), /引用推文/);

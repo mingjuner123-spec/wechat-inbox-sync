@@ -27,9 +27,29 @@ async function run(){
  try{
  p.getConfiguredLocalAsrInstallRoot=()=>tmp;p.getConfiguredLocalOcrInstallRoot=()=>tmp;p.getConfiguredLocalAsrPlatform=()=> 'win32';p.getLocalAsrInstallStatus=()=>({ready:true});p.getLocalOcrInstallStatus=()=>({ready:true});p.getLocalDouyinResolverInstallStatus=()=>({ready:true});
  fs.writeFileSync(path.join(tmp,'install.log'),'time=2026-09-21T00:00:00Z\nstatus=failed\n--- error ---\nffplay.exe PermissionDenied');
- assert.match(p.getSyncDiagnosticText(),/ASR 最近安装异常/);assert.match(p.getSyncDiagnosticText(),/2026-09-21T00:00:00Z/);
- fs.writeFileSync(path.join(tmp,'install.log'),'time=test\nstatus=success\n--- stdout ---\nINSTALLER_CLEANUP_WARNING stage=temporary-directory\n--- error ---\n');assert.match(p.getSyncDiagnosticText(),/INSTALLER_CLEANUP_WARNING/);
- fs.writeFileSync(path.join(tmp,'install.log'),'time=test\nstatus=success\n--- error ---\n');assert.doesNotMatch(p.getSyncDiagnosticText(),/ASR 最近安装异常/);
+ // Only installation diagnostics may include this log, and stdout stays private.
+ const install = () => p.getLocalAsrDiagnosticText({installationOnly:true});
+ assert.doesNotMatch(p.getSyncDiagnosticText(),/ffplay|2026-09-21T00:00:00Z/);
+ assert.match(install(),/2026-09-21T00:00:00Z/);
+ assert.match(install(),/ffplay.exe PermissionDenied/);
+ fs.writeFileSync(path.join(tmp,'install.log'),'time=test\nstatus=success\n--- stdout ---\nINSTALLER_CLEANUP_WARNING stage=temporary-directory\n--- error ---\n');assert.doesNotMatch(p.getSyncDiagnosticText(),/INSTALLER_CLEANUP_WARNING/);
+ assert.match(install(),/OMITTED: may contain transcript/);
+ assert.doesNotMatch(install(),/INSTALLER_CLEANUP_WARNING/);
+ fs.writeFileSync(path.join(tmp,'install.log'),'time=test\nstatus=success\n--- error ---\n');assert.match(install(), /status=success/);
+ assert.doesNotMatch(install(), /ffplay|INSTALLER_CLEANUP_WARNING/);
+ p.getLocalAsrInstallStatus=()=>Plugin.prototype.getLocalAsrInstallStatus.call(p,tmp,'win32');
+ const missing=p.getLocalAsrInstallStatus();
+ assert.equal(missing.ready,false);
+ assert.equal(missing.hasTranscribeScript,false);
+ assert.match(install(), /脚本兼容状态：未安装/);
+ assert.match(install(), /转写脚本未找到/);
+ assert.doesNotMatch(install(), /转写脚本过旧|兼容可用|脚本过旧：是/);
+ for(const [scriptOutdated,scriptUpgradeRecommended,expected] of [
+   [true,true,'不可用'],[false,true,'兼容可用，建议升级'],[false,false,'当前版本']
+ ]) {
+   p.getLocalAsrInstallStatus=()=>({...missing,hasTranscribeScript:true,scriptOutdated,scriptUpgradeRecommended,upgradeRecommended:true});
+   assert.ok(install().includes('脚本兼容状态：'+expected));
+ }
  }finally{fs.rmSync(tmp,{recursive:true,force:true});}
  const diskPlugin=new Plugin();diskPlugin.settings=Plugin.__test.mergeSettings({token:'AAA-111',bindings:[{token:'AAA-111'}],recentSyncFailures:[{recordId:id,bindingToken:'AAA-111',message:'failed',failedAt:new Date().toISOString()}]});
  const before=JSON.stringify(diskPlugin.settings.recentSyncFailures);diskPlugin.saveData=async()=>{throw Error('disk full')};

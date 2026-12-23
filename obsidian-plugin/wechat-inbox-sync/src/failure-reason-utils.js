@@ -66,6 +66,8 @@ const FAILURE_DETAILS = Object.freeze({
   CHANNELS_IMAGE_TEXT_UNSUPPORTED: ['暂不支持视频号图文内容。', '请改用视频、文字或其他方式收集；不要反复重试。'],
   CHANNELS_CONTENT_UNAVAILABLE: ['平台返回：此内容暂时无法播放（可能已删除、失效或当前不可见）。', '请确认原链接仍可打开；仍失败时保留任务编号排查。'],
   CHANNELS_SERVICE_UNAVAILABLE: ['视频号内容解析服务暂不可用，未能取得内容。', '请稍后重试；仍失败时保留任务编号，无需重装本地组件。'],
+  CLOUD_MEDIA_TOO_LONG: ['音视频超过 30 分钟，云端兜底未转写。', '可在本地转写，或分段后重新提交。'],
+  CLOUD_MEDIA_DURATION_UNKNOWN: ['未能确认音视频时长，云端兜底未转写。', '请检查源文件，或改用本地转写。'],
   CLOUD_FALLBACK_FAILED: ['本次云端兜底处理失败，尚未交付结果。', '请保留任务编号查看后续处理；无需因此重装自己电脑的转写组件。'],
   CLOUD_MEDIA_UPLOAD_TIMEOUT: ['发送媒体到云端的请求超时。', '请保留任务编号排查上传连接；这不是本地转写组件安装失败，无需因此重装组件。'],
   CLOUD_FALLBACK_EXPIRED: ['这条云端任务超过 24 小时未完成，已停止等待。', '请重新提交这条内容；不会重复扣费。'],
@@ -144,6 +146,10 @@ const LINK_LEVEL_CODES = new Set(['XIAOHONGSHU_LINK_UNAVAILABLE', 'XIAOHONGSHU_R
 function failureMessage(error) {
   // Use the original terminal job error for display only. Keep the diagnostic wire contract unchanged.
   const fallback = error?.diagnostic?.cloudFallback;
+  if (error?.code === 'CLOUD_FALLBACK_FAILED' && fallback?.status === 'failed'
+    && fallback.code === 'X_FXEMBED_IMAGE_INVALID') {
+    return 'X 备用来源的配图地址未通过校验，这条帖子未能通过云端交付。请单独重试该帖。';
+  }
   if (error?.code === 'CLOUD_FALLBACK_FAILED' && fallback?.status === 'failed'
     && fallback.code === 'LOCAL_ASR_TIMEOUT') {
     return '云端节点识别语音超时，未能完成转写。请保留任务编号反馈，无需重装本地转写组件。';

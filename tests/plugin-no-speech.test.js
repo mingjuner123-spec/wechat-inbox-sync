@@ -42,12 +42,11 @@ async function run() {
     assert.equal(quality.createNoSpeechTranscriptionError(text), null);
   }
 
-  // Exercise the real local wrapper: only successful native execution with
-  // explicit markers qualifies, before repeated-line cleanup discards them.
+  // A marker from an unusable fixture and a blank exit are inconclusive.
   const local = fixture();
   local.ensureLocalComponentReadyForUse = async () => {};
   local.recoverStaleLocalTranscriptionCommand = async () => {};
-  local.getLocalAsrInstallStatus = () => ({});
+  local.getLocalAsrInstallStatus = () => ({ ffmpegPath: 'ffmpeg' });
   local.getConfiguredLocalAsrInstallRoot = () => home;
   local.getConfiguredLocalAsrPlatform = () => 'win32';
   local.getEffectiveLocalTranscriptionCommand = () => 'fixture {input} {output}';
@@ -63,11 +62,11 @@ async function run() {
     return { kill() {} };
   };
   try {
-    await assert.rejects(local.runLocalTranscription(media.mediaUrl), { code: 'TRANSCRIPTION_NO_SPEECH' });
+    await assert.rejects(local.runLocalTranscription(media.mediaUrl), { code: 'TRANSCRIPTION_EMPTY_OUTPUT' });
     raw = '';
     await assert.rejects(
       local.runLocalTranscription(media.mediaUrl),
-      e => e.code === 'TRANSCRIPTION_NO_SPEECH' && e.noSpeechEvidence === 'empty-transcript-after-success',
+      e => e.code === 'TRANSCRIPTION_EMPTY_OUTPUT' && !e.noSpeechEvidence,
     );
     raw = '(音樂)\n(音樂)'; nativeError = Object.assign(new Error('native crash'), { code: 1 });
     await assert.rejects(local.runLocalTranscription(media.mediaUrl), e => e.code !== 'TRANSCRIPTION_NO_SPEECH' && /native crash/.test(e.message));
@@ -124,9 +123,9 @@ async function run() {
   }
   p.runConfiguredTranscription = async () => { throw quality.createEmptyNoSpeechTranscriptionError(); };
   const silentSaved = await p.buildTranscriptRecordFromMedia(record, media);
-  assert.equal(silentSaved.metadata.transcriptionStatus, 'no_speech');
-  assert.equal(silentSaved.metadata.conversionStatus, 'no_speech');
-  assert.equal(silentSaved.metadata.noSpeechEvidence, 'empty-transcript-after-success');
+  assert.equal(silentSaved.metadata.transcriptionStatus, 'failed');
+  assert.ok(h.getSyncLifecycleOutcomeError(silentSaved));
+  assert.equal(silentSaved.metadata.noSpeechEvidence, undefined);
   p.runConfiguredTranscription = async () => { throw new Error('本地转写命令没有返回文本'); };
   const empty = await p.buildTranscriptRecordFromMedia(record, media);
   assert.equal(empty.metadata.transcriptionStatus, 'failed');

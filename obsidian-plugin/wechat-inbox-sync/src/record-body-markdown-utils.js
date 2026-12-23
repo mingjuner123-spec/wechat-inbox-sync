@@ -326,6 +326,9 @@ function createRecordBodyMarkdownHelpers(dependencies = {}) {
     const errorText = metadata.conversionError || '';
     const transcriptionStatus = String(metadata.transcriptionStatus || '').toLowerCase();
     const transcription = formatTranscriptForReading(toSimplifiedChinese(metadata.transcription || ''));
+    if (attachmentLine && isRecognizedNoSpeechMetadata(metadata)) {
+      return [attachmentLine, '本次未检测到可转写语音。'].join('\n\n');
+    }
     if (transcriptionStatus || transcription) {
       const transcriptionError = metadata.transcriptionError || '';
       const content = transcription || (transcriptionStatus === 'failed'

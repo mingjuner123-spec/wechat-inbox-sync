@@ -32,6 +32,15 @@ function photoUrl(value) {
     return u.href.replace(/[()\\<>]/g, character => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
   } catch (_) { return ''; }
 }
+// Link-card artwork is not a tweet photo. Validate the original spelling before
+// URL normalization and never opt the recursive image collector into this path.
+function cardImageUrl(value) {
+  if (typeof value !== 'string' || value.length > 256 || /\s/.test(value)) return '';
+  const [base, query, ...rest] = value.split('?');
+  if (rest.length || !/^https:\/\/pbs\.twimg\.com\/card_img\/[1-9]\d{0,19}\/[A-Za-z0-9_-]{1,128}$/.test(base)) return '';
+  if (query !== undefined && !/^format=jpg(?:&name=(?:small|medium|large|orig|[1-9]\d{0,3}x[1-9]\d{0,3}))?$/.test(query)) return '';
+  return value;
+}
 function videoUrl(value) {
   try {
     const u = new URL(value);
@@ -216,6 +225,19 @@ function readableText(value) {
   return text;
 }
 function comparableText(value) { return plain(value).replace(/https?:\/\/\S+/gi, '').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''); }
+// Count skipped photo entries only. Never return rejected URLs, or count a video as a bad photo.
+function skippedPhotos(items) {
+  return items.filter(item => !item || (!item.video_info && !['video', 'animated_gif'].includes(item.type)
+    && !collectImages(item).length)).length;
+}
+function readQuote(normalize) {
+  try { return normalize(); }
+  catch (error) {
+    // A photo-only quote can be skipped only after the parent passed its content check.
+    if (error.skippedQuotePhotos) return { skipped: error.skippedQuotePhotos };
+    throw error;
+  }
+}
 function normalizeTweet(payload, expectedId, allowQuote = true) {
   if (!payload || payload.__typename !== 'Tweet' || String(payload.id_str || '') !== expectedId) throw fail('X_IDENTITY_UNCONFIRMED', 'X 未返回目标推文，可能需要登录、已删除或暂时不可访问。');
   const notePayload = payload.note_tweet && payload.note_tweet.note_tweet_results
@@ -247,24 +269,29 @@ function normalizeTweet(payload, expectedId, allowQuote = true) {
     .filter(p => p && (['video', 'animated_gif'].includes(p.type) || p.video_info));
   const videos = syndicationVideos(videoItems);
   if (card && Array.isArray(card.media_entities)) collectImages(card.media_entities, images);
-  if (!text && !images.length && !videos.length && !cardIndicatesVideo(payload)) throw fail('X_CONTENT_EMPTY', 'X 未返回可保存的图文或视频内容。');
   const requiredPhotoItems = [...photos, ...media.filter(p => p && p.type === 'photo'),
     ...(article.cover_media ? [article.cover_media] : []),
     ...(Array.isArray(article.media_entities) ? article.media_entities : []),
     ...(card && Array.isArray(card.media_entities) ? card.media_entities : [])];
-  const hasInvalidPhoto = requiredPhotoItems.some(item => !collectImages(item).length);
-  if (hasInvalidPhoto) throw fail('X_IMAGE_INCOMPLETE', 'X 返回了无法读取的图片地址，请稍后重试。');
+  const skipped = skippedPhotos(requiredPhotoItems);
+  if (!text && !images.length && !videos.length && !cardIndicatesVideo(payload)) {
+    if (!skipped) throw fail('X_CONTENT_EMPTY', 'X 未返回可保存的图文或视频内容。');
+    throw Object.assign(fail('X_IMAGE_INCOMPLETE', 'X 返回了无法读取的图片地址，请稍后重试。'),
+      { skippedQuotePhotos: videoItems.length ? 0 : skipped });
+  }
   let quote = null;
-  if (allowQuote && payload.quoted_tweet && /^\d+$/.test(String(payload.quoted_tweet.id_str || ''))) quote = normalizeTweet(payload.quoted_tweet, String(payload.quoted_tweet.id_str), false);
+  if (allowQuote && payload.quoted_tweet && /^\d+$/.test(String(payload.quoted_tweet.id_str || ''))) {
+    quote = readQuote(() => normalizeTweet(payload.quoted_tweet, String(payload.quoted_tweet.id_str), false));
+  }
   return { id: expectedId, url: `https://x.com/i/web/status/${expectedId}`, title, text, images, bodyBlocks, coverImage: collectImages(article.cover_media)[0] || '',
-    language: plain(payload.lang),
+    imageWarnings: skipped + (quote?.skipped || quote?.imageWarnings || 0), language: plain(payload.lang),
     videoPoster: videoItems.map(item => videoPosterUrl(item.media_url_https || item.thumbnail_url || item.url)).find(Boolean) || '',
     author: plain(payload.user && (payload.user.name || payload.user.screen_name)) || plain(payload.author && (payload.author.name || payload.author.screen_name)),
     createdAt: plain(payload.created_at),
     expectedVideoCount: Math.max(videos.length + videoItems.filter(item => !syndicationVideos([item]).length).length, cardIndicatesVideo(payload) ? 1 : 0)
       + (quote?.expectedVideoCount || 0) - (videos.length + (quote?.videos || []).length - uniqueVideos([...videos, ...(quote?.videos || [])]).length),
     hasVideo: videoItems.length > 0 || cardIndicatesVideo(payload) || quote?.hasVideo === true,
-    videos: uniqueVideos([...videos, ...(quote?.videos || [])]), quote };
+    videos: uniqueVideos([...videos, ...(quote?.videos || [])]), quote: quote?.skipped ? null : quote };
 }
 function normalizeFxTweet(payload, expectedId, allowQuote = true) {
   if (payload && typeof payload === 'object' && Number(payload.code) === 429) {
@@ -300,6 +327,7 @@ function normalizeFxTweet(payload, expectedId, allowQuote = true) {
   const threadBlocks = [];
   const threadTexts = [];
   const threadImages = [];
+  let threadWarnings = 0;
   const seenThreadText = new Set([comparableText(focalText)].filter(Boolean));
   for (const item of (Array.isArray(payload.thread) ? payload.thread : []).slice(0, 100)) {
     if (!item || typeof item !== 'object' || item.id && String(item.id) === expectedId) continue;
@@ -322,6 +350,7 @@ function normalizeFxTweet(payload, expectedId, allowQuote = true) {
     }
     const itemMedia = item.media && typeof item.media === 'object' ? item.media : {};
     const itemPhotos = Array.isArray(itemMedia.photos) ? itemMedia.photos : [];
+    threadWarnings += skippedPhotos(itemPhotos);
     const itemPhotoUrls = collectImages(itemPhotos);
     for (const imageUrl of itemPhotoUrls) {
       if (!threadImages.includes(imageUrl)) threadImages.push(imageUrl);
@@ -342,10 +371,10 @@ function normalizeFxTweet(payload, expectedId, allowQuote = true) {
   const article = status.article && typeof status.article === 'object' ? status.article : {};
   const images = collectImages([photos, media.all, media.videos, article.cover_media, article.media_entities, article.content]);
   for (const imageUrl of threadImages) if (!images.includes(imageUrl)) images.push(imageUrl);
-  if (photos.some(item => {
-    const candidate = item && (item.url || item.media_url_https || item.media_info && item.media_info.original_img_url);
-    return !candidate || !photoUrl(candidate);
-  })) throw fail('X_FXEMBED_IMAGE_INVALID', '备用 X 内容源返回了无效图片地址。');
+  // At most one optional card per focal post. It must not turn an empty post
+  // into a successful extraction, be embedded remotely, or travel with a quote.
+  const card = allowQuote && photos.find(item => item?.type === 'photo' && cardImageUrl(item.url));
+  const skipped = threadWarnings + skippedPhotos(card ? photos.filter(item => item !== card) : photos);
   const author = status.author && typeof status.author === 'object' ? status.author
     : payload.author && typeof payload.author === 'object' ? payload.author : {};
   const createdAt = plain(status.created_at)
@@ -356,7 +385,11 @@ function normalizeFxTweet(payload, expectedId, allowQuote = true) {
     const candidate = syndicationVideos([item])[0] || url;
     if (candidate && !videos.includes(candidate)) videos.push(candidate);
   }
-  if (!text && !images.length && !videos.length) throw fail('X_FXEMBED_CONTENT_EMPTY', '备用 X 内容源没有返回可保存的正文、图片或视频。');
+  if (!text && !images.length && !videos.length) {
+    if (!skipped) throw fail('X_FXEMBED_CONTENT_EMPTY', '备用 X 内容源没有返回可保存的正文、图片或视频。');
+    throw Object.assign(fail('X_FXEMBED_IMAGE_INVALID', '备用 X 内容源返回了无效图片地址。'),
+      { skippedQuotePhotos: media.videos?.length ? 0 : skipped });
+  }
   const baseBlockText = bodyBlocks.filter(block => block.type !== 'image').map(block => block.text || '').join('\n\n');
   const completeBodyBlocks = bodyBlocks.length && comparableText(baseBlockText).includes(comparableText(focalText))
     ? [...bodyBlocks, ...threadBlocks]
@@ -364,10 +397,11 @@ function normalizeFxTweet(payload, expectedId, allowQuote = true) {
   const quoteRaw = allowQuote && (status.quote || status.quoted_tweet);
   const quoteId = quoteRaw && String(quoteRaw.id || quoteRaw.id_str || '');
   if (quoteRaw && !/^\d+$/.test(quoteId)) throw fail('X_IDENTITY_UNCONFIRMED', '引用推文身份未确认');
-  const quote = quoteRaw ? normalizeFxTweet({ code: 200, status: quoteRaw }, quoteId, false) : null;
-  return { id: expectedId, url: `https://x.com/i/web/status/${expectedId}`, title, text, images, quote, bodyBlocks: completeBodyBlocks, coverImage: collectImages(article.cover_media)[0] || '',
-    language: plain(status.lang),
-    videoPoster: (media.videos || []).map(item => videoPosterUrl(item.thumbnail_url)).find(Boolean) || '',
+  const quote = quoteRaw ? readQuote(() => normalizeFxTweet({ code: 200, status: quoteRaw }, quoteId, false)) : null;
+  return { id: expectedId, url: `https://x.com/i/web/status/${expectedId}`, title, text, images, quote: quote?.skipped ? null : quote, bodyBlocks: completeBodyBlocks, coverImage: collectImages(article.cover_media)[0] || '',
+    ...(card ? { cardImage: card.url } : {}),
+    imageWarnings: skipped + (quote?.skipped || quote?.imageWarnings || 0), language: plain(status.lang),
+    videoPoster: (media.videos || []).map(item => videoPosterUrl(item?.thumbnail_url)).find(Boolean) || '',
     author: plain(author.name || author.screen_name || author.username), createdAt,
     expectedVideoCount: videos.length + (Array.isArray(media.videos) ? media.videos.filter(item => !videoUrl(item && (item.url || item.video_url)) && !syndicationVideos([item]).length).length : 0)
       + (quote?.expectedVideoCount || 0) - (videos.length + (quote?.videos || []).length - uniqueVideos([...videos, ...(quote?.videos || [])]).length),
@@ -407,7 +441,7 @@ async function fetchPost(url, request, signal, options = {}) {
       syndicationPost = normalizeTweet(payload, id);
       articleBodyMissing = Boolean(payload.article && articleTitle(payload.article) && !articleHasBody(payload.article));
       requiresFallback = articleNeedsFallback(payload)
-        || ((syndicationPost.hasVideo || cardIndicatesVideo(payload)) && !syndicationPost.videos.length);
+        || (syndicationPost.hasVideo && syndicationPost.videos.length < syndicationPost.expectedVideoCount);
       if (!requiresFallback) return syndicationPost;
     } catch (error) {
       if (isAbortError(error, signal)) throw abortError();
@@ -446,6 +480,7 @@ async function fetchPost(url, request, signal, options = {}) {
     const expectedVideoCount = Math.max(syndicationPost.expectedVideoCount || 0, post.expectedVideoCount || 0, videos.length);
     const richerText = post.text.length > syndicationPost.text.length ? post.text : syndicationPost.text;
     return { ...syndicationPost, ...post, title: syndicationPost.title || post.title, text: richerText,
+      imageWarnings: syndicationPost.imageWarnings + post.imageWarnings,
       images, videos, expectedVideoCount, hasVideo: syndicationPost.hasVideo || post.hasVideo || videos.length > 0,
       author: syndicationPost.author || post.author, createdAt: syndicationPost.createdAt || post.createdAt };
   } catch (error) {
@@ -497,8 +532,8 @@ function sentences(text) {
   })).map(s => s.trim()).filter(Boolean);
 }
 function errorCode(error) {
-  if (Number(error.status) === 401 || Number(error.status) === 403) return 'X_AI_AUTH_FAILED';
-  if (Number(error.status) === 429 || error.code === 'X_TRANSLATION_RATE_LIMITED') return 'X_AI_RATE_LIMITED';
+  if ([401, 403].includes(Number(error.status || error.statusCode))) return 'X_AI_AUTH_FAILED';
+  if (Number(error.status || error.statusCode) === 429 || error.code === 'X_TRANSLATION_RATE_LIMITED') return 'X_AI_RATE_LIMITED';
   return /^X_[A-Z_]+$/.test(String(error.code || '')) ? error.code : 'X_AI_REQUEST_FAILED';
 }
 function xMediaEnrichmentCode(error) {
@@ -541,45 +576,87 @@ function recordText(record = {}) {
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
     .trim();
 }
-async function processCloudTranslation(post, translate, signal) {
+function timedTranscript(post) {
+  const timedSegments = Array.isArray(post.videoTranscriptSegments) ? post.videoTranscriptSegments : [];
+  // Each clip starts at zero. Check coverage in clip order while displaying
+  // the original timestamps. Never hide source text for an incomplete result.
+  const coverageSegments = timedSegments.map((segment, index) => ({
+    ...segment, startMs: index * 1000, endMs: (index + 1) * 1000,
+  }));
+  const hasTimedTranscript = Boolean(post.videoTranscript && timedSegments.length
+    && transcriptSegmentsCoverText(coverageSegments, post.videoTranscript));
+  return { timedSegments, hasTimedTranscript };
+}
+async function processCloudTranslation(post, translate, signal, onBatchComplete) {
   const result = { titleTranslation: '', pairs: [], summary: '', warnings: [] };
   if (!postId(post && post.url)) return result;
   abort(signal);
-  const text = plain(post.aiText || [post.text, post.quote && post.quote.text, post.videoTranscript].filter(Boolean).join('\n\n'));
+  // Translate the same units renderPost will display. A timestamp boundary
+  // can split a sentence, so joining the transcript first loses valid pairs.
+  const { timedSegments: timed, hasTimedTranscript: showTimed } = timedTranscript(post);
+  const includeBody = !showTimed || post.transcriptionError;
+  const body = post.bodyBlocks?.length
+    ? post.bodyBlocks.filter(block => !['code', 'image', 'divider'].includes(block.type)).map(block => block.text)
+    : [post.text];
+  const parts = (post.aiText ? [post.aiText] : [
+    ...(includeBody ? [...body, post.quote?.text] : []),
+    ...(showTimed ? timed.map(seg => seg.text) : [post.videoTranscript]),
+  ]).map(plain).filter(Boolean);
   const title = plain(post.title);
-  if (text.length + title.length > 120000) { result.warnings.push('X_AI_INPUT_TOO_LARGE'); return result; }
+  if (parts.join('\n\n').length + title.length > 120000) { result.warnings.push('X_AI_INPUT_TOO_LARGE'); return result; }
   const items = [
     ...(title && needsTranslation(title) ? [{ id: -1, original: title }] : []),
-    ...sentences(text).map((original, id) => ({ id, original })).filter(item => needsTranslation(item.original)),
+    ...Array.from(new Set(parts.flatMap(sentences))).filter(needsTranslation).map((original, id) => ({ id, original })),
   ];
   if (!items.length) return result;
-  try {
-    if (items.some(item => item.original.length > 5000)) throw fail('X_AI_INPUT_TOO_LARGE', '单句过长。');
-    const translated = [];
-    let batch = [], size = 0;
-    const flush = async () => {
-      if (!batch.length) return;
-      abort(signal);
-      const response = await translate({ url: post.url, items: batch }, signal);
-      abort(signal);
-      const rows = response && response.translations;
-      if (!Array.isArray(rows) || rows.length !== batch.length || rows.some((row, index) => !row || row.id !== batch[index].id
-        || typeof row.text !== 'string' || !row.text.trim() || row.text.length > 16000)) {
-        throw fail('X_AI_ALIGNMENT_FAILED', '译句未能逐句对应原文。');
-      }
-      translated.push(...rows.map((row, index) => ({ id: batch[index].id, original: batch[index].original, translation: row.text.trim() })));
-      batch = []; size = 0;
-    };
-    for (const item of items) {
-      if (batch.length >= 20 || size + item.original.length > 5000) await flush();
-      batch.push(item); size += item.original.length;
+  const batches = [];
+  let size = 0;
+  const warn = code => { if (!result.warnings.includes(code)) result.warnings.push(code); };
+  for (const item of items) {
+    if (item.original.length > 5000) { warn('X_AI_INPUT_TOO_LARGE'); continue; }
+    if (!batches.length || batches.at(-1).length >= 20 || size + item.original.length > 5000) {
+      batches.push([]); size = 0;
     }
-    await flush();
-    result.titleTranslation = (translated.find(row => row.id === -1) || {}).translation || '';
-    result.pairs = translated.filter(row => row.id !== -1 && row.translation !== row.original);
-  } catch (error) {
-    if (isAbortError(error, signal)) throw abortError();
-    result.warnings.push(errorCode(error));
+    batches.at(-1).push(item); size += item.original.length;
+  }
+  // Limit extra work per post. Never replay completed batches. A service
+  // outage must not hold the entire inbox behind dozens of failing requests.
+  let retries = 2, consecutiveFailures = 0;
+  batchesLoop: for (const batch of batches) {
+    for (let attempt = 0; ; attempt += 1) {
+      abort(signal);
+      try {
+        const response = await translate({ url: post.url, items: batch }, signal);
+        abort(signal);
+        const rows = response && response.translations;
+        if (!Array.isArray(rows) || rows.length !== batch.length || rows.some((row, i) => !row || row.id !== batch[i].id
+          || typeof row.text !== 'string' || !row.text.trim() || row.text.length > 16000)) {
+          throw fail('X_AI_ALIGNMENT_FAILED', '译句未能逐句对应原文。');
+        }
+        for (const [i, item] of batch.entries()) {
+          const translation = rows[i].text.trim();
+          if (item.id === -1) result.titleTranslation = translation;
+          else if (translation !== item.original) result.pairs.push({ ...item, translation });
+        }
+        consecutiveFailures = 0;
+        if (onBatchComplete) onBatchComplete();
+        break;
+      } catch (error) {
+        if (isAbortError(error, signal) || error?.code === 'ABORT_ERR') throw abortError();
+        const code = errorCode(error || {});
+        const status = Number(error?.status || error?.statusCode);
+        const transient = [408, 500, 502, 503, 504].includes(status)
+          || (!status && /^(?:网络连接失败：|request timed out|socket hang up)/i.test(String(error?.message || '')))
+          || /^(?:X_AI_ALIGNMENT_FAILED|X_TRANSLATION_(?:TIMEOUT|INVALID_RESPONSE|UNAVAILABLE)|ECONNRESET|ETIMEDOUT|EAI_AGAIN|REQUEST_TIMEOUT)$/.test(error?.code || '');
+        if ([401, 403, 429].includes(status) || ['X_AI_AUTH_FAILED', 'X_AI_RATE_LIMITED'].includes(code)) {
+          warn(code); break batchesLoop;
+        }
+        if (transient && !attempt && retries > 0) { retries -= 1; continue; }
+        warn(code);
+        if (++consecutiveFailures >= 2 || !transient) break batchesLoop;
+        break;
+      }
+    }
   }
   return result;
 }
@@ -589,14 +666,7 @@ function renderPost(post, ai = {}) {
   const displayedTitle = ai.titleTranslation && ai.titleTranslation !== title
     ? `${markdownText(ai.titleTranslation)}（${markdownText(title)}）` : markdownText(title);
   const sections = [`# **${displayedTitle}**`];
-  const timedSegments = Array.isArray(post.videoTranscriptSegments) ? post.videoTranscriptSegments : [];
-  // Each clip starts at zero. Check coverage in clip order while displaying
-  // the original timestamps. Never hide source text for an incomplete result.
-  const coverageSegments = timedSegments.map((segment, index) => ({
-    ...segment, startMs: index * 1000, endMs: (index + 1) * 1000,
-  }));
-  const hasTimedTranscript = Boolean(post.videoTranscript && timedSegments.length
-    && transcriptSegmentsCoverText(coverageSegments, post.videoTranscript));
+  const { timedSegments, hasTimedTranscript } = timedTranscript(post);
   const transcriptOnly = hasTimedTranscript && !post.transcriptionError;
   const bodyBlocks = Array.isArray(post.bodyBlocks) ? post.bodyBlocks : [];
   const bodyImageUrls = new Set(bodyBlocks.filter(block => block.type === 'image').map(block => photoIdentity(block.url)));
@@ -646,7 +716,9 @@ function renderPost(post, ai = {}) {
     if (transcriptOnly) sections.push(...quoteImages);
     else sections.push('### 引用推文', markdownText(post.quote.author), renderSentencePairs(post.quote.text, ai.pairs), ...quoteImages, `来源：${post.quote.url}`);
   }
-  if (ai.warnings && ai.warnings.length) sections.push('> 翻译暂未完成，原文与图片已保留。');
+  if (post.imageWarnings) sections.push('> 部分 X 配图地址不可用，已跳过。');
+  if (ai.warnings && ai.warnings.length) sections.push(ai.pairs?.length
+    ? '> 翻译暂未完成，已保留译文和其余原文。' : '> 翻译暂未完成，原文已保留。');
   return sections.filter(Boolean).join('\n\n');
 }
 function renderSentencePairs(text, pairs = []) {
@@ -658,4 +730,30 @@ function renderSentencePairs(text, pairs = []) {
       : markdownText(original);
   }).join('\n\n');
 }
-module.exports = { DEFAULTS, isXUrl, postId, photoUrl, videoUrl, normalizeTweet, normalizeFxTweet, fetchPost, sentences, needsTranslation, recordText, processCloudTranslation, renderPost, errorCode, boundedRequest, collectArticleBodyBlocks };
+// Only parse the generated payload, before any vault user data is merged.
+// Keep links, headings, media, timestamps and literal code intact. A previous
+// bilingual pair is an original quoted below a translation; do not nest it.
+async function translateDelivery(markdown, url, translate, signal, onBatchComplete) {
+  abort(signal);
+  const lines = markdown.split('\n'), originals = new Map();
+  let fence = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], marker = line.match(/^\s*(\x60{3,})/);
+    if (marker) { if (!fence) fence = marker[1].length; else if (marker[1].length >= fence) fence = 0; continue; }
+    if (fence || !line.trim() || /^(?:#|>|!\[|\[|---|来源：|<|\*\*\[)/.test(line)
+      || /^https?:\/\/\S+$/.test(line) || (!lines[i+1] && /^> /.test(lines[i+2] || ''))) continue;
+    const original = line.replace(/\\([\\\x60*_{}\[\]()#!|])/g, '$1')
+      .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
+    if (needsTranslation(original)) originals.set(i, original);
+  }
+  if (!originals.size) return { markdown, incomplete: false };
+  const ai = await processCloudTranslation({url, text:[...originals.values()].join('\n')}, translate, signal, onBatchComplete);
+  const pairs = new Map(ai.pairs.map(pair => [pair.original, pair.translation]));
+  for (const [i, original] of originals) {
+    const parts = sentences(original);
+    if (parts.some(part => pairs.has(part))) lines[i] = renderSentencePairs(original, ai.pairs);
+  }
+  if (ai.warnings.length && !markdown.includes('翻译暂未完成')) lines.push('', '> 翻译暂未完成，原文已保留。');
+  return { markdown:lines.join('\n'), incomplete:!!ai.warnings.length };
+}
+module.exports = { translateDelivery, DEFAULTS, isXUrl, postId, photoUrl, cardImageUrl, videoUrl, normalizeTweet, normalizeFxTweet, fetchPost, sentences, needsTranslation, recordText, processCloudTranslation, renderPost, errorCode, boundedRequest, collectArticleBodyBlocks };

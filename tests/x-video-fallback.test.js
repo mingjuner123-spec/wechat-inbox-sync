@@ -22,6 +22,7 @@ async function main(){
  await assert.rejects(p.hydrateXArticle(record,'','','',{token:'fixture'}),{code:'CLOUD_FALLBACK_QUEUED'});assert.equal(submitted,1);
  p.submitCloudFallbackJob=async()=>({jobId:'fixture-job',sourceType:'x_url',status:'succeeded',transcription:'完整转写',content:{markdown:'原帖文字\n\n完整转写',imageUrls:[]}});
  const result=await p.hydrateXArticle(record,'','','',{token:'fixture'});assert.equal(result.metadata.transcriptionStatus,'success');assert.equal(result.metadata.cloudFallbackResultKind,'transcription');
+ assert.equal(result.metadata.xDeliveryTranslationChecked,true);assert.equal(result.metadata.xTranslationIncomplete,false);assert.match(result.metadata.markdown,/完整转写/);
  p.requestXArticleJson=async()=>{throw Error('must not re-extract delivered X post');};assert.equal(await p.hydrateXArticle(result,'','','',{token:'fixture'}),result);
  const multi=fixture();multi.requestXArticleJson=async()=>({...payload,mediaDetails:[...payload.mediaDetails,{type:'video',video_info:{variants:[{content_type:'video/mp4',bitrate:100,url:media.replace('test','second')}]}}]});
  let transcribed=0;multi.buildTranscriptRecordFromMedia=async r=>({...r,metadata:++transcribed===1?{transcriptionStatus:'success',transcription:'第一段'}:{transcriptionStatus:'failed',transcriptionError:'offline'}});
@@ -48,10 +49,10 @@ async function main(){
  const output=await node.acquireOperatorXVideoContent(url);assert.match(output.content.markdown,/原帖文字/);assert.match(output.content.markdown,/节点转写/);assert.ok(files.every(f=>!fs.existsSync(f)));
  node.runOperatorLocalTranscription=async()=>{throw Error('ASR failed');};await assert.rejects(node.acquireOperatorXVideoContent(url));assert.ok(files.every(f=>!fs.existsSync(f)));
  const ns=fixture();ns.submitCloudFallbackJob=async()=>({jobId:'no-speech',sourceType:'x_url',status:'no_speech',transcription:'',content:{markdown:'原帖正文和图片\n\n视频已处理，未检测到可转写语音。',imageUrls:[]}});
- const noSpeech=await ns.maybeSubmitXVideoCloudFallback(record,{url,binding:{token:'fixture'}});assert.equal(noSpeech.metadata.transcriptionStatus,'no_speech');assert.equal(noSpeech.metadata.cloudFallbackResultKind,'no_speech');assert.equal(Plugin.__test.getSyncLifecycleOutcomeError(noSpeech),null);
+ await assert.rejects(ns.maybeSubmitXVideoCloudFallback(record,{url,binding:{token:'fixture'}}),{code:'CLOUD_FALLBACK_QUEUED'});
  node.requestXArticleJson=async()=>({...payload,mediaDetails:[...payload.mediaDetails,{type:'video',video_info:{variants:[]}}]});await assert.rejects(node.acquireOperatorXVideoContent(url),{code:'X_MEDIA_RESOLUTION_EMPTY'});
  node.requestXArticleJson=async()=>({...payload,quoted_tweet:{...payload,id_str:'654321',mediaDetails:[{type:'video',video_info:{variants:[{content_type:'video/mp4',url:media.replace('test','quote')}]}}]}});let count=0;node.runOperatorLocalTranscription=async()=>{count++;return {transcription:'引用视频文字'};};await node.acquireOperatorXVideoContent(url);assert.equal(count,2);
- node.requestXArticleJson=async()=>payload;node.runOperatorLocalTranscription=async()=>{throw Object.assign(Error('no speech'),{code:'TRANSCRIPTION_NO_SPEECH',noSpeechEvidence:'non-speech-markers'});};const allSilent=await node.acquireOperatorXVideoContent(url);assert.equal(allSilent.status,'no_speech');assert.equal(allSilent.transcription,'');assert.equal(allSilent.content.videoCount,1);assert.equal(allSilent.content.noSpeechVideoCount,1);
+ node.requestXArticleJson=async()=>payload;node.runOperatorLocalTranscription=async()=>{throw Object.assign(Error('no speech'),{code:'TRANSCRIPTION_NO_SPEECH',noSpeechEvidence:'non-speech-markers'});};const allSilent=await node.acquireOperatorXVideoContent(url);assert.equal(allSilent.noSpeechEvidence,'all-x-videos-verified');assert.equal(allSilent.status,'no_speech');assert.equal(allSilent.transcription,'');assert.equal(allSilent.content.videoCount,1);assert.equal(allSilent.content.noSpeechVideoCount,1);
  // Exercise the real local media route even when old provider preferences survive an upgrade.
  for(const provider of ['off','local','doubao','aliyun','tencent']) {
   const p=fixture();p.settings.aiProvider=provider;let local=0,remote=0;
