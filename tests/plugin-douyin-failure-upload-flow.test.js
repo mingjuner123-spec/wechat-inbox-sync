@@ -10,6 +10,16 @@ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-failure-upload-'))
 const originalLoad = Module._load;
 let requestUrl = async () => ({ status: 200, url: 'https://www.douyin.com/', text: '<html><title>抖音</title></html>' });
 Module._load = function patchedLoad(id, parent, isMain) {
+  // The short-link resolver also uses node:https, independently of requestUrl.
+  if (id === 'https') return {
+    request(parsed, options, callback) {
+      assert.equal(parsed.hostname, 'v.douyin.com');
+      const request = new (require('node:events').EventEmitter)();
+      request.setTimeout = request.destroy = () => {};
+      request.end = () => queueMicrotask(() => callback({statusCode: 200, headers: {}, resume() {}}));
+      return request;
+    },
+  };
   if (id === 'obsidian') return {
     App: class {}, Plugin: class {}, PluginSettingTab: class {}, Setting: class {},
     Modal: class {}, Notice: class {}, TFile: class {},
@@ -61,17 +71,13 @@ async function run() {
     assert.equal(capturedError.diagnostic.resolverVersion, 'fixture-1.2');
     assert.ok(capturedError.diagnostic.stages.some(stage => stage.stage === 'local-yt-dlp' && stage.error.code === 'DOUYIN_UNSUPPORTED_URL'));
 
-    let normalizedEvent;
-    plugin.queueSyncDiagnosticEvent = event => {
-      normalizedEvent = reporter.normalizeDiagnosticEvent(event, { now: new Date().toISOString() });
-      return { queued: true };
-    };
-    const queued = plugin.queueSyncDiagnosticFailure({
+    const details = plugin.formatLocalSyncFailure({
       recordId: 'fixture-record', attemptId: 'fixture-attempt', diagnosticId: 'fixture-diagnostic',
       binding: { token: 'test-binding-token' }, error: capturedError, stage: 'processing', retryCount: 0,
       sourceUrl,
     });
-    assert.equal(queued.queued, true);
+    assert.equal(plugin.queueSyncDiagnosticFailure, undefined);
+    const normalizedEvent = reporter.normalizeDiagnosticEvent(details, { now: new Date().toISOString() });
     assert.equal(normalizedEvent.sourceUrl, 'https://v.douyin.com/fixture-shortlink/');
     const report = JSON.parse(normalizedEvent.technicalReport.text);
     assert.equal(report.failure.mediaResolutionDiagnostic.source, 'unknown');

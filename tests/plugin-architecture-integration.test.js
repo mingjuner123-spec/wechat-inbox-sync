@@ -52,7 +52,6 @@ const expectedModules = [
   'image-ocr',
   'input-normalization-utils',
   'local-asr-quality-retry',
-  'local-asr-telemetry',
   'local-douyin-resolver-utils',
   'mac-legacy-asr-compat',
   'media-file-utils',

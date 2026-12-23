@@ -11,10 +11,10 @@ Module._load = function(name, ...args) {
 const Plugin = require('../obsidian-plugin/wechat-inbox-sync/main.js');
 Module._load = originalLoad;
 const plugin = new Plugin(); plugin.settings = {};
-plugin.queueSyncDiagnosticEvent = event => normalizeDiagnosticEvent({ ...event, eventId: 'evt-test',
+const local = event => normalizeDiagnosticEvent({ ...event, eventId: 'evt-test',
   pluginVersion: '1.3.217', platform: 'windows', occurredAt: '2026-11-02T00:00:00Z' });
-function queue(error) { return plugin.queueSyncDiagnosticFailure({ error, recordId: 'record-test',
-  attemptId: 'attempt-test-01', diagnosticId: 'diagnostic-test', binding: { token: 'synthetic-only' }, stage: 'processing' }); }
+function queue(error) { return local(plugin.formatLocalSyncFailure({ error, recordId: 'record-test',
+  attemptId: 'attempt-test-01', diagnosticId: 'diagnostic-test', binding: { token: 'synthetic-only' }, stage: 'processing' })); }
 const nested = code => ({ code: 'EXTRACTION_FAILED', diagnostic: { source: 'douyin-resolution',
   failureCode: code, failure: { code, stage: 'prepare' }, outcome: 'failed' } });
 const pro = queue(nested('PRO_REQUIRED'));

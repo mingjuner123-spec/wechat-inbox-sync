@@ -172,7 +172,7 @@ function createUpgradePlugin(installResult) {
     assert.strictEqual(calls.install[0].options.asset.downloadUrl, 'https://cdn.example/sensevoice.zip');
     assert.strictEqual(calls.saved.length, 1);
     assert.strictEqual(calls.saved[0].aiProvider, 'local');
-    assert.deepStrictEqual(calls.events.map((entry) => entry.event), ['engine_selected']);
+    assert.deepStrictEqual(calls.events, []);
   }
 
   {
@@ -184,14 +184,8 @@ function createUpgradePlugin(installResult) {
     assert.strictEqual(result.reason, 'sensevoice-upgrade');
     assert.strictEqual(result.skipped, true);
     assert.strictEqual(calls.saved.length, 0);
-    assert.deepStrictEqual(calls.events, [{
-      event: 'install_failed',
-      payload: {
-        engine: 'sensevoice',
-        stage: 'download',
-        code: 'SENSEVOICE_DOWNLOAD_FAILED',
-      },
-    }]);
+    assert.deepStrictEqual(calls.events, []);
+    assert.equal(result.senseVoice.error.code, 'SENSEVOICE_DOWNLOAD_FAILED');
   }
 
   {

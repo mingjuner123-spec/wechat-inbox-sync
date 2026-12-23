@@ -235,7 +235,7 @@ function run() {
         plugin.writeSettingsGuard = () => {};
         const stale = { ...plugin.settings };
         let release;
-        plugin.syncDiagnosticPersistencePromise = new Promise(resolve => { release = resolve; });
+        plugin.settingsPersistencePromise = new Promise(resolve => { release = resolve; });
         const a = plugin.savePendingDoubaoTask('one', { requestId: 'paid-request-one', phase: 'submission_unknown' });
         const b = plugin.savePendingDoubaoTask('two', { requestId: 'paid-request-two', phase: 'submitted' });
         const unrelated = plugin.saveSettings({ ...stale, autoSyncEnabled: false });

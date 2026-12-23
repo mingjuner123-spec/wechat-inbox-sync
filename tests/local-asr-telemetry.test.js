@@ -1,41 +1,60 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { createLocalAsrTelemetry } = require('../obsidian-plugin/wechat-inbox-sync/src/local-asr-telemetry');
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.resolve(__dirname, '../obsidian-plugin/wechat-inbox-sync');
+for (const file of ['main.js', 'src/main.js', 'src/sync-diagnostic-reporter.js']) {
+  const code = fs.readFileSync(path.join(root, file), 'utf8');
+  assert.doesNotMatch(code, /\/telemetry\/|\/diagnostics\/events|localAsrTelemetry|reportLocalAsrTelemetry|createLocalAsrTelemetry|createSyncDiagnosticReporter|queueSyncDiagnostic|postEvents\(/);
+  assert.doesNotMatch(code, /this\.maybeCheckPluginUpdate\(/);
+}
+assert.equal(fs.existsSync(path.join(root, 'src/local-asr-telemetry.js')), false);
+console.log('No client event senders in source or bundle');
 
-(async () => {
-  const sent = [];
-  const telemetry = createLocalAsrTelemetry({
-    send: async (events) => { sent.push(...events); },
-    platform: 'win32',
-    arch: 'x64',
-    now: () => '2026-12-08T00:00:00.000Z',
-  });
-  telemetry.setMetadata({ pluginVersion: '1.4.46', engine: 'sensevoice' });
-  telemetry.track('install_started', { stage: 'download', code: 'manual' });
-  telemetry.track('install_failed', { stage: 'download', code: 'DOWNLOAD_TIMEOUT', durationMs: 1200 });
-  assert.equal(telemetry.getQueueSize(), 2);
-  const result = await telemetry.flush();
-  assert.equal(result.sent, 2);
-  assert.equal(sent.length, 2);
-  assert.equal(sent[0].pluginVersion, '1.4.46');
-  assert.equal(sent[0].engine, 'sensevoice');
-  assert.equal(sent[0].platform, 'win32');
-  assert.equal(sent[0].arch, 'x64');
-  assert.equal(sent[0].createdAt, '2026-12-08T00:00:00.000Z');
-  assert.ok(sent[0].eventId.startsWith('evt-'));
-
-  const failing = createLocalAsrTelemetry({
-    send: async () => { throw new Error('offline'); },
-    platform: 'darwin',
-    arch: 'arm64',
-  });
-  failing.track('transcribe_failed', { stage: 'transcribe', code: 'ASR_FAILED' });
-  const failed = await failing.flush();
-  assert.equal(failed.sent, 0);
-  assert.equal(failing.getQueueSize(), 1);
-
-  console.log('local ASR telemetry client tests passed');
-})().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+const Module=require('node:module'), old=Module._load;
+const network = [], registrations = [], saves = [], updates = [];
+process.env.WECHAT_INBOX_OPERATOR_NODE_ENABLED='0';
+Module._load=function(name,...rest){
+ if(name==='obsidian')return {Modal:class{},Notice:class{},Plugin:class{},Setting:class{},PluginSettingTab:class{},requestUrl:async ({url})=>{network.push(url);throw Error('offline')}};
+ return old.call(this,name,...rest);
+};
+const Plugin=require('../obsidian-plugin/wechat-inbox-sync/main');
+Module._load=old;
+(async()=>{
+ const p=new Plugin(), binding={token:'FIXTURE-ABC',status:'bound',enabled:true};
+ p.settings=Plugin.__test.mergeSettings({clientId:'fixture1',bindings:[binding], token:binding.token});
+ const oldData = {
+   ...p.settings,
+   syncDiagnosticOutbox: [{
+     event: { eventId: 'event-prior-0001', syncRecordId: 'record-prior-0001', attemptId: 'attempt-00001',
+       stage: 'sync', outcome: 'failed', errorCode: 'SYNC_FAILED', technicalReport: { text: 'local-only-test' } },
+     createdAt: new Date().toISOString(), bindingFingerprint: 'a'.repeat(32),
+   }],
+ };
+ p.loadData=async()=>oldData;
+ p.saveData=async d=>saves.push(structuredClone(d));
+ p.requestJson=async path=>network.push(path);
+ p.maybeCheckPluginUpdate=async()=>updates.push('attempted');
+ p.applySettingsRollbackGuard=async()=>{};
+ p.getConfiguredLocalAsrPlatform=()=> 'darwin';
+ p.startAutoSync=p.addCommand=p.addRibbonIcon=p.addSettingTab=p.startFeishuImageDisplay=p.setTranscriptionStopAvailable=()=>{};
+ p.register=fn=>registrations.push(fn);
+ await p.onload();
+ // This test replaces external services only. Exercise ASR installation and
+ // its failure cleanup, including any accidentally restored event hooks.
+ const tracked = [];
+ p.localAsrTelemetry = { track: event => tracked.push(event), flush: async () => tracked.push('flush') };
+ p.doInstallLocalAsr = async () => ({skipped: false});
+ await p.installLocalAsr();
+ p.doInstallLocalAsr = async () => { throw Error('fixture install failure'); };
+ await assert.rejects(p.installLocalAsr(), /fixture install failure/);
+ assert.equal(p.localAsrInstallPromise, null);
+ assert.equal(saves.length,1);
+ assert.equal('syncDiagnosticOutbox' in saves[0],false);
+ assert.equal(saves[0].bindings[0].token,binding.token);
+ assert.equal(p.syncDiagnosticReporter, undefined);
+ for(const fn of registrations) await fn();
+ assert.deepEqual(network,[]);assert.deepEqual(updates,[]);assert.deepEqual(tracked,[]);
+ assert.ok(!JSON.stringify(saves).includes('local-only-test'));
+ console.log('startup + stale outbox disposal + unload: 0 HTTP, 0 auto update, binding retained');
+})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -16941,7 +16941,7 @@ async function main() {
     }
     assert.equal(versionRequestError && versionRequestError.code, 'PLUGIN_VERSION_MISMATCH');
     assert.match(versionRequestError && versionRequestError.message || '', /当前插件版本.*需要更新到 1\.3\.217/);
-    const queuedVersionFailure = versionErrorPlugin.queueSyncDiagnosticFailure({
+    const localVersionFailure = versionErrorPlugin.formatLocalSyncFailure({
       recordId: 'record-version-case-1',
       attemptId: 'attempt-version-case-1',
       diagnosticId: 'diagnostic-version-case-1',
@@ -16949,12 +16949,12 @@ async function main() {
       error: versionRequestError,
       stage: 'sync',
     });
-    assert.equal(queuedVersionFailure.queued, true);
-    assert.equal(queuedVersionFailure.event.errorType, 'SYNC_FAILED');
-    assert.equal(queuedVersionFailure.event.errorCode, 'PLUGIN_VERSION_MISMATCH');
-    assert.ok(queuedVersionFailure.event.evidenceCodes.includes('upgrade_required'));
-    assert.equal(queuedVersionFailure.event.stage, 'sync');
-    assert.equal(queuedVersionFailure.event.outcome, 'failed');
+    assert.deepStrictEqual(versionErrorPlugin.settings.syncDiagnosticOutbox, []);
+    assert.equal(localVersionFailure.errorType, 'SYNC_FAILED');
+    assert.equal(localVersionFailure.errorCode, 'PLUGIN_VERSION_MISMATCH');
+    assert.ok(localVersionFailure.evidenceCodes.includes('upgrade_required'));
+    assert.equal(localVersionFailure.stage, 'sync');
+    assert.equal(localVersionFailure.outcome, 'failed');
 
     const plugin = new SourcePluginClass();
     const futureTestVersion = currentPluginVersion.replace(/\d+$/, patch => String(Number(patch) + 1));

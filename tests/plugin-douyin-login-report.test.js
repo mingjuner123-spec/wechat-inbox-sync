@@ -21,13 +21,12 @@ async function check(createdAt, expected) {
   p.getConfiguredLocalAsrInstallRoot = () => '';
   p.getActiveBindings = () => [];
   p.checkDouyinLogin = async () => false;
-  p.queueSyncDiagnosticEvent = event => event;
   const url = 'https://www.douyin.com/note/1234567890123456789';
   await assert.rejects(p.writeRecord({_id:'fixture-note',type:'webpage',createdAt,content:url,
     metadata:{url,webpageMediaType:'audio_video'}},createdAt), error => {
     assert.equal(error.code,'TRANSCRIPTION_PENDING');
     assert.equal(error.retryable,true);
-    const event = p.queueSyncDiagnosticFailure({recordId:'fixture-note',attemptId:'fixture-attempt',binding:{token:'fixture'},error});
+    const event = p.formatLocalSyncFailure({recordId:'fixture-note',attemptId:'fixture-attempt',binding:{token:'fixture'},error});
     assert.equal(event.errorCode,expected);
     return true;
   });

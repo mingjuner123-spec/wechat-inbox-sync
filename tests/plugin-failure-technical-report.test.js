@@ -273,25 +273,10 @@ try {
   assert.equal(oversizedNativeItem.evidence.termination.code, 11);
   assert.equal(oversizedNativeItem.evidence.modules.items[0].name, 'libwhisper.dylib');
   assert.equal(oversizedNativeItem.evidence.truncated, false);
-  let persistedOversized = null;
-  let oversizedBatchBytes = 0;
-  const oversizedReporter = reporterModule.createSyncDiagnosticReporter({
-    now: () => Date.parse(now), setTimeout: () => ({ unref() {} }), clearTimeout: () => {},
-    getBindings: () => [{ token: 'active-binding' }],
-    saveOutbox: async value => { persistedOversized = value; },
-    postEvents: async events => {
-      oversizedBatchBytes = Buffer.byteLength(JSON.stringify({ events }), 'utf8');
-      return { acceptedEventIds: events.map(item => item.eventId) };
-    },
-  });
-  oversizedReporter.enqueue({ eventId: 'event-oversized-1234', attemptId: 'attempt-oversized-1234', diagnosticId: 'diag-oversized-1234', syncRecordId: 'record-123', errorType: 'TRANSCRIPTION_FAILED', errorCode: 'TRANSCRIPTION_FAILED', stage: 'transcribe', outcome: 'failed', technicalReport: builtOversize }, { token: 'active-binding' });
-  await oversizedReporter.whenIdle();
-  assert.equal(JSON.parse(persistedOversized[0].event.technicalReport.text).truncated, true);
-  assert.equal((await oversizedReporter.flush()).sent, 1);
-  assert.ok(oversizedBatchBytes <= reporterModule.MAX_BATCH_BYTES);
-  oversizedReporter.dispose();
-
-
+  assert.equal(reporterModule.createSyncDiagnosticReporter, undefined);
+  assert.equal(reporterModule.DIAGNOSTIC_ENDPOINT, undefined);
+  assert.equal(JSON.parse(JSON.stringify(builtOversize)).truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(builtOversize)) <= reporterModule.MAX_BATCH_BYTES);
   const event = {
     eventId: 'event-123456', attemptId: 'attempt-123', diagnosticId: 'diag-123456',
     syncRecordId: 'record-123', errorType: 'TRANSCRIPTION_FAILED', errorCode: 'TRANSCRIPTION_FAILED',
@@ -301,9 +286,7 @@ try {
   assert.equal(JSON.parse(normalized.technicalReport.text).asr.attempts[0].nativeExitCode, 139);
   const invalid = reporterModule.normalizeDiagnosticEvent({ ...event, outcome: 'success' }, { now });
   assert.equal(invalid.outcome, 'succeeded');
-  assert.equal(reporterModule.createSyncDiagnosticReporter({
-    now: () => Date.parse(now), setTimeout: () => ({ unref() {} }), clearTimeout: () => {},
-  }).enqueue({ ...event, outcome: 'success' }, { token: 'binding' }).reason, 'success-outcome-rejected');
+  assert.equal(reporterModule.normalizeOutbox([{event: invalid, bindingFingerprint: 'a'.repeat(32), createdAt: now}], {now:Date.parse(now)}).length, 0);
 
   const bigReport = {
     schemaVersion: 1, kind: 'sync_failure', capturedAt: now, text: JSON.stringify({ schemaVersion: 1, kind: 'sync_failure', detail: 'x'.repeat(120 * 1024) }),
@@ -316,40 +299,8 @@ try {
   assert.ok(Buffer.byteLength(JSON.stringify(outbox)) <= reporterModule.MAX_OUTBOX_BYTES);
   assert.ok(outbox.some(item => item.event.technicalReport.unavailableReason === 'outbox_limit'));
 
-  let sent = 0;
-  const baseInput = { ...event, eventId: 'event-offline-1234', attemptId: 'attempt-offline-1234' };
-  const offline = reporterModule.createSyncDiagnosticReporter({
-    now: () => Date.parse(now), initialOutbox: [],
-    setTimeout: () => ({ unref() {} }), clearTimeout: () => {},
-    getBindings: () => [{ token: 'active-binding' }],
-    saveOutbox: async () => {},
-    postEvents: async () => { throw Object.assign(new Error('offline'), { code: 'ECONNRESET' }); },
-  });
-  assert.equal(offline.enqueue(baseInput, { token: 'active-binding' }).queued, true);
-  await offline.whenIdle();
-  const failedFlush = await offline.flush();
-  assert.equal(failedFlush.failed, 1);
-  assert.equal(offline.getOutbox()[0].event.technicalReport.text, built.text);
-  offline.dispose();
-
-  const acknowledged = reporterModule.createSyncDiagnosticReporter({
-    now: () => Date.parse(now), initialOutbox: [],
-    setTimeout: () => ({ unref() {} }), clearTimeout: () => {},
-    getBindings: () => [{ token: 'active-binding' }],
-    saveOutbox: async () => {},
-    postEvents: async events => {
-      sent += events.length;
-      assert.ok(Buffer.byteLength(JSON.stringify({ events }), 'utf8') <= reporterModule.MAX_BATCH_BYTES);
-      return { acceptedEventIds: events.map(item => item.eventId) };
-    },
-  });
-  acknowledged.enqueue({ ...baseInput, eventId: 'event-acknowledged-1' }, { token: 'active-binding' });
-  await acknowledged.whenIdle();
-  const ack = await acknowledged.flush();
-  assert.equal(ack.sent, 1);
-  assert.equal(acknowledged.getPendingCount(), 0);
-  assert.equal(sent, 1);
-  acknowledged.dispose();
+  const legacy = reporterModule.normalizeOutbox([{event, bindingFingerprint:'a'.repeat(32), createdAt:now}],{now:Date.parse(now)});
+  assert.equal(legacy[0].event.technicalReport.text, built.text);
 
   const mainText = fs.readFileSync(path.resolve(__dirname, '../obsidian-plugin/wechat-inbox-sync/src/main.js'), 'utf8');
   assert.ok(mainText.includes('technicalReport,'));
@@ -367,14 +318,12 @@ try {
   const plugin = new Plugin();
   plugin.settings = { token, bindingCode: binding };
   plugin.getConfiguredLocalAsrInstallRoot = () => scratch;
-  let queuedEvent = null;
-  plugin.queueSyncDiagnosticEvent = eventValue => { queuedEvent = eventValue; return { queued: true }; };
   saveSession();
-  const queueResult = plugin.queueSyncDiagnosticFailure({
+  const queuedEvent = plugin.formatLocalSyncFailure({
     recordId: 'record-123', attemptId: 'attempt-123', diagnosticId: 'diag-123456',
     binding: { token }, error, stage: 'transcribe', retryCount: 2,
   });
-  assert.equal(queueResult.queued, true);
+  assert.equal(plugin.queueSyncDiagnosticFailure, undefined);
   assert.ok(queuedEvent.technicalReport.text.includes('nativeExitCode'));
   const queuedReport = JSON.parse(queuedEvent.technicalReport.text);
   assert.equal(queuedReport.asr.nativeEvidence.kind, 'native_crash_evidence_set');
@@ -421,12 +370,7 @@ try {
     code: 'DOUYIN_UNSUPPORTED_URL',
     diagnostic: mediaDiagnostic,
   });
-  let mediaQueuedEvent = null;
-  plugin.queueSyncDiagnosticEvent = eventValue => {
-    mediaQueuedEvent = eventValue;
-    return { queued: true };
-  };
-  const mediaQueueResult = plugin.queueSyncDiagnosticFailure({
+  let mediaQueuedEvent = plugin.formatLocalSyncFailure({
     recordId: 'record-media',
     attemptId: 'attempt-media',
     diagnosticId: 'diag-media',
@@ -435,7 +379,7 @@ try {
     stage: 'fetching',
     retryCount: 0,
   });
-  assert.equal(mediaQueueResult.queued, true);
+  assert.equal(plugin.queueSyncDiagnosticEvent, undefined);
   const queuedMedia = JSON.parse(mediaQueuedEvent.technicalReport.text);
   assert.equal(queuedMedia.failure.mediaResolutionDiagnostic.source, 'douyin-resolution');
   assert.equal(queuedMedia.failure.mediaResolutionDiagnostic.outcome, 'failed');
@@ -457,21 +401,10 @@ try {
   const normalizedMediaEvent = reporterModule.normalizeDiagnosticEvent(mediaQueuedEvent, { now });
   const normalizedMedia = JSON.parse(normalizedMediaEvent.technicalReport.text);
   assert.equal(normalizedMedia.failure.mediaResolutionDiagnostic.stages[0].error.code, 'DOUYIN_UNSUPPORTED_URL');
-  let persistedMedia = null;
-  const mediaReporter = reporterModule.createSyncDiagnosticReporter({
-    now: () => Date.parse(now),
-    setTimeout: () => ({ unref() {} }),
-    clearTimeout: () => {},
-    getBindings: () => [{ token: 'active-binding' }],
-    saveOutbox: async value => { persistedMedia = value; },
-    postEvents: async events => ({ acceptedEventIds: events.map(item => item.eventId) }),
-  });
-  mediaReporter.enqueue(mediaQueuedEvent, { token: 'active-binding' });
-  await mediaReporter.whenIdle();
+  const persistedMedia = reporterModule.normalizeOutbox([{event: normalizedMediaEvent, bindingFingerprint: 'a'.repeat(32),createdAt: now}], {now: Date.parse(now)});
   const persistedMediaReport = JSON.parse(persistedMedia[0].event.technicalReport.text);
   assert.equal(persistedMediaReport.failure.mediaResolutionDiagnostic.targetIdState, 'missing');
   assert.equal(persistedMediaReport.failure.mediaResolutionDiagnostic.resolverVersion, 'unknown');
-  mediaReporter.dispose();
   const sourceBuilder = createDouyinMediaResolutionDiagnosticBuilder({
     getTransportErrorDiagnostic: error => ({ code: error.code, message: 'resolver failed [URL REDACTED]' }),
   });
@@ -499,14 +432,13 @@ try {
     debuggerCapability: 'not-eligible',
     debuggerReason: 'target-id-missing',
   });
-  plugin.queueSyncDiagnosticEvent = eventValue => { mediaQueuedEvent = eventValue; return { queued: true }; };
-  const versionedQueueResult = plugin.queueSyncDiagnosticFailure({
+  mediaQueuedEvent = plugin.formatLocalSyncFailure({
     recordId: 'record-versioned', attemptId: 'attempt-versioned', diagnosticId: 'diag-versioned',
     binding: { token },
     error: Object.assign(new Error('versioned media failure'), { code: 'DOUYIN_RESOLVER_FAILED', diagnostic: sanitizedSourceDiagnostic }),
     stage: 'fetching', retryCount: 0,
   });
-  assert.equal(versionedQueueResult.queued, true);
+  assert.ok(!('syncDiagnosticOutbox' in plugin.settings));
   const versionedMedia = JSON.parse(mediaQueuedEvent.technicalReport.text);
   assert.equal(versionedMedia.failure.mediaResolutionDiagnostic.resolverVersion, '2026.10.05');
   assert.equal(versionedMedia.failure.mediaResolutionDiagnostic.stages[0].resolverVersion, '2026.10.05');

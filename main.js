@@ -7466,16 +7466,11 @@ var require_sync_diagnostic_reporter = __commonJS({
     var zlib = require("node:zlib");
     var { DETAIL_CODES } = require_failure_reason_utils();
     var { normalizeTechnicalReport, compactTechnicalReport, unavailableTechnicalReport: unavailableTechnicalReport2, bytes, UNAVAILABLE_REASONS } = require_failure_technical_report();
-    var DIAGNOSTIC_ENDPOINT = "/diagnostics/events";
     var MAX_OUTBOX_ITEMS = 100;
     var OUTBOX_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
     var MAX_BATCH_SIZE = 20;
     var MAX_BATCH_BYTES = 256 * 1024;
     var MAX_OUTBOX_BYTES = 2 * 1024 * 1024;
-    var DEFAULT_RETRY_BASE_MS = 5 * 1e3;
-    var MAX_RETRY_DELAY_MS = 6 * 60 * 60 * 1e3;
-    var DEFAULT_REQUEST_TIMEOUT_MS = 10 * 1e3;
-    var NOT_FOUND_RETRY_BASE_MS = 60 * 60 * 1e3;
     var ALLOWED_EVENT_FIELDS = Object.freeze([
       "eventId",
       "attemptId",
@@ -7677,7 +7672,7 @@ var require_sync_diagnostic_reporter = __commonJS({
       return result.slice(0, 8);
     }
     __name(normalizeEvidenceCodes, "normalizeEvidenceCodes");
-    function getBindingFingerprint2(bindingOrToken) {
+    function getBindingFingerprint(bindingOrToken) {
       const source = bindingOrToken && typeof bindingOrToken === "object" ? bindingOrToken.bindingFingerprint || bindingOrToken.token : bindingOrToken;
       const value = String(source || "").trim();
       if (!value) return "";
@@ -7686,13 +7681,13 @@ var require_sync_diagnostic_reporter = __commonJS({
       }
       return crypto2.createHash("sha256").update(value, "utf8").digest("hex").slice(0, 32);
     }
-    __name(getBindingFingerprint2, "getBindingFingerprint");
+    __name(getBindingFingerprint, "getBindingFingerprint");
     function hashId(prefix, value) {
       return `${prefix}_${crypto2.createHash("sha256").update(String(value || ""), "utf8").digest("hex").slice(0, 32)}`;
     }
     __name(hashId, "hashId");
     function createDiagnosticId2({ binding, bindingFingerprint, syncRecordId, attemptId, seed } = {}) {
-      const scope = getBindingFingerprint2(bindingFingerprint || binding);
+      const scope = getBindingFingerprint(bindingFingerprint || binding);
       const recordId = normalizeRecordId(syncRecordId);
       const value = [scope, recordId].join(":");
       return hashId("diag", value || String(seed || "") || crypto2.randomBytes(16).toString("hex"));
@@ -7815,12 +7810,12 @@ var require_sync_diagnostic_reporter = __commonJS({
       }
     }
     __name(decodeFullTechnicalReport, "decodeFullTechnicalReport");
-    function normalizeOutbox2(value, { now = Date.now(), maxItems = MAX_OUTBOX_ITEMS } = {}) {
+    function normalizeOutbox(value, { now = Date.now(), maxItems = MAX_OUTBOX_ITEMS } = {}) {
       const current = Number(now) || Date.now();
       const byId = /* @__PURE__ */ new Map();
       for (const item of Array.isArray(value) ? value : []) {
         if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-        const bindingFingerprint = getBindingFingerprint2(item.bindingFingerprint);
+        const bindingFingerprint = getBindingFingerprint(item.bindingFingerprint);
         if (!bindingFingerprint) continue;
         const createdAt = normalizeTimestamp(item.createdAt, current);
         const createdAtMs = Date.parse(createdAt);
@@ -7870,290 +7865,9 @@ var require_sync_diagnostic_reporter = __commonJS({
       }
       return result;
     }
-    __name(normalizeOutbox2, "normalizeOutbox");
-    function getRetryDelay(uploadAttempts, retryBaseMs = DEFAULT_RETRY_BASE_MS) {
-      const attempt = asFiniteInteger(uploadAttempts, 0, { min: 0, max: 30 });
-      const base = Math.max(1, asFiniteInteger(retryBaseMs, DEFAULT_RETRY_BASE_MS, { min: 1, max: MAX_RETRY_DELAY_MS }));
-      return Math.min(MAX_RETRY_DELAY_MS, base * 2 ** Math.min(attempt, 16));
-    }
-    __name(getRetryDelay, "getRetryDelay");
-    function getErrorStatus(error) {
-      return Number(error && (error.status || error.statusCode || error.response && error.response.status)) || 0;
-    }
-    __name(getErrorStatus, "getErrorStatus");
-    function withTimeout(promise, timeoutMs, setTimeoutImpl, clearTimeoutImpl) {
-      const limit = Math.max(1, asFiniteInteger(timeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, { min: 1, max: 120 * 1e3 }));
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        const timer = setTimeoutImpl(() => {
-          if (settled) return;
-          settled = true;
-          const error = new Error("diagnostic report request timed out");
-          error.code = "DIAGNOSTIC_REPORT_TIMEOUT";
-          reject(error);
-        }, limit);
-        Promise.resolve(promise).then((value) => {
-          if (settled) return;
-          settled = true;
-          clearTimeoutImpl(timer);
-          resolve(value);
-        }, (error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeoutImpl(timer);
-          reject(error);
-        });
-      });
-    }
-    __name(withTimeout, "withTimeout");
-    function resolveBindingMap(bindings) {
-      const map = /* @__PURE__ */ new Map();
-      for (const binding of Array.isArray(bindings) ? bindings : []) {
-        const fingerprint = getBindingFingerprint2(binding);
-        const token = String(binding && binding.token || "").trim();
-        if (!fingerprint || !token || binding.enabled === false || ["unbound", "needs_rebind", "paused"].includes(binding.status)) continue;
-        map.set(fingerprint, binding);
-      }
-      return map;
-    }
-    __name(resolveBindingMap, "resolveBindingMap");
-    function createSyncDiagnosticReporter2(options = {}) {
-      const now = typeof options.now === "function" ? options.now : () => Date.now();
-      const maxItems = asFiniteInteger(options.maxItems, MAX_OUTBOX_ITEMS, { min: 1, max: 1e3 });
-      const ttlMs = Math.max(1e3, asFiniteInteger(options.ttlMs, OUTBOX_TTL_MS, { min: 1e3, max: 30 * 24 * 60 * 60 * 1e3 }));
-      const retryBaseMs = Math.max(1, asFiniteInteger(options.retryBaseMs, DEFAULT_RETRY_BASE_MS, { min: 1, max: MAX_RETRY_DELAY_MS }));
-      const requestTimeoutMs = Math.max(1, asFiniteInteger(
-        options.requestTimeoutMs,
-        DEFAULT_REQUEST_TIMEOUT_MS,
-        { min: 1, max: 120 * 1e3 }
-      ));
-      const setTimeoutImpl = typeof options.setTimeout === "function" ? options.setTimeout : setTimeout;
-      const clearTimeoutImpl = typeof options.clearTimeout === "function" ? options.clearTimeout : clearTimeout;
-      const getBindings = typeof options.getBindings === "function" ? options.getBindings : () => [];
-      const saveOutbox = typeof options.saveOutbox === "function" ? options.saveOutbox : typeof options.persist === "function" ? options.persist : async () => {
-      };
-      const postEvents = typeof options.postEvents === "function" ? options.postEvents : typeof options.requestJson === "function" ? (events, binding) => options.requestJson(
-        DIAGNOSTIC_ENDPOINT,
-        "POST",
-        { events },
-        binding,
-        { diagnosticReport: true, timeoutMs: requestTimeoutMs }
-      ) : null;
-      let disposed = false;
-      const initialOutbox = Array.isArray(options.initialOutbox) ? options.initialOutbox : [];
-      let outbox = normalizeOutbox2(initialOutbox, { now: now(), maxItems });
-      const initialOutboxNeedsPersistence = JSON.stringify(outbox) !== JSON.stringify(initialOutbox);
-      let timer = null;
-      let flushPromise = null;
-      let persistPromise = Promise.resolve();
-      function currentOutbox() {
-        outbox = normalizeOutbox2(outbox, { now: now(), maxItems });
-        const cutoff = Number(now()) - ttlMs;
-        outbox = outbox.filter((entry) => (Date.parse(entry.createdAt) || 0) >= cutoff);
-        return outbox;
-      }
-      __name(currentOutbox, "currentOutbox");
-      function persistSnapshot() {
-        const snapshot = currentOutbox().map((entry) => ({
-          event: JSON.parse(JSON.stringify(entry.event)),
-          bindingFingerprint: entry.bindingFingerprint,
-          createdAt: entry.createdAt,
-          nextAttemptAt: entry.nextAttemptAt,
-          uploadAttempts: entry.uploadAttempts,
-          ...entry.fullEvidence ? { fullEvidence: JSON.parse(JSON.stringify(entry.fullEvidence)) } : {}
-        }));
-        persistPromise = persistPromise.catch(() => {
-        }).then(() => saveOutbox(snapshot)).catch(() => {
-        });
-        return persistPromise;
-      }
-      __name(persistSnapshot, "persistSnapshot");
-      if (initialOutboxNeedsPersistence) void persistSnapshot();
-      function scheduleFlush(delay2 = 0) {
-        if (disposed || !postEvents || timer) return;
-        const wait = Math.max(0, asFiniteInteger(delay2, 0, { min: 0, max: MAX_RETRY_DELAY_MS }));
-        timer = setTimeoutImpl(() => {
-          timer = null;
-          void flush().catch(() => {
-          });
-        }, wait);
-        if (timer && typeof timer.unref === "function") timer.unref();
-      }
-      __name(scheduleFlush, "scheduleFlush");
-      function enqueue(input = {}, bindingOrOptions = null) {
-        if (disposed) return { queued: false, reason: "disposed" };
-        const binding = bindingOrOptions && bindingOrOptions.binding ? bindingOrOptions.binding : bindingOrOptions;
-        const bindingFingerprint = getBindingFingerprint2(binding);
-        if (!bindingFingerprint) return { queued: false, reason: "missing-binding" };
-        const event = normalizeDiagnosticEvent(input, {
-          pluginVersion: options.pluginVersion,
-          platform: options.platform,
-          bindingFingerprint,
-          now: now()
-        });
-        if (!SAFE_OUTCOMES.has(event.outcome)) {
-          return { queued: false, reason: "success-outcome-rejected" };
-        }
-        if (!event.attemptId) return { queued: false, reason: "missing-attempt" };
-        const key = `${bindingFingerprint}:${event.eventId}`;
-        const existing = currentOutbox().find((entry) => `${entry.bindingFingerprint}:${entry.event.eventId}` === key);
-        if (existing) {
-          scheduleFlush(0);
-          return { queued: false, duplicate: true, event: { ...existing.event } };
-        }
-        const createdAt = normalizeTimestamp(event.occurredAt, now());
-        outbox = normalizeOutbox2([
-          ...currentOutbox(),
-          {
-            event,
-            bindingFingerprint,
-            createdAt,
-            nextAttemptAt: now(),
-            uploadAttempts: 0
-          }
-        ], { now: now(), maxItems });
-        void persistSnapshot();
-        scheduleFlush(0);
-        return { queued: true, event: { ...event } };
-      }
-      __name(enqueue, "enqueue");
-      async function clearRecord({ binding = null, syncRecordId = "" } = {}) {
-        const bindingFingerprint = getBindingFingerprint2(binding);
-        const recordId = normalizeRecordId(syncRecordId);
-        if (!bindingFingerprint || !recordId) return { cleared: 0 };
-        const before = currentOutbox();
-        const remaining = before.filter((entry) => entry.bindingFingerprint !== bindingFingerprint || entry.event.syncRecordId !== recordId);
-        const cleared = before.length - remaining.length;
-        if (!cleared) return { cleared: 0 };
-        outbox = remaining;
-        await persistSnapshot();
-        return { cleared };
-      }
-      __name(clearRecord, "clearRecord");
-      async function flush({ binding = null, bindings = null } = {}) {
-        if (disposed || !postEvents) return { sent: 0, retained: currentOutbox().length, failed: 0 };
-        if (flushPromise) return await flushPromise;
-        flushPromise = (async () => {
-          await persistPromise.catch(() => {
-          });
-          if (disposed) return { sent: 0, retained: currentOutbox().length, failed: 0 };
-          const available = resolveBindingMap(bindings || getBindings());
-          const requestedFingerprint = binding ? getBindingFingerprint2(binding) : "";
-          if (requestedFingerprint) {
-            for (const fingerprint of [...available.keys()]) {
-              if (fingerprint !== requestedFingerprint) available.delete(fingerprint);
-            }
-          }
-          const stats = { sent: 0, retained: 0, failed: 0 };
-          for (const [bindingFingerprint, bindingValue] of available) {
-            const currentTime = Number(now()) || Date.now();
-            const eligible = currentOutbox().filter((entry) => available.has(entry.bindingFingerprint) && entry.nextAttemptAt <= currentTime);
-            const entries = [];
-            const uploadEvents = [];
-            let batchBytes = 13;
-            for (const entry of eligible.filter((item) => item.bindingFingerprint === bindingFingerprint)) {
-              if (entries.length >= MAX_BATCH_SIZE) break;
-              const fullReport = decodeFullTechnicalReport(entry.fullEvidence);
-              const uploadEvent = fullReport ? { ...entry.event, technicalReport: fullReport } : { ...entry.event };
-              const eventBytes = bytes(JSON.stringify(uploadEvent));
-              if (batchBytes + eventBytes + (entries.length ? 1 : 0) > MAX_BATCH_BYTES) break;
-              entries.push(entry);
-              uploadEvents.push(uploadEvent);
-              batchBytes += eventBytes + (entries.length > 1 ? 1 : 0);
-            }
-            if (!entries.length) continue;
-            try {
-              const response = await withTimeout(
-                postEvents(uploadEvents, bindingValue),
-                requestTimeoutMs,
-                setTimeoutImpl,
-                clearTimeoutImpl
-              );
-              const responseAcceptedEventIds = response && Array.isArray(response.acceptedEventIds) ? response.acceptedEventIds : response && response.data && Array.isArray(response.data.acceptedEventIds) ? response.data.acceptedEventIds : null;
-              const responseSingleEventId = response && typeof response.eventId === "string" ? response.eventId : response && response.data && typeof response.data.eventId === "string" ? response.data.eventId : "";
-              const hasExplicitAck = Array.isArray(responseAcceptedEventIds) || Boolean(responseSingleEventId);
-              const acceptedEventIds = new Set(
-                (Array.isArray(responseAcceptedEventIds) ? responseAcceptedEventIds : [responseSingleEventId]).map((value) => String(value || "").trim()).filter(Boolean)
-              );
-              const sentIds = hasExplicitAck ? new Set(entries.filter((entry) => acceptedEventIds.has(entry.event.eventId)).map((entry) => entry.event.eventId)) : /* @__PURE__ */ new Set();
-              const unackedEntries = entries.filter((entry) => !sentIds.has(entry.event.eventId));
-              outbox = currentOutbox().filter((entry) => !(entry.bindingFingerprint === bindingFingerprint && sentIds.has(entry.event.eventId)));
-              stats.sent += sentIds.size;
-              if (unackedEntries.length) {
-                const attemptedAt = Number(now()) || Date.now();
-                const unackedIds = new Set(unackedEntries.map((entry) => entry.event.eventId));
-                outbox = currentOutbox().map((entry) => {
-                  if (entry.bindingFingerprint !== bindingFingerprint || !unackedIds.has(entry.event.eventId)) return entry;
-                  const uploadAttempts = entry.uploadAttempts + 1;
-                  return {
-                    ...entry,
-                    uploadAttempts,
-                    nextAttemptAt: attemptedAt + getRetryDelay(uploadAttempts, retryBaseMs)
-                  };
-                });
-                stats.failed += unackedEntries.length;
-              }
-              await persistSnapshot();
-            } catch (error) {
-              const attemptedAt = Number(now()) || Date.now();
-              const attemptedIds = new Set(entries.map((entry) => entry.event.eventId));
-              outbox = currentOutbox().map((entry) => {
-                if (entry.bindingFingerprint !== bindingFingerprint || !attemptedIds.has(entry.event.eventId)) return entry;
-                const uploadAttempts = entry.uploadAttempts + 1;
-                const status = getErrorStatus(error);
-                const effectiveBase = status === 404 ? Math.max(retryBaseMs, NOT_FOUND_RETRY_BASE_MS) : retryBaseMs;
-                return {
-                  ...entry,
-                  uploadAttempts,
-                  nextAttemptAt: attemptedAt + getRetryDelay(uploadAttempts, effectiveBase)
-                };
-              });
-              stats.failed += entries.length;
-              await persistSnapshot();
-            }
-          }
-          stats.retained = currentOutbox().length;
-          const nextDue = currentOutbox().filter((entry) => available.has(entry.bindingFingerprint)).reduce((minimum, entry) => Math.min(minimum, entry.nextAttemptAt), Infinity);
-          if (Number.isFinite(nextDue)) scheduleFlush(Math.max(0, nextDue - (Number(now()) || Date.now())));
-          return stats;
-        })().finally(() => {
-          flushPromise = null;
-        });
-        return await flushPromise;
-      }
-      __name(flush, "flush");
-      function dispose() {
-        disposed = true;
-        if (timer) {
-          clearTimeoutImpl(timer);
-          timer = null;
-        }
-      }
-      __name(dispose, "dispose");
-      return {
-        enqueue,
-        clearRecord,
-        flush,
-        dispose,
-        kick: /* @__PURE__ */ __name(() => scheduleFlush(0), "kick"),
-        getOutbox: /* @__PURE__ */ __name(() => currentOutbox().map((entry) => ({
-          event: JSON.parse(JSON.stringify(entry.event)),
-          bindingFingerprint: entry.bindingFingerprint,
-          createdAt: entry.createdAt,
-          nextAttemptAt: entry.nextAttemptAt,
-          uploadAttempts: entry.uploadAttempts,
-          fullEvidencePending: Boolean(entry.fullEvidence)
-        })), "getOutbox"),
-        getPendingCount: /* @__PURE__ */ __name(() => currentOutbox().length, "getPendingCount"),
-        whenIdle: /* @__PURE__ */ __name(() => persistPromise, "whenIdle"),
-        isDisposed: /* @__PURE__ */ __name(() => disposed, "isDisposed")
-      };
-    }
-    __name(createSyncDiagnosticReporter2, "createSyncDiagnosticReporter");
+    __name(normalizeOutbox, "normalizeOutbox");
     module2.exports = {
       ALLOWED_EVENT_FIELDS,
-      DIAGNOSTIC_ENDPOINT,
-      DEFAULT_RETRY_BASE_MS,
       MAX_OUTBOX_ITEMS,
       MAX_BATCH_SIZE,
       MAX_BATCH_BYTES,
@@ -8163,12 +7877,10 @@ var require_sync_diagnostic_reporter = __commonJS({
       SAFE_EVIDENCE_CODES,
       buildEventId,
       createDiagnosticId: createDiagnosticId2,
-      createSyncDiagnosticReporter: createSyncDiagnosticReporter2,
-      getBindingFingerprint: getBindingFingerprint2,
-      getRetryDelay,
+      getBindingFingerprint,
       normalizeDiagnosticEvent,
       normalizeOutcome,
-      normalizeOutbox: normalizeOutbox2,
+      normalizeOutbox,
       normalizePlatform,
       normalizeStage,
       sanitizeSourceUrl: sanitizeSourceLink2,
@@ -10328,100 +10040,6 @@ var require_transcript_correction_client = __commonJS({
       readResponseContent,
       requestCloudCorrectionBatch,
       correctTranscriptSegments: correctTranscriptSegments2
-    };
-  }
-});
-
-// src/local-asr-telemetry.js
-var require_local_asr_telemetry = __commonJS({
-  "src/local-asr-telemetry.js"(exports2, module2) {
-    "use strict";
-    var crypto2 = require("crypto");
-    var MAX_QUEUE = 100;
-    var MAX_BATCH = 20;
-    var FLUSH_DELAY_MS = 1500;
-    function readString(value) {
-      return String(value || "").trim();
-    }
-    __name(readString, "readString");
-    function createLocalAsrTelemetry2(options = {}) {
-      const send = typeof options.send === "function" ? options.send : null;
-      const now = typeof options.now === "function" ? options.now : () => (/* @__PURE__ */ new Date()).toISOString();
-      const platform = readString(options.platform) || process.platform || "unknown";
-      const arch = readString(options.arch) || process.arch || "unknown";
-      const queue = [];
-      let metadata = {
-        pluginVersion: "",
-        componentVersion: "",
-        engine: "unknown"
-      };
-      let timer = null;
-      let flushing = null;
-      function setMetadata(next = {}) {
-        metadata = {
-          ...metadata,
-          ...next && typeof next === "object" ? next : {}
-        };
-      }
-      __name(setMetadata, "setMetadata");
-      function schedule() {
-        if (!send || timer) return;
-        timer = setTimeout(() => {
-          timer = null;
-          flush().catch(() => {
-          });
-        }, FLUSH_DELAY_MS);
-        if (timer && typeof timer.unref === "function") timer.unref();
-      }
-      __name(schedule, "schedule");
-      function track(event, fields = {}) {
-        if (!send || !event) return;
-        const eventId = `evt-${crypto2.randomUUID()}`;
-        queue.push({
-          eventId,
-          event: String(event),
-          platform,
-          arch,
-          pluginVersion: metadata.pluginVersion,
-          componentVersion: metadata.componentVersion,
-          engine: metadata.engine,
-          ...fields,
-          createdAt: now()
-        });
-        if (queue.length > MAX_QUEUE) queue.splice(0, queue.length - MAX_QUEUE);
-        schedule();
-      }
-      __name(track, "track");
-      async function flush() {
-        if (!send || !queue.length) return { sent: 0 };
-        if (flushing) return await flushing;
-        const batch = queue.splice(0, MAX_BATCH);
-        flushing = (async () => {
-          try {
-            await send(batch);
-            return { sent: batch.length };
-          } catch (_) {
-            queue.unshift(...batch);
-            if (queue.length > MAX_QUEUE) queue.length = MAX_QUEUE;
-            return { sent: 0, queued: queue.length };
-          } finally {
-            flushing = null;
-            if (queue.length) schedule();
-          }
-        })();
-        return await flushing;
-      }
-      __name(flush, "flush");
-      return {
-        track,
-        flush,
-        setMetadata,
-        getQueueSize: /* @__PURE__ */ __name(() => queue.length, "getQueueSize")
-      };
-    }
-    __name(createLocalAsrTelemetry2, "createLocalAsrTelemetry");
-    module2.exports = {
-      createLocalAsrTelemetry: createLocalAsrTelemetry2
     };
   }
 });
@@ -27467,9 +27085,6 @@ var { buildEnglishAsrScript } = require_asr_language_script_utils();
 var { createAutoSyncController } = require_auto_sync_controller();
 var {
   createDiagnosticId,
-  createSyncDiagnosticReporter,
-  getBindingFingerprint,
-  normalizeOutbox,
   sanitizeSourceLink
 } = require_sync_diagnostic_reporter();
 var channelsDiagnostic = require_wechat_channels_diagnostic_utils();
@@ -27515,7 +27130,6 @@ var failureScope = require_failure_diagnostic_scope();
 var { runLocalAsrWithQualityRetry, shouldRetryLocalAsrQualityFailure } = require_local_asr_quality_retry();
 var { correctTranscriptSegments, resolveCorrectionProvider } = require_transcript_correction_client();
 var { alignCorrectionSegments, sameCorrectionFacts } = require_transcript_correction_utils();
-var { createLocalAsrTelemetry } = require_local_asr_telemetry();
 var { inspectChannelsVadAssets, runChannelsQualityRecovery } = require_channels_asr_quality_recovery();
 var {
   inspectCachedChannelsVadAssets,
@@ -27894,7 +27508,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.65";
+var PLUGIN_RUNTIME_VERSION = "1.4.66";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -28132,8 +27746,7 @@ var DEFAULT_SETTINGS = {
   locallyQuarantinedRecordIds: [],
   recentSyncFailures: [],
   pendingSyncLifecycleAttempts: [],
-  completedSyncReceipts: [],
-  syncDiagnosticOutbox: []
+  completedSyncReceipts: []
 };
 var XIAOHONGSHU_OCR_MAX_IMAGES = 18;
 var XIAOHONGSHU_OCR_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -30682,7 +30295,7 @@ function mergeSettings(savedSettings, platform = os.platform()) {
     merged.pendingSyncLifecycleAttempts
   );
   merged.completedSyncReceipts = normalizeCompletedSyncReceipts(merged.completedSyncReceipts);
-  merged.syncDiagnosticOutbox = normalizeOutbox(merged.syncDiagnosticOutbox);
+  delete merged.syncDiagnosticOutbox;
   return merged;
 }
 __name(mergeSettings, "mergeSettings");
@@ -38311,23 +37924,6 @@ async function readTranscriptSegmentsSidecar(outputPath) {
   }
 }
 __name(readTranscriptSegmentsSidecar, "readTranscriptSegmentsSidecar");
-async function readTranscriptEngineSidecar(outputPath) {
-  const output = String(outputPath || "").trim();
-  if (!output) return null;
-  const sidecarPath = output.replace(/\.txt$/i, "") + ".engine.json";
-  try {
-    const text = await fs.promises.readFile(sidecarPath, "utf8");
-    const payload = JSON.parse(String(text).replace(/^﻿/, ""));
-    return {
-      engine: String(payload && payload.engine || "unknown"),
-      fallback: Boolean(payload && payload.fallback === true),
-      reason: String(payload && payload.reason || "")
-    };
-  } catch (error) {
-    return null;
-  }
-}
-__name(readTranscriptEngineSidecar, "readTranscriptEngineSidecar");
 function getElectronBrowserWindow() {
   try {
     const electron = require("electron");
@@ -43504,59 +43100,22 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     if (this.__serializedSaveData || typeof this.saveData !== "function") return;
     const rawSaveData = this.saveData.bind(this);
     this.__serializedSaveData = true;
-    this.syncDiagnosticPersistencePromise = Promise.resolve();
+    this.settingsPersistencePromise = Promise.resolve();
     this.saveData = (settings) => {
       let snapshot = settings;
       try {
         snapshot = JSON.parse(JSON.stringify(settings));
       } catch (error) {
       }
-      const previous = this.syncDiagnosticPersistencePromise || Promise.resolve();
+      const previous = this.settingsPersistencePromise || Promise.resolve();
       const next = previous.catch(() => {
       }).then(() => rawSaveData(snapshot));
-      this.syncDiagnosticPersistencePromise = next;
+      this.settingsPersistencePromise = next;
       return next;
     };
   }
-  getSyncDiagnosticReporter() {
-    if (this.syncDiagnosticReporter) return this.syncDiagnosticReporter;
-    this.ensureSerializedSaveData();
-    const currentSettings = this.settings && typeof this.settings === "object" ? this.settings : {};
-    this.syncDiagnosticReporter = createSyncDiagnosticReporter({
-      initialOutbox: currentSettings.syncDiagnosticOutbox,
-      pluginVersion: PLUGIN_RUNTIME_VERSION,
-      platform: process.platform,
-      getBindings: /* @__PURE__ */ __name(() => typeof this.getActiveBindings === "function" ? this.getActiveBindings() : [], "getBindings"),
-      saveOutbox: /* @__PURE__ */ __name(async (value) => {
-        const syncDiagnosticOutbox = normalizeOutbox(value);
-        this.settings = {
-          ...this.settings || {},
-          syncDiagnosticOutbox
-        };
-        if (typeof this.saveData === "function") await this.saveData(this.settings);
-      }, "saveOutbox"),
-      requestJson: /* @__PURE__ */ __name((path2, method, body, binding, options) => this.requestJson(
-        path2,
-        method,
-        body,
-        binding,
-        options
-      ), "requestJson")
-    });
-    return this.syncDiagnosticReporter;
-  }
-  queueSyncDiagnosticEvent(event, binding) {
-    const attemptId = String(event && event.attemptId || "").trim();
-    if (!/^[A-Za-z0-9_-]{8,128}$/.test(attemptId)) {
-      return { queued: false, reason: "missing-attempt" };
-    }
-    try {
-      return this.getSyncDiagnosticReporter().enqueue(event, binding);
-    } catch (error) {
-      return { queued: false, reason: "reporter-error" };
-    }
-  }
-  queueSyncDiagnosticFailure({
+  // Local support formatting only. Never invoked automatically during sync.
+  formatLocalSyncFailure({
     recordId,
     attemptId,
     diagnosticId,
@@ -43569,7 +43128,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
   } = {}) {
     var _a;
     const normalizedRecordId = String(recordId || "").trim();
-    if (!binding || !binding.token) return { queued: false, reason: "missing-binding" };
+    if (!binding || !binding.token) return null;
     const errorMessage = String(error && error.message || error || "").toLowerCase();
     const transportCode = String(error && error.code || "").toUpperCase();
     const diagnostic = error && error.diagnostic && typeof error.diagnostic === "object" ? error.diagnostic : {};
@@ -43643,8 +43202,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     let technicalReport;
     try {
       technicalReport = buildFailureTechnicalReport({
-        // Keep the existing lifecycle and event classification. Only the technical
-        // report carries the original local timeout alongside the submission gate.
+        // The local report can show a timeout and its original submission gate.
         error: timeoutDecision ? {
           ...error,
           name: error.name,
@@ -43664,7 +43222,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     } catch (_) {
       technicalReport = unavailableTechnicalReport("read_failed");
     }
-    return this.queueSyncDiagnosticEvent({
+    return {
       diagnosticId,
       attemptId,
       syncRecordId: normalizedRecordId,
@@ -43676,9 +43234,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       evidenceCodes,
       technicalReport,
       ...String(sourceUrl || "").trim() ? { sourceUrl: String(sourceUrl).trim() } : {}
-    }, binding);
+    };
   }
-  // Once per app session, and only to decide whether to mention an update.
+  // Explicit calls only. Startup and failed syncs never request a manifest.
   // Nothing is persisted: this check must never write settings, because a
   // settings write is the one operation that can disturb a user's bindings.
   // Any failure (offline, blocked host, bad JSON) is silent.
@@ -43725,31 +43283,15 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
   async onload() {
     this.ensureSerializedSaveData();
     const savedSettings = await this.loadData();
-    const savedDiagnosticOutbox = savedSettings && Array.isArray(savedSettings.syncDiagnosticOutbox) ? savedSettings.syncDiagnosticOutbox : null;
-    const diagnosticOutboxNeedsPersistence = Boolean(
-      savedDiagnosticOutbox && normalizeOutbox(savedDiagnosticOutbox).length !== savedDiagnosticOutbox.length
-    );
+    const discardOldReports = !!savedSettings && Object.prototype.hasOwnProperty.call(savedSettings, "syncDiagnosticOutbox");
     this.settings = mergeSettings(savedSettings);
     try {
       await this.applySettingsRollbackGuard();
     } catch (_error) {
     }
-    if (!savedSettings || !savedSettings.clientId || shouldPersistNormalizedInboxDir(savedSettings, this.settings) || shouldPersistAutoLocalAsrPlatform(savedSettings) || diagnosticOutboxNeedsPersistence) {
+    if (!savedSettings || !savedSettings.clientId || shouldPersistNormalizedInboxDir(savedSettings, this.settings) || shouldPersistAutoLocalAsrPlatform(savedSettings) || discardOldReports) {
       await this.saveData(this.settings);
     }
-    this.localAsrTelemetry = createLocalAsrTelemetry({
-      send: /* @__PURE__ */ __name((events) => this.reportLocalAsrTelemetry(events), "send"),
-      platform: process.platform,
-      arch: process.arch
-    });
-    this.localAsrTelemetry.setMetadata({
-      pluginVersion: this.manifest && this.manifest.version ? this.manifest.version : "",
-      engine: this.getLocalAsrEngineKind()
-    });
-    this.register(() => {
-      if (this.localAsrTelemetry) this.localAsrTelemetry.flush().catch(() => {
-      });
-    });
     this.lastSyncDiagnostic = null;
     this.lastXiaohongshuBrowserDiagnostic = null;
     this.syncStatusBar = typeof this.addStatusBarItem === "function" ? this.addStatusBarItem() : null;
@@ -43769,10 +43311,6 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     this.currentProcessingContext = null;
     this.pendingStoppedTranscriptionDeletes = /* @__PURE__ */ new Map();
     this.syncInboxPromise = null;
-    this.getSyncDiagnosticReporter();
-    this.register(() => {
-      if (this.syncDiagnosticReporter) this.syncDiagnosticReporter.dispose();
-    });
     this.startFeishuImageDisplay();
     {
       const layoutWorkspace = this.app && this.app.workspace;
@@ -43880,18 +43418,14 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       }
     }
     this.startAutoSync();
-    this.getSyncDiagnosticReporter().kick();
-    void this.maybeCheckPluginUpdate().catch(() => {
-    });
   }
   async saveSettings(nextSettings, { pendingDoubaoMutation = null } = {}) {
     this.ensureSerializedSaveData();
     if (!nextSettings || typeof nextSettings !== "object") nextSettings = this.settings || {};
-    if (this.syncDiagnosticPersistencePromise) {
-      await this.syncDiagnosticPersistencePromise.catch(() => {
+    if (this.settingsPersistencePromise) {
+      await this.settingsPersistencePromise.catch(() => {
       });
     }
-    const latestOutbox = this.settings && this.settings.syncDiagnosticOutbox;
     const latestDoubaoTasks = { ...this.settings && this.settings.pendingDoubaoTasks || {} };
     if (pendingDoubaoMutation && pendingDoubaoMutation.key) {
       if (pendingDoubaoMutation.task) latestDoubaoTasks[pendingDoubaoMutation.key] = pendingDoubaoMutation.task;
@@ -43899,7 +43433,6 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
     this.settings = mergeSettings({
       ...nextSettings || {},
-      ...Array.isArray(latestOutbox) ? { syncDiagnosticOutbox: latestOutbox } : {},
       pendingDoubaoTasks: latestDoubaoTasks
     });
     this.settings.settingsRevision = (Number(this.settings.settingsRevision) || 0) + 1;
@@ -47125,27 +46658,6 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
     return getLocalAsrInstallRoot(os.homedir(), mode, platform);
   }
-  getLocalAsrEngineKind() {
-    try {
-      const root = this.getConfiguredLocalAsrInstallRoot();
-      for (const name of ["transcribe.ps1", "transcribe.sh", "transcribe"]) {
-        const scriptPath = path.join(root, name);
-        if (!fs.existsSync(scriptPath)) continue;
-        const text = fs.readFileSync(scriptPath, "utf8");
-        if (/sensevoice/i.test(text)) return "sensevoice";
-        if (/whisper/i.test(text)) return "whisper";
-      }
-    } catch (_) {
-    }
-    return "unknown";
-  }
-  async reportLocalAsrTelemetry(events) {
-    if (!Array.isArray(events) || !events.length) return;
-    const bindings = typeof this.getActiveBindings === "function" ? this.getActiveBindings() : [];
-    const binding = Array.isArray(bindings) && bindings.length ? bindings[0] : null;
-    if (!binding) return;
-    await this.requestJson("/telemetry/local-asr", "POST", { events }, binding, { timeoutMs: 1e4 });
-  }
   getBundledLocalAsrInstallerPath() {
     const fileName = this.getConfiguredLocalAsrPlatform() === "darwin" ? "install-local-asr-macos.sh" : "install-local-asr.ps1";
     return path.join(this.getPluginBaseDir(), "local-asr", fileName);
@@ -48867,32 +48379,13 @@ ${installation}`, "sync-install-diagnostic.txt");
     };
   }
   async installLocalAsr(options = {}) {
-    var _a, _b, _c;
     if (this.localAsrInstallPromise) {
       new Notice("本地转写组件正在安装中，请等待当前安装完成后再重试。");
       return await this.localAsrInstallPromise;
     }
-    (_a = this.localAsrTelemetry) == null ? void 0 : _a.track("install_started", {
-      engine: this.getLocalAsrEngineKind(),
-      stage: "download",
-      code: options.reason || "manual"
-    });
     this.localAsrInstallPromise = this.doInstallLocalAsr(options);
     try {
-      const result = await this.localAsrInstallPromise;
-      (_b = this.localAsrTelemetry) == null ? void 0 : _b.track("install_succeeded", {
-        engine: this.getLocalAsrEngineKind(),
-        stage: "selftest",
-        code: result && result.skipped ? "SKIPPED" : "INSTALLED"
-      });
-      return result;
-    } catch (error) {
-      (_c = this.localAsrTelemetry) == null ? void 0 : _c.track("install_failed", {
-        engine: this.getLocalAsrEngineKind(),
-        stage: "download",
-        code: error && error.code || "INSTALL_FAILED"
-      });
-      throw error;
+      return await this.localAsrInstallPromise;
     } finally {
       this.localAsrInstallPromise = null;
     }
@@ -48910,7 +48403,6 @@ ${installation}`, "sync-install-diagnostic.txt");
     });
   }
   async doInstallLocalAsr(options = {}) {
-    var _a, _b, _c, _d;
     await this.ensureLocalTranscriptionAccess();
     const mismatchMessage = getLocalAsrPlatformMismatchMessage(this.settings.localAsrPlatform);
     if (mismatchMessage) {
@@ -48949,18 +48441,7 @@ ${installation}`, "sync-install-diagnostic.txt");
           localAsrInstallMode: installMode,
           localTranscriptionCommand: getDefaultLocalTranscriptionCommand(platform, installRoot)
         });
-        (_a = this.localAsrTelemetry) == null ? void 0 : _a.track("engine_selected", {
-          engine: "sensevoice",
-          stage: "selftest",
-          code: "SENSEVOICE_NATIVE"
-        });
         new Notice("SenseVoice 引擎已更新，whisper 保留为兜底。");
-      } else if (!senseVoice2.skipped) {
-        (_b = this.localAsrTelemetry) == null ? void 0 : _b.track("install_failed", {
-          engine: "sensevoice",
-          stage: "download",
-          code: senseVoice2.error && senseVoice2.error.code || "SENSEVOICE_INSTALL_FAILED"
-        });
       }
       return {
         skipped: !senseVoice2.success,
@@ -49086,18 +48567,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     const senseVoice = await this.installSenseVoiceNative(installRoot, { asset: senseVoiceAsset });
     if (senseVoice.success) {
-      (_c = this.localAsrTelemetry) == null ? void 0 : _c.track("engine_selected", {
-        engine: "sensevoice",
-        stage: "selftest",
-        code: "SENSEVOICE_NATIVE"
-      });
       new Notice("SenseVoice 引擎已启用，whisper 保留为兜底。");
     } else if (!senseVoice.skipped) {
-      (_d = this.localAsrTelemetry) == null ? void 0 : _d.track("install_failed", {
-        engine: "sensevoice",
-        stage: "download",
-        code: senseVoice.error && senseVoice.error.code || "SENSEVOICE_INSTALL_FAILED"
-      });
       writeLocalAsrInstallLog({
         installRoot,
         platform,
@@ -51068,7 +50539,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
   }
   async runLocalTranscriptionCore(audioUrl, options = {}) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i;
     if (this.operatorLocalAsrActive === true && options.operatorNode !== true) {
       const error = new Error("本机运营节点正在进行本地转写，请稍后重试");
       error.code = "LOCAL_ASR_BUSY";
@@ -51076,18 +50547,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       throw error;
     }
     throwIfAborted(options.signal);
-    const telemetryStartedAt = Date.now();
-    const telemetryEngine = this.getLocalAsrEngineKind();
-    (_a = this.localAsrTelemetry) == null ? void 0 : _a.setMetadata({ engine: telemetryEngine });
-    (_b = this.localAsrTelemetry) == null ? void 0 : _b.track("transcribe_started", {
-      engine: telemetryEngine,
-      stage: "transcribe",
-      code: options.reason || "sync"
-    });
     const scope = operatorRun(this, audioUrl, options);
     try {
       if (scope) {
-        if (options.inputPath !== audioUrl || ((_c = this.getLocalAsrInstallStatus()) == null ? void 0 : _c.ready) !== true) {
+        if (options.inputPath !== audioUrl || ((_a = this.getLocalAsrInstallStatus()) == null ? void 0 : _a.ready) !== true) {
           throw Object.assign(new Error("运营转写组件未就绪"), { code: "OPERATOR_ASR_HANDLER_UNAVAILABLE" });
         }
       } else {
@@ -51174,7 +50637,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           try {
             manifest = await this.getAuthorizedLocalComponentManifest("asr");
           } catch (error) {
-            if (isAbortError(error) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw error;
+            if (isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted)) throw error;
             const reason = String(error && (error.code || error.message) || "authorization-unavailable").slice(0, 120);
             throw new Error(`macOS 12–13.2 Intel 转写兼容组件尚未就绪（${reason}）；为避免再次调用已确认不兼容的旧引擎，本次转写已停止。请稍后重试；若持续失败，请更新插件后联系支持。`);
           }
@@ -51187,7 +50650,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           try {
             response = await requestUrl({ url: compatAssets[0].downloadUrl, method: "GET" });
           } catch (error) {
-            if (isAbortError(error) || ((_e = options.signal) == null ? void 0 : _e.aborted)) throw error;
+            if (isAbortError(error) || ((_c = options.signal) == null ? void 0 : _c.aborted)) throw error;
             throw new Error("macOS Intel 转写兼容组件下载失败；本次转写已停止，未启动旧引擎。请稍后重试；若持续失败，请更新插件后联系支持。");
           }
           if (!response || !Number.isInteger(response.status) || response.status < 200 || response.status >= 300 || !response.arrayBuffer) {
@@ -51278,8 +50741,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
     }, "requestAbort");
     const cancelLocal = /* @__PURE__ */ __name(() => requestAbort("upstream_abort"), "cancelLocal");
-    (_f = options.signal) == null ? void 0 : _f.addEventListener("abort", cancelLocal, { once: true });
-    if ((_g = options.signal) == null ? void 0 : _g.aborted) cancelLocal();
+    (_d = options.signal) == null ? void 0 : _d.addEventListener("abort", cancelLocal, { once: true });
+    if ((_e = options.signal) == null ? void 0 : _e.aborted) cancelLocal();
     this.currentTranscriptionAbortController = abortController;
     this.currentTranscriptionAbortRequest = requestAbort;
     this.currentTranscriptionContext = {
@@ -51422,7 +50885,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         });
       }
       throwIfAborted(abortController.signal);
-      (_h = options.onOperatorTranscribing) == null ? void 0 : _h.call(options, true);
+      (_f = options.onOperatorTranscribing) == null ? void 0 : _f.call(options, true);
       throwIfAborted(abortController.signal);
       session.inputIdentity.media = await asrDiagnosticEvidence.captureMediaIdentityAsync(inputPath, {
         durationHintSeconds: options.durationSeconds
@@ -51750,19 +51213,6 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         })
       });
       const rawTranscriptionSegments = await readTranscriptSegmentsSidecar(outputPath);
-      const engineState = await readTranscriptEngineSidecar(outputPath);
-      if (engineState && engineState.fallback) {
-        (_i = this.localAsrTelemetry) == null ? void 0 : _i.track("fallback_started", {
-          engine: "whisper",
-          stage: "fallback",
-          code: engineState.reason || "SENSEVOICE_FALLBACK"
-        });
-        (_j = this.localAsrTelemetry) == null ? void 0 : _j.track("fallback_succeeded", {
-          engine: "whisper",
-          stage: "fallback",
-          code: engineState.reason || "SENSEVOICE_FALLBACK"
-        });
-      }
       const corrected = await this.applyAiTranscriptCorrection({
         transcription,
         transcriptionSegments: rawTranscriptionSegments,
@@ -51770,12 +51220,6 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
       const finalTranscription = corrected.transcription;
       const transcriptionSegments = Array.isArray(corrected.transcriptionSegments) ? corrected.transcriptionSegments : rawTranscriptionSegments;
-      (_k = this.localAsrTelemetry) == null ? void 0 : _k.track("transcribe_succeeded", {
-        engine: engineState && engineState.engine === "sensevoice-python" ? "sensevoice" : engineState && engineState.engine || telemetryEngine,
-        stage: "transcribe",
-        durationMs: Date.now() - telemetryStartedAt,
-        code: qualityRetried ? "QUALITY_RETRY" : "OK"
-      });
       return options.includeQualityDetails === true ? {
         transcription: finalTranscription,
         ...transcriptionSegments.length ? { transcriptionSegments } : {},
@@ -51794,39 +51238,15 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           markers: markerOnly,
           matchesOriginal: originalFile ? options.matchesOriginal : null
         });
-        if (abortController.signal.aborted || ((_l = options.signal) == null ? void 0 : _l.aborted)) error = createAbortError();
+        if (abortController.signal.aborted || ((_g = options.signal) == null ? void 0 : _g.aborted)) error = createAbortError();
         else if (proof && (!streamMissing || proof === "verified-no-audio-track")) error = silence.silentError(proof);
         else if (markerOnly) error = silence.emptyError();
-      }
-      if (!silence.confirmed(error)) {
-        (_m = this.localAsrTelemetry) == null ? void 0 : _m.track("transcribe_failed", {
-          engine: telemetryEngine,
-          stage: error && error.channelsStage || "transcribe",
-          code: error && error.code || "TRANSCRIPTION_FAILED",
-          durationMs: Date.now() - telemetryStartedAt
-        });
-        try {
-          const engineState = await readTranscriptEngineSidecar(outputPath);
-          if (engineState && engineState.fallback) {
-            (_n = this.localAsrTelemetry) == null ? void 0 : _n.track("fallback_started", {
-              engine: "whisper",
-              stage: "fallback",
-              code: engineState.reason || "SENSEVOICE_FALLBACK"
-            });
-            (_o = this.localAsrTelemetry) == null ? void 0 : _o.track("fallback_failed", {
-              engine: "whisper",
-              stage: "fallback",
-              code: error && error.code || "FALLBACK_FAILED"
-            });
-          }
-        } catch (_) {
-        }
       }
       error.channelsStage = error.channelsStage || channelsStage;
       session.status = isAbortError(error) ? "cancelled" : error.code === "TRANSCRIPTION_NO_SPEECH" ? "no_speech" : "failed";
       if (asrRecovery.isMacNativeCrash(error)) error.message = `本地转写引擎崩溃${session.attempts.length > 1 ? "，CPU 兼容重试仍失败" : ""}；请复制诊断信息。${error.message}`;
       if (isAbortError(error)) {
-        if ((_p = options.signal) == null ? void 0 : _p.aborted) throw createAbortError();
+        if ((_h = options.signal) == null ? void 0 : _h.aborted) throw createAbortError();
         if (session.abort.source === "user_stop") {
           throw createRetryableTranscriptionError("收到停止转写请求");
         }
@@ -51846,7 +51266,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
       throw error;
     } finally {
-      (_q = options.signal) == null ? void 0 : _q.removeEventListener("abort", cancelLocal);
+      (_i = options.signal) == null ? void 0 : _i.removeEventListener("abort", cancelLocal);
       session.finishedAt = (/* @__PURE__ */ new Date()).toISOString();
       session.freeMemoryBytesAfter = os.freemem();
       stopProgressPolling();
@@ -58623,13 +58043,6 @@ ${finalized.markdown}
       await this.reportSyncRecordCompletion(recordId, noteTitle, binding, lifecycle);
       await this.forgetCompletedDailyLimit(binding, recordId);
       if (this.autoSyncController) this.autoSyncController.succeeded(retryKey);
-      try {
-        await this.getSyncDiagnosticReporter().clearRecord({
-          binding,
-          syncRecordId: recordId
-        });
-      } catch (_) {
-      }
       return null;
     } catch (error) {
       const keepCommit = lifecycle.attemptId && isLegacySyncLifecycleError(error);
@@ -59244,17 +58657,6 @@ ${finalized.markdown}
           });
           continue;
         }
-        this.queueSyncDiagnosticFailure({
-          recordId,
-          attemptId: lifecycle.attemptId,
-          diagnosticId,
-          binding,
-          error,
-          timeoutDecision,
-          stage: progress.stage || "processing",
-          retryCount: record.retryCount,
-          sourceUrl: sanitizeSourceLink(getDiagnosticSourceUrl(record))
-        });
         if (scopedDelivery && lifecycle.enabled && lifecycle.attemptId && (this.autoSyncDisposed || recordProcessingStalled && !(resuming == null ? void 0 : resuming.deliveryRetryAt))) {
           if (!this.autoSyncDisposed) {
             try {
@@ -59302,7 +58704,8 @@ ${finalized.markdown}
             };
           }
         }
-        const diagnostic = error && error.diagnostic && typeof error.diagnostic === "object" ? retainedSyncFailureDiagnostic(error.diagnostic, this.settings, true) : null;
+        const localDetails = timeoutDecision ? { ...error.diagnostic, cloudFallback: timeoutDecision } : error.diagnostic;
+        const diagnostic = localDetails && typeof localDetails === "object" ? retainedSyncFailureDiagnostic(localDetails, this.settings, true) : null;
         const diagnosticSourceUrl = sanitizeSourceLink(getDiagnosticSourceUrl(record));
         const failedAt = (/* @__PURE__ */ new Date()).toISOString();
         let failedTitle = "小红书内容";
@@ -59636,10 +59039,6 @@ ${finalized.markdown}
       const pendingSetupEntries = outstandingFailures.filter((item) => item.setupRequired);
       const displayedFailures = failed.filter((item) => !item.partialSaved);
       const waitingForCloud = hasPendingCloudResult(skipped);
-      if (showNotice && displayedFailures.length) {
-        void this.maybeCheckPluginUpdate({ failureContext: true }).catch(() => {
-        });
-      }
       let finalMessage = buildSyncResultNotice(
         written,
         skipped,
@@ -60131,9 +59530,6 @@ WechatObsidianInboxPlugin.__test = {
   getPlatformArticleBrowserPreferences,
   WechatInboxSettingTab,
   createDiagnosticId,
-  createSyncDiagnosticReporter,
-  getBindingFingerprint,
-  normalizeOutbox,
   getDurablyResolvedFailureRecordIds,
   buildDouyinFallbackMarkdown,
   buildXiaohongshuFallbackMarkdown,

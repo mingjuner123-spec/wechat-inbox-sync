@@ -225,15 +225,14 @@ async function run() {
   assert.equal(rejected.metadata.transcription, '');
   assert.doesNotMatch(String(rejected.metadata.trailingMarkdown || ''), /待确认的转写片段/);
 
-  const { createSyncDiagnosticReporter } = require('../obsidian-plugin/wechat-inbox-sync/src/sync-diagnostic-reporter');
-  let diagnosticPosted = false;
-  const reporter = createSyncDiagnosticReporter({ postEvents: async () => { diagnosticPosted = true; }, saveOutbox: async () => {} });
-  const diagnostic = reporter.enqueue({
+  const localDiagnostic = require('../obsidian-plugin/wechat-inbox-sync/src/sync-diagnostic-reporter');
+  assert.equal(localDiagnostic.createSyncDiagnosticReporter, undefined);
+  const diagnostic = localDiagnostic.normalizeDiagnosticEvent({
     outcome: 'succeeded', attemptId: 'synthetic-attempt-0001', syncRecordId: record._id,
     transcription: complete.metadata.transcription,
-  }, { token: 'synthetic-token' });
-  assert.equal(diagnostic.queued, false, 'successful transcript bodies must not enter diagnostics');
-  assert.equal(diagnosticPosted, false);
+  });
+  assert.ok(!JSON.stringify(diagnostic).includes(complete.metadata.transcription));
+  assert.equal(rejectedPlugin.getSyncDiagnosticReporter, undefined);
 
   assert.equal(recoveryCalls.length, 6);
   // Exercise finally on the real core, including cancellation and caller-owned input.
