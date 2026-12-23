@@ -21,6 +21,8 @@ const SYNC_LIFECYCLE_FAILURE_MESSAGES = Object.freeze({
   CLOUD_FALLBACK_SUBMIT_FAILED: "本地提取失败，云端兜底暂未接收任务；请保持插件联网，稍后重试。",
   // Preserve safe, machine-readable failure causes through the lifecycle API.
   // The mini-program uses these codes to show a precise recovery step.
+  "CLOUD_MEDIA_TOO_LONG": "音视频超过 30 分钟，无法使用云端兜底。可在本地转写。",
+  "CLOUD_MEDIA_DURATION_UNKNOWN": "无法确认音视频时长，云端未开始转写。请检查文件或改用本地转写。",
   CLOUD_FALLBACK_FAILED: '\u4e91\u7aef\u515c\u5e95\u5904\u7406\u5931\u8d25\uff0c\u5c1a\u672a\u4ea4\u4ed8\u7ed3\u679c',
   CLOUD_FALLBACK_EXPIRED: '云端任务超时，已停止等待，请重新提交',
   CLOUD_FALLBACK_DISPATCH_RETIRED: '云端任务已失效，请重新提交',

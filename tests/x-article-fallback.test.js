@@ -61,8 +61,13 @@ async function main() {
     [{ url: 'https://evil.example/tracker.jpg' }],
     [{ url: 'https://pbs.twimg.com/media/safe.jpg' }, { url: 'https://evil.example/tracker.jpg' }],
   ]) {
-    assert.throws(() => x.normalizeFxTweet({ ...fxPayload, status: { ...fxPayload.status, media: { photos } } }, tweetId), { code: 'X_FXEMBED_IMAGE_INVALID' });
+    const partial = x.normalizeFxTweet({ ...fxPayload, status: { ...fxPayload.status, media: { photos } } }, tweetId);
+    assert.equal(partial.text, fxPayload.status.text);
+    assert.equal(partial.imageWarnings, 1);
+    assert.deepEqual(partial.images, photos.slice(0, -1).map(photo => photo.url));
+    assert.doesNotMatch(x.renderPost(partial), /evil\.example/);
   }
+  assert.throws(() => x.normalizeFxTweet({ code: 200, status: { id: tweetId, media: { photos: [{}] } } }, tweetId), { code: 'X_FXEMBED_IMAGE_INVALID' });
   assert.throws(() => x.normalizeFxTweet({ ...fxPayload, status: { ...fxPayload.status, media: { photos: {} } } }, tweetId), { code: 'X_FXEMBED_INVALID_PAYLOAD' });
   assert.throws(() => x.normalizeFxTweet({ ...fxPayload, code: 429 }, tweetId), { code: 'X_FXEMBED_RATE_LIMITED' });
 

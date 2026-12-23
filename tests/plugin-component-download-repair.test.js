@@ -52,11 +52,22 @@ async function run() {
     assert.ok(!text.includes('小红书')); assert.ok(!text.includes('飞书图片显示'));
     assert.ok(!text.includes('fixture-token'));
   }
-  assert.ok(brief.includes('之前下载失败（非本次）'));
-  assert.ok(brief.includes('8192 字节')); assert.ok(brief.includes('curl=28'));
-  assert.ok(detailed.length > brief.length);
+  // A sync diagnostic must not expose unrelated installation history.
+  for (const text of [brief, detailed]) {
+    assert.match(text, /当前没有失败中的同步记录/);
+    assert.doesNotMatch(text, /之前下载失败|8192 字节|curl=28|DOWNLOAD_TIMEOUT/);
+  }
+  const { summarizeResolverAttempts, hasFeishuActivity } =
+    require('../obsidian-plugin/wechat-inbox-sync/src/component-diagnostic-summary');
+  const summary = summarizeResolverAttempts(p.getLocalDouyinResolverInstallDiagnostic());
+  assert.match(summary, /之前下载失败（非本次）/);
+  assert.match(summary, /8192 字节/);
+  assert.match(summary, /curl=28/);
+  assert.match(summary, /最近结果：[^\n]*COMPONENT_DOWNLOAD_RATE_LIMITED/);
+  assert.equal(hasFeishuActivity(p.feishuImageDisplay.diagnostic()), false);
   p.feishuImageDisplay.diagnostic = () => ({ detected: 1, failed: 1 });
-  assert.ok(p.getSyncDiagnosticText().includes('飞书图片显示'));
+  assert.equal(hasFeishuActivity(p.feishuImageDisplay.diagnostic()), true);
+  assert.doesNotMatch(p.getSyncDiagnosticText(), /飞书图片显示/);
   // Exercise curl progress and safe errors without network or a real process.
   const modulePath = require.resolve('../obsidian-plugin/wechat-inbox-sync/src/local-douyin-resolver-utils');
   delete require.cache[modulePath];

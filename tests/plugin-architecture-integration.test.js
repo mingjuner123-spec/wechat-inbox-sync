@@ -23,6 +23,7 @@ const expectedModules = [
   'asr-recovery-utils',
   'asr-startup-timeout',
   'asr-timeout-process-group',
+  'silence-proof',
   'auto-sync-controller',
   'binding-recovery-utils',
   'bilibili-diagnostic-utils',
@@ -68,6 +69,7 @@ const expectedModules = [
   'record-identity-utils',
   'record-metadata-utils',
   'record-state-utils',
+  'result-packet',
   'smart-app-control-utils',
   'social-article-folder-utils',
   'social-comments-markdown-utils',
@@ -94,6 +96,7 @@ const expectedModules = [
   'wechat-channels-diagnostic-utils',
   'wechat-placeholder-utils',
   'wechat-request-gate',
+  'windows-run-log',
   'xiaohongshu-diagnostic-utils',
   'xiaohongshu-markdown-utils',
   'xiaohongshu-runtime-snapshot',
@@ -114,7 +117,7 @@ assert.deepStrictEqual(
 assert.match(fs.readFileSync(path.join(sourceRoot, 'operator-media-node.js'), 'utf8'),
   /require\(['"]\.\/operator-media-stall['"]\)/, 'operator lanes must wire the media watchdog');
 
-for (const moduleName of [...expectedModules, 'operator-media-stall']) {
+for (const moduleName of [...expectedModules, 'operator-media-stall', 'operator-duration', 'operator-result-retention']) {
   const modulePath = path.join(sourceRoot, `${moduleName}.js`);
   assert.ok(fs.existsSync(modulePath), `integrated module must exist: ${moduleName}.js`);
   assert.doesNotThrow(() => new Function(fs.readFileSync(modulePath, 'utf8')),

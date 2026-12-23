@@ -92,7 +92,9 @@ function setup() {
   plugin.settings = { aiProvider: 'local' };
   plugin.ensureLocalComponentReadyForUse = async () => {};
   plugin.recoverStaleLocalTranscriptionCommand = async () => {};
-  plugin.getLocalAsrInstallStatus = () => ({ scriptOutdated: false, ready: true, ffmpegPath: 'ffmpeg.exe', whisperPath: 'whisper-cli.exe', modelPath: 'ggml-small.bin' });
+  const transcribeScript = path.join(dir, 'transcribe.ps1');
+  fs.writeFileSync(transcribeScript, '[ValidateSet("zh", "en")][string]$Language = "zh"');
+  plugin.getLocalAsrInstallStatus = () => ({ transcribeScript, scriptOutdated: false, ready: true, ffmpegPath: 'ffmpeg.exe', whisperPath: 'whisper-cli.exe', modelPath: 'ggml-small.bin' });
   plugin.getConfiguredLocalAsrInstallRoot = () => dir;
   plugin.getConfiguredLocalAsrPlatform = () => 'win32';
   plugin.getEffectiveLocalTranscriptionCommand = () => Plugin.__test.getDefaultLocalTranscriptionCommand('win32');
@@ -138,7 +140,11 @@ async function main() {
 
     result = { decision: 'no_speech', noSpeechEvidence: 'full-decode-and-vad-no-speech-segments', fullAudioProcessed: true };
     const noSpeechPlugin = setup().plugin;
-    let noSpeechOptions;
+    let noSpeechOptions, handoffs = 0;
+    noSpeechPlugin.submitCloudFallbackJob = noSpeechPlugin.runCloudFallbackTranscription = async () => {
+      handoffs++;
+      throw Error('unexpected cloud handoff');
+    };
     noSpeechPlugin.runConfiguredTranscription = async (mediaUrl, options) => {
       noSpeechOptions = options;
       return { transcription: await noSpeechPlugin.runLocalTranscription(mediaUrl, options), source: 'local' };
@@ -154,7 +160,7 @@ async function main() {
       markdown: '原来源说明和图文', sourceTitle: '视频号来源标题',
     });
     assert.equal(noSpeechOptions.forceLocal, true, 'legacy cloud metadata must still use local Channels ASR');
-    assert.equal(noSpeechOptions.allowCloudUrlFallback, false);
+    assert.equal(handoffs, 0, 'full decode + VAD silence must not submit a cloud job');
     assert.equal(noSpeechOptions.retryLocalQualityOnce, true);
     assert.equal(saved.metadata.transcriptionStatus, 'no_speech');
     assert.equal(saved.metadata.conversionStatus, 'no_speech');

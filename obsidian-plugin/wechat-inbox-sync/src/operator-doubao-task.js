@@ -1,11 +1,19 @@
 'use strict';
-const { getHeader, parseDoubaoAsrTaskState } = require('./cloud-transcription-response-utils');
+const silence = require('./silence-proof');
+const { getHeader, parseDoubaoAsrTaskState, parseDoubaoAsrResult } = require('./cloud-transcription-response-utils');
 
 function parseOperatorDoubaoState(response) {
   const code = getHeader(response.headers || {}, 'X-Api-Status-Code');
-  if (code === '20000003') return { status: 'no_speech', transcription: '' };
   if (response.status === 401 || response.status === 403 || code === '45000030') {
     throw Object.assign(new Error('Operator provider access is unavailable'), { code: 'OPERATOR_DOUBAO_ACCESS_DENIED', providerDefinitive: true, retryable: true });
+  }
+  if (code === '20000003' && response.status === 200) {
+    // Do not discard a contradictory result, or trust an HTTP error carrying
+    // a copied provider header. Keep the task for normal reconciliation.
+    if (parseDoubaoAsrResult(response.text) || parseDoubaoAsrResult(response.json)) {
+      throw Object.assign(Error('Conflicting provider response'), { code:'OPERATOR_ASR_CONFLICT' });
+    }
+    return { status: 'no_speech', transcription: '', providerNoSpeechCode: code };
   }
   return parseDoubaoAsrTaskState(response);
 }
@@ -99,6 +107,7 @@ async function reconcileOperatorDoubaoTasks({ tasks, workerId, query, reconcile,
       await reconcile({ workerId, jobId: task.jobId, attemptId: task.attemptId,
         fencingVersion: task.fencingVersion, providerRequestId: task.requestId,
         phase: 'asr', backend: 'doubao', outcome: state.status === 'no_speech' ? 'no_speech' : 'succeeded',
+        ...(state.status === 'no_speech' ? silence.providerProof(state,task.requestId) : {}),
         transcription: state.transcription, reconcile: true });
       await clear(task);
       completed++;

@@ -20,6 +20,8 @@ function buildSyncResultNotice(
   const currentFailedItems = (Array.isArray(failed) ? failed : []).filter(item => !item.setupRequired);
   const cloudPending = hasPendingCloudResult(skipped);
   let message = !writtenCount && cloudPending ? '' : buildSyncNotice(writtenCount);
+  const delivered = writtenCount && written.filter(item => item?.deliveredByFallback).length;
+  if (delivered) message += '（含云端兜底已写入 ' + delivered + ' 条）';
   if (!writtenCount && currentFailedItems.length) {
     message = `同步失败：${currentFailedItems.length} 条内容未同步：${currentFailedItems[0].message}`;
   }

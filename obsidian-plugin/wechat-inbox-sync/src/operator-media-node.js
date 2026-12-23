@@ -1,5 +1,8 @@
+const { createRetention, sizeError, recognitionScope } = require('./operator-result-retention');
+const silence = require('./silence-proof');
 const xArticle = require('./x-article');
 'use strict';
+const duration = require('./operator-duration');
 const { reconcileOperatorDoubaoTasks } = require('./operator-doubao-task');
 const bilibiliDiagnostic = require('./bilibili-diagnostic-utils');
 const { sanitizeArticleTransportDiagnostic } = require('./article-transport-diagnostic');
@@ -376,9 +379,19 @@ function createCapacityState() {
     inFlight: null, controller: null, ready: false, generation: 0 };
 }
 
+function negotiatedResultEncoding(body, response, now) {
+  const data = response?.data;
+  if (response?.success !== true || !data?.resultEncoding || !body?.jobId || !body.attemptId
+    || data.jobId !== body.jobId || data.attemptId !== body.attemptId
+    || !Number.isSafeInteger(body.fencingVersion) || body.fencingVersion < 1
+    || data.fencingVersion !== body.fencingVersion || !(Date.parse(data.leaseExpiresAt) > now)) return '';
+  return data.resultEncoding === require('./result-packet').version ? data.resultEncoding : '';
+}
+
 function createSingleOperatorMediaNode({
   lane = '',
   sharedCapacity = null,
+  runLeasedLocalAsr = null,
   setCapacityTimer = (fn, delay) => setInterval(fn, delay),
   clearCapacityTimer = (id) => clearInterval(id),
   plugin = null,
@@ -399,6 +412,7 @@ function createSingleOperatorMediaNode({
   clearTimer = (id) => clearTimeout(id),
 } = {}) {
   const config = readOperatorNodeConfig({ env, apiBase });
+  const retention = createRetention();
   const watch = createMediaWatchdog({ mediaIdleTimeoutMs, mediaTotalTimeoutMs, localAsrTimeoutMs, providerTimeoutMs });
   const transport = typeof request === 'function'
     ? request
@@ -482,10 +496,103 @@ function createSingleOperatorMediaNode({
       throw nodeError('LEASE_LOST', '节点租约已过期');
     }
   };
+  // Local execution needs a separate, explicit confirmation from the
+  // authenticated lease endpoint. Legacy/partial heartbeat replies never
+  // authorize the operator path. Keep no credential in status or options.
+  const confirmPermit = (owner, body, response, started) => {
+    const data = response?.data;
+    const permit = data?.localAsrPermit;
+    const until = Math.min(Date.parse(data?.leaseExpiresAt), Date.parse(permit?.until));
+    const reference = Number.isFinite(response?.[serverTime]) ? response[serverTime] + 1000 : clock();
+    const deadline = started + Math.min(JOB_LEASE_MS, until - reference);
+    if (response?.success !== true || !permit || permit.workerId !== config.workerId
+      || permit.phase !== owner.phase || permit.backend !== owner.backend
+      || data.jobId !== body.jobId || data.attemptId !== body.attemptId
+      || !Number.isSafeInteger(body.fencingVersion) || body.fencingVersion < 1
+      || data.fencingVersion !== body.fencingVersion || !(deadline > performance.now())) {
+      throw nodeError('LOCAL_ASR_FORBIDDEN', '运营任务授权未确认');
+    }
+    if (owner.confirmedAt > started) return;
+    owner.confirmedAt = started;
+    owner.permitDeadline = deadline;
+    clearTimeout(owner.permitTimer);
+    owner.permitTimer = setTimeout(() => {
+      if (activeJob !== owner || owner.completionSent || owner.permitDeadline !== deadline) return;
+      owner.leaseRevoked = true;
+      activeController.abort();
+    }, Math.ceil(deadline - performance.now()));
+  };
+  // Only the worker receives this server stamp. Cached client hints never
+  // authorize a handoff, a local permit or a provider submission.
+  const measure = async (job, file, signal = activeController.signal) => {
+    if (job.durationPolicyVersion !== 1) return;
+    const owner = activeJob;
+    assertCurrentLease(owner);
+    const observation = {};
+    await duration.measure(plugin, file, { signal, observation });
+    throwIfAborted(signal);
+    assertCurrentLease(owner);
+    duration.accumulate(owner, observation.fraction);
+    owner.aacSamples = observation.aacSamples;
+  };
+  const runClaimedAsr = async (job, inputPath, options) => {
+    if (job.durationPolicyVersion === 1 && (!activeJob?.measuredDurationUs || typeof runLeasedLocalAsr !== 'function')) {
+      throw duration.rejection();
+    }
+    if (typeof runLeasedLocalAsr !== 'function') {
+      // Standalone adapters have no access to the plugin's private scope.
+      const run = plugin.runOperatorLocalTranscription || plugin.runLocalTranscription;
+      return await run.call(plugin, inputPath, options);
+    }
+    const owner = activeJob;
+    const controller = activeController;
+    const check = () => {
+      throwIfAborted(options.signal);
+      assertCurrentLease(owner);
+      if (!running || stopRequested || controller !== activeController || controller.signal.aborted
+        || owner.completionSent || !(owner.permitDeadline > performance.now())) {
+        throw nodeError('LEASE_LOST', '运营任务授权已失效');
+      }
+    };
+    assertCurrentLease(owner);
+    if (job.workerId !== config.workerId || job.protocolVersion !== WORKER_PROTOCOL_VERSION
+      || (owner.phase === 'asr' && owner.backend !== 'local_whisper_cpp')
+      || (owner.phase === 'media' && owner.backend)) throw nodeError('LOCAL_ASR_FORBIDDEN', '运营任务不匹配');
+    owner.localExecution = true;
+    try {
+      try {
+        await heartbeat(job, owner.stage, owner.progress, options.signal);
+      } catch (error) {
+        error.operatorPermitRejected = true;
+        throw error;
+      }
+      check();
+      if (owner.retention === undefined) owner.retention = retention.open(job);
+      const run = () => runLeasedLocalAsr(inputPath, options, check);
+      let result;
+      try {
+        result = await (owner.retention
+          ? owner.retention.recognize(inputPath, options.signal, check, run, () => recognitionScope(plugin, options))
+          : run());
+      } catch (error) {
+        // Silence is a result too. Validate the permit before completing it.
+        if (silence.confirmed(error) || error?.noSpeech === true) check();
+        throw error;
+      }
+      check();
+      return result;
+    } finally {
+      owner.localExecution = false;
+      clearTimeout(owner.permitTimer);
+      owner.permitDeadline = 0;
+    }
+  };
   const heartbeat = async (job, stage, progress, signal = activeController?.signal) => {
     const body = { ...baseForJob(job), ...(activeJob && activeJob.providerRequestId ? { providerRequestId: activeJob.providerRequestId } : {}), stage: String(stage || '').slice(0, 64), progress: Math.max(0, Math.min(100, Number(progress) || 0)) };
     const owner = activeJob;
     assertCurrentLease(owner);
+    if (owner.localExecution) body.authorizeLocalAsr = true;
+    if (owner.measuredDurationUs) body.measuredDurationUs = owner.measuredDurationUs;
     const started = performance.now();
     const response = await callApi('/transcriptions/fallback/worker/heartbeat', body, { signal });
     // Responses from an old attempt must never renew or cancel the next one.
@@ -498,7 +605,16 @@ function createSingleOperatorMediaNode({
       || (data?.fencingVersion != null && Number(data.fencingVersion) !== Number(body.fencingVersion))) {
       throw nodeError('LEASE_LOST', '节点租约不匹配');
     }
+    if (body.authorizeLocalAsr && owner.localExecution) confirmPermit(owner, body, response, started);
     const expiry = Date.parse(data?.leaseExpiresAt);
+    const serverNow = response?.[serverTime];
+    const reference = Number.isFinite(serverNow) ? serverNow + 1000 : clock();
+    // Older replies may still be useful for legacy heartbeats. They never
+    // negotiate a new result transport for a later attempt or renewal.
+    if (!(owner.encodingConfirmedAt > started)) {
+      owner.resultEncoding = negotiatedResultEncoding(body, response, reference + (performance.now() - started));
+      owner.encodingConfirmedAt = started;
+    }
     if (!Number.isFinite(expiry)) {
       // A partial response must not turn a confirmed deadline into a fresh
       // five-minute lease. Legacy transports without deadlines keep working.
@@ -510,11 +626,10 @@ function createSingleOperatorMediaNode({
       if (owner.confirmedExpiry && expiry <= owner.confirmedExpiry) return response;
       owner.confirmedExpiry = expiry;
     }
-    const serverNow = response?.[serverTime];
     // Count from the send instant. Server Date has one-second resolution.
     // A late or out-of-order renewal cannot shorten the newer confirmed lease.
     const budget = Number.isFinite(expiry)
-      ? Math.min(JOB_LEASE_MS, expiry - (Number.isFinite(serverNow) ? serverNow + 1000 : clock()))
+      ? Math.min(JOB_LEASE_MS, expiry - reference)
       : JOB_LEASE_MS;
     const deadline = started + budget;
     if (!owner.leaseDeadline || deadline > owner.leaseDeadline) {
@@ -534,6 +649,7 @@ function createSingleOperatorMediaNode({
   };
   const stopHeartbeat = () => {
     clearTimeout(leaseTimer);
+    clearTimeout(activeJob?.permitTimer);
     leaseTimer = null;
     if (activeHeartbeatTimer) clearInterval(activeHeartbeatTimer);
     activeHeartbeatTimer = null;
@@ -553,7 +669,9 @@ function createSingleOperatorMediaNode({
         if (controller !== activeController || controller.signal.aborted || !activeHeartbeatTimer) return;
         lastErrorCode = redactError(error).code;
         if (error && error.code !== 'STALE_HEARTBEAT'
-          && (error.code === 'LEASE_LOST' || error.code === 'JOB_CANCELLED')) {
+          && (error.code === 'LEASE_LOST' || error.code === 'JOB_CANCELLED'
+            || error.code === 'LOCAL_ASR_FORBIDDEN' || error.statusCode === 401 || error.statusCode === 403
+            || ['WORKER_UNAUTHORIZED', 'WORKER_ID_MISMATCH', 'WORKER_CAPABILITY_FORBIDDEN'].includes(error.code))) {
           activeJob.leaseRevoked = true;
           controller.abort();
         }
@@ -570,7 +688,58 @@ function createSingleOperatorMediaNode({
       if (!['failed', 'submission_unknown'].includes(body.outcome)) throwIfAborted(activeController.signal);
       activeJob.completionSent = true;
     }
-    return await callApi('/transcriptions/fallback/worker/complete', { ...baseForJob(job), ...body }, { signal: null });
+    const owner = activeJob;
+    const ticket = owner?.retention;
+    const send = async payload => {
+      let request = { ...baseForJob(job), ...payload };
+      if (owner?.resultEncoding && payload.outcome === 'succeeded' && payload.transcription) {
+        const codec = require('./result-packet');
+        if (owner.resultEncoding === codec.version) {
+          request = await codec.stage(codec.encodeWorker(request), part => {
+            assertCurrentLease(owner);
+            throwIfAborted(activeController.signal);
+            return callApi('/transcriptions/fallback/worker/complete', part, { signal: activeController.signal });
+          });
+        }
+        assertCurrentLease(owner);
+        throwIfAborted(activeController.signal);
+      }
+      return callApi('/transcriptions/fallback/worker/complete', request, { signal: null });
+    };
+    if (body.outcome !== 'succeeded' || !body.transcription || owner?.retention === undefined) return await send(body);
+    const hardLimit = sizeError(body);
+    if (!hardLimit && !ticket) return await send(body);
+    // Never issue a second POST for a lost response. A fresh server lease, an
+    // explicit permit and matching bytes are required even for a cache hit.
+    // Explicit size denials apply only to the same transport. A new encoding
+    // gets its own chance after a legacy rejection on an earlier lease.
+    const codec = require('./result-packet');
+    const retryScope = owner.resultEncoding === codec.version ? [codec.version, body] : body;
+    const tooLarge = hardLimit || (ticket?.repeatedOversize(retryScope) ? 'EXCEED_MAX_PAYLOAD_SIZE' : '');
+    const payload = tooLarge ? { phase: body.phase, backend: body.backend, outcome: 'failed',
+      error: { code: tooLarge, stage: owner.stage, retryable: !hardLimit,
+        message: '转写结果超过回传限制，尚未确认保存。' } } : body;
+    try {
+      assertCurrentLease(owner);
+      throwIfAborted(activeController.signal);
+      const reply = await send(payload);
+      if (reply?.success === false) throw nodeError(reply.errCode || reply.code || 'COMPLETION_UNCONFIRMED', '回传未确认');
+      const ack = reply?.data;
+      if (reply?.success !== true || ack?.jobId !== job.jobId || ack.attemptId !== job.attemptId
+        || ack.fencingVersion !== job.fencingVersion || (tooLarge ? ack.status !== 'failed' : ack.status !== 'succeeded')) {
+        throw nodeError('COMPLETION_UNCONFIRMED', '回传未确认');
+      }
+      lastErrorCode = tooLarge;
+      if (!tooLarge || hardLimit || !ack.retryable) ticket?.forget();
+      return reply;
+    } catch (error) {
+      const denied = error?.statusCode === 413 || ['HTTP_413', 'EXCEED_MAX_PAYLOAD_SIZE'].includes(error?.code);
+      if (!running || stopRequested || activeJob !== owner || owner.leaseRevoked || activeController.signal.aborted
+        || ['LEASE_LOST', 'JOB_CANCELLED', 'LOCAL_ASR_FORBIDDEN', 'JOB_NOT_FOUND'].includes(error?.code)
+        || [401, 403, 404, 409].includes(error?.statusCode)) ticket?.forget();
+      else if (!tooLarge && ticket?.hasText()) ticket.retain(retryScope, denied);
+      throw error;
+    }
   };
   const handoffCapturedMedia = async (job, inputPath) => {
     const owner = activeJob;
@@ -578,7 +747,7 @@ function createSingleOperatorMediaNode({
     owner.progress = 55;
     const uploaded = await watch('media-handoff', activeController.signal, ({ signal, onProgress }) =>
       plugin.uploadWorkerMediaForJob(inputPath, job, {
-        signal, onProgress, workerConfig: config,
+        signal, onProgress, workerConfig: config, aacSamples: owner.aacSamples,
         request: (route, payload, options) => {
           throwIfAborted(signal);
           assertCurrentLease(owner);
@@ -588,7 +757,7 @@ function createSingleOperatorMediaNode({
             watch.assertAvailable(route);
             owner.completionSent = true;
           }
-          return callApi(route, payload, { ...options, signal });
+          return callApi(route, owner.measuredDurationUs ? { ...payload, measuredDurationUs: owner.measuredDurationUs } : payload, { ...options, signal });
         },
         beforeComplete: async () => {
           throwIfAborted(signal);
@@ -600,6 +769,7 @@ function createSingleOperatorMediaNode({
     return uploaded.completion;
   };
   const transcribeCapturedMedia = async (job, inputPath) => {
+    await measure(job, inputPath);
     // Idle operator ASR handles the file on this computer. Upload only when
     // local capacity is unavailable; never require a round-trip for idle ASR.
     if (getCapabilities().includes('media_handoff') && (!getCapabilities().includes('local_asr') || inlineAsrBlocked())) {
@@ -614,30 +784,37 @@ function createSingleOperatorMediaNode({
       throw nodeError('OPERATOR_ASR_BUSY', '运营节点本地转写正忙', { retryable: true });
     }
     const prepared = await watch('media-transcode', activeController.signal,
-      ({ signal }) => plugin.transcodeCloudFallbackMediaToMp3(inputPath, { signal }), { onLate: discardLateMedia });
+      ({ signal }) => plugin.transcodeCloudFallbackMediaToMp3(inputPath, { signal, aacSamples: activeJob.aacSamples }), { onLate: discardLateMedia });
     const asrPath = String(prepared && prepared.path || '').trim();
     if (!asrPath) throw nodeError('OPERATOR_MEDIA_TRANSCODE_EMPTY', '运营节点未准备好本地转写音频', { retryable: true });
     try {
       activeJob.stage = 'acquiring';
       activeJob.progress = 55;
-      const runLocalAsr = typeof plugin.runOperatorLocalTranscription === 'function'
-        ? plugin.runOperatorLocalTranscription.bind(plugin)
-        : plugin.runLocalTranscription.bind(plugin);
+      const runLocalAsr = (file, options) => runClaimedAsr(job, file, options);
       let result;
       try { result = await watch('media-local-asr', activeController.signal, ({ signal }) => runLocalAsr(asrPath, {
         inputPath: asrPath,
+        originalMediaPath: inputPath,
         signal,
         includeQualityDetails: true,
         recordId: '',
         sourceUrl: String(job && job.sourceUrl || ''),
         operatorNode: true,
       }), { localAsr: true }); } catch (error) {
-        if (error && ((error.code === 'TRANSCRIPTION_NO_SPEECH'
-          && ['full-decode-and-vad-no-speech-segments', 'non-speech-markers', 'empty-transcript-after-success'].includes(error.noSpeechEvidence))
-          || (error.code === 'LOCAL_ASR_NO_SPEECH' && error.noSpeech === true && error.retryable === false))) {
+        if (error?.operatorPermitRejected) throw error;
+        if (silence.confirmed(error) && !activeController.signal.aborted && !activeJob.leaseRevoked) {
+          stopHeartbeat();
+          return await complete(job, { phase: 'media', backend: 'local_whisper_cpp', ...silence.outcome(error.noSpeechEvidence) });
+        }
+        // An old adapter may declare no speech without supplying proof.
+        // Keep its original terminal state but never upgrade it to verified.
+        if (error?.code === 'LOCAL_ASR_NO_SPEECH' && error.noSpeech === true && error.retryable === false
+          && !activeController.signal.aborted && !activeJob.leaseRevoked) {
           stopHeartbeat();
           return await complete(job, { phase: 'media', backend: 'local_whisper_cpp', outcome: 'no_speech' });
         }
+        // Authorization failure must not trigger an upload or a provider fallback.
+        if (error?.operatorPermitRejected || ['LOCAL_ASR_FORBIDDEN', 'LEASE_LOST', 'JOB_CANCELLED'].includes(error?.code)) throw error;
         // Capacity may be acquired by the foreground or another ASR lane
         // during capture. Keep the captured file and hand it off in this job.
         if (error && error.name !== 'AbortError' && !activeController.signal.aborted
@@ -806,6 +983,7 @@ function createSingleOperatorMediaNode({
             workerId: config.workerId,
             protocolVersion: WORKER_PROTOCOL_VERSION,
             capabilities,
+            durationPolicyVersion: 1,
             runtimeCapabilities: capabilities,
             availableCapabilities: capabilities,
             phases: ['media', 'asr'],
@@ -963,11 +1141,22 @@ function createSingleOperatorMediaNode({
         return await complete(job, { phase: 'media', outcome: 'succeeded', content: articleContent });
       }
       if (phase === 'media' && mediaPlatform === 'x') {
-        const result = await acquire(options => plugin.acquireOperatorXVideoContent(job.sourceUrl, options));
+        const result = await acquire(options => plugin.acquireOperatorXVideoContent(job.sourceUrl, {
+          ...options, transcribe: (file, opts) => runClaimedAsr(job, file, opts),
+          ...(job.durationPolicyVersion === 1 ? { preflight: file => measure(job, file, options.signal) } : {}),
+        }));
         if (activeController.signal.aborted) throw Object.assign(new Error('Operator stopped'), { name: 'AbortError' });
         if (!result?.content?.markdown || result.status !== 'no_speech' && result.resultKind !== 'content' && !result.transcription) throw nodeError('X_VIDEO_RESULT_INCOMPLETE', 'X 视频未完整处理', { retryable: true });
         stopHeartbeat();
-        return await complete(job, { phase: 'media', outcome: result.status === 'no_speech' ? 'no_speech' : 'succeeded', resultKind: result.resultKind, transcription: result.transcription, content: result.content });
+        if (result.status === 'no_speech') {
+          if (result.noSpeechEvidence !== 'all-x-videos-verified' || result.transcription
+            || !result.content.videoCount || result.content.noSpeechVideoCount !== result.content.videoCount) {
+            throw nodeError('X_VIDEO_RESULT_INCOMPLETE', 'X 视频无语音证据不足', { retryable: true });
+          }
+          return await complete(job, { phase: 'media', ...silence.outcome(result.noSpeechEvidence),
+            resultKind: 'no_speech', content: result.content });
+        }
+        return await complete(job, { phase: 'media', outcome: 'succeeded', resultKind: result.resultKind, transcription: result.transcription, content: result.content });
       }
       if (phase === 'media' && mediaPlatform === 'wechat_channels') {
         if (!plugin || typeof plugin.acquireOperatorWechatChannelsMediaToTempFile !== 'function') {
@@ -994,11 +1183,11 @@ function createSingleOperatorMediaNode({
         return await transcribeCapturedMedia(job, tempPath);
       }
       if (phase === 'media' && ['bilibili', 'xiaoyuzhou'].includes(mediaPlatform)
-        && getCapabilities().includes('media_handoff') && typeof plugin.acquireOperatorNativePlatformContent === 'function') {
+        && (job.durationPolicyVersion === 1 || runLeasedLocalAsr || getCapabilities().includes('media_handoff')) && typeof plugin.acquireOperatorNativePlatformContent === 'function') {
         const captured = await acquire(options => plugin.acquireOperatorNativePlatformContent(mediaPlatform, job.sourceUrl, options));
         if (captured.transcription) {
           stopHeartbeat();
-          return await complete(job, { phase: 'media', outcome: 'succeeded', transcription: captured.transcription });
+          return await complete(job, { phase: 'media', outcome: 'succeeded', resultKind: 'native_subtitle', transcription: captured.transcription });
         }
         tempPath = captured.tempPath;
         if (!tempPath) throw nodeError('OPERATOR_MEDIA_ACQUIRE_EMPTY', '运营节点未取得音频', { retryable: true });
@@ -1016,11 +1205,27 @@ function createSingleOperatorMediaNode({
           content: sourceUrl,
           metadata: { url: sourceUrl, title: String(job.title || ''), platform: mediaPlatform === 'bilibili' ? 'B站' : '小宇宙' },
         };
+        if (job.durationPolicyVersion === 1) {
+          // Older extractors may still find native subtitles. Capture them
+          // before the legacy method can start any unmetered transcription.
+          const reader = Object.create(plugin);
+          reader.buildTranscriptRecordFromMedia = async (_record, media) => media;
+          const captured = await acquire(options => reader[methodName](sourceRecord, sourceUrl, null, '', options));
+          const subtitle = String(captured?.subtitleText || '').trim();
+          if (!subtitle) throw duration.rejection();
+          stopHeartbeat();
+          return await complete(job, { phase: 'media', outcome: 'succeeded', resultKind: 'native_subtitle', transcription: subtitle });
+        }
         const result = await acquire(options => plugin[methodName](sourceRecord, sourceUrl, null, String(job.title || ''), {
           ...options, forceLocal: true, operatorNode: true,
         }));
         const metadata = result && result.metadata && typeof result.metadata === 'object' ? result.metadata : {};
         const transcription = String(metadata.transcription || '').trim();
+        if (silence.evidence.has(metadata.noSpeechEvidence)
+          && require('./transcription-quality-utils').isRecognizedNoSpeechMetadata(metadata)) {
+          stopHeartbeat();
+          return await complete(job, { phase: 'media', backend: 'local_whisper_cpp', ...silence.outcome(metadata.noSpeechEvidence) });
+        }
         if (metadata.transcriptionStatus !== 'success' || !transcription) {
           throw nodeError('OPERATOR_NATIVE_TRANSCRIPTION_FAILED', String(metadata.transcriptionError || '运营节点原生平台转写未成功'), { retryable: true });
         }
@@ -1052,7 +1257,24 @@ function createSingleOperatorMediaNode({
         activeJob.progress = 45;
         return await transcribeCapturedMedia(job, tempPath);
       }
+      // Re-verify the controlled artifact on either ASR lane. Provider
+      // submission must wait for the same bounded preflight as local ASR.
+      const loadControlled = async () => {
+        tempPath = await watch('controlled-media', activeController.signal, ({ signal, onProgress }) =>
+          plugin.downloadMediaToTempFile(job.controlledMediaUrl, { signal, onProgress, maxBytes: MAX_OPERATOR_MEDIA_BYTES }),
+        { onLate: discardLateMedia });
+        if (typeof plugin.verifyOperatorControlledMediaFile !== 'function') {
+          throw nodeError('OPERATOR_MEDIA_INTEGRITY_REQUIRED', '运营节点缺少受控媒体校验能力', { retryable: false });
+        }
+        await watch('media-integrity', activeController.signal,
+          ({ signal }) => plugin.verifyOperatorControlledMediaFile(tempPath, job, { signal }));
+        await measure(job, tempPath);
+      };
       if (String(job.backend || '').trim() === DOUBAO_CAPABILITY) {
+        if (job.durationPolicyVersion === 1) {
+          if (job.legacyOwnedFile || !job.mediaSha256 || !job.mediaSize) throw duration.rejection();
+          await loadControlled();
+        }
         activeJob.stage = 'acquiring';
         activeJob.progress = 45;
         const owner = activeJob;
@@ -1084,7 +1306,7 @@ function createSingleOperatorMediaNode({
         };
         if (result?.status === 'no_speech') {
           stopHeartbeat();
-          const completed = await complete(job, { phase: 'asr', backend: DOUBAO_CAPABILITY, outcome: 'no_speech', providerRequestId: result.providerRequestId });
+          const completed = await complete(job, { phase: 'asr', backend: DOUBAO_CAPABILITY, outcome: 'no_speech', ...silence.providerProof(result, result.providerRequestId), providerRequestId: result.providerRequestId });
           await clearSubmitted();
           return completed;
         }
@@ -1108,19 +1330,10 @@ function createSingleOperatorMediaNode({
       if (typeof plugin.isOperatorLocalAsrAvailable === 'function' && !plugin.isOperatorLocalAsrAvailable()) {
         throw nodeError('OPERATOR_ASR_BUSY', '运营节点本地转写正忙', { retryable: true });
       }
-      tempPath = await watch('controlled-media', activeController.signal, ({ signal, onProgress }) =>
-        plugin.downloadMediaToTempFile(job.controlledMediaUrl, { signal, onProgress, maxBytes: MAX_OPERATOR_MEDIA_BYTES }),
-      { onLate: discardLateMedia });
-      if (typeof plugin.verifyOperatorControlledMediaFile !== 'function') {
-        throw nodeError('OPERATOR_MEDIA_INTEGRITY_REQUIRED', '运营节点缺少受控媒体校验能力', { retryable: false });
-      }
-      await watch('media-integrity', activeController.signal,
-        ({ signal }) => plugin.verifyOperatorControlledMediaFile(tempPath, job, { signal }));
+      await loadControlled();
       activeJob.stage = 'transcribing';
       activeJob.progress = 45;
-      const runLocalAsr = typeof plugin.runOperatorLocalTranscription === 'function'
-        ? plugin.runOperatorLocalTranscription.bind(plugin)
-        : plugin.runLocalTranscription.bind(plugin);
+      const runLocalAsr = (file, options) => runClaimedAsr(job, file, options);
       const result = await watch('local-asr', activeController.signal, ({ signal }) => runLocalAsr(tempPath, {
         inputPath: tempPath,
         signal,
@@ -1147,6 +1360,10 @@ function createSingleOperatorMediaNode({
       if (activeJob.leaseRevoked || ['LEASE_LOST', 'JOB_CANCELLED'].includes(error?.code)
         || (!stopRequested && activeController.signal.aborted)) return null;
       try {
+        if (!stopRequested && activeJob.stage === 'transcribing' && silence.confirmed(error)) {
+          lastErrorCode = '';
+          return await complete(job, { phase: 'asr', backend: 'local_whisper_cpp', ...silence.outcome(error.noSpeechEvidence) });
+        }
         return await complete(job, failBody(error, activeJob && activeJob.stage, { shutdown: stopRequested }));
       } catch (completionError) {
         lastErrorCode = redactError(completionError).code;
@@ -1154,6 +1371,7 @@ function createSingleOperatorMediaNode({
       }
     } finally {
       stopHeartbeat();
+      activeJob.retention?.release();
       activeController.abort();
       if (tempPath) await cleanup(tempPath);
       activeController = null;
@@ -1210,6 +1428,7 @@ function createSingleOperatorMediaNode({
           workerId: config.workerId,
           protocolVersion: WORKER_PROTOCOL_VERSION,
           capabilities: offered,
+          durationPolicyVersion: 1,
           runtimeCapabilities: offered,
           availableCapabilities: offered,
           capacitySlots: offered.includes('media_handoff') ? 3 : 1,
@@ -1281,6 +1500,7 @@ function createSingleOperatorMediaNode({
     async stop() {
       running = false;
       stopRequested = true;
+      retention.clear();
       if (pollTimer) clearTimer(pollTimer);
       pollTimer = null;
       stopCapacityHeartbeat();
@@ -1335,5 +1555,6 @@ module.exports = {
   requestJsonViaNode,
   redactError,
   createOperatorMediaNode,
+  negotiatedResultEncoding,
   classifyFailureReason,
 };

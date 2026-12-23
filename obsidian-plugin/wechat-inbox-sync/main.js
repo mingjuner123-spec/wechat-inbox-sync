@@ -290,6 +290,221 @@ var __commonJS = (cb, mod) => function __require() {
   }
 };
 
+// src/silence-proof.js
+var require_silence_proof = __commonJS({
+  "src/silence-proof.js"(exports2, module2) {
+    "use strict";
+    var fs2 = require("node:fs");
+    var path2 = require("node:path");
+    var { spawn } = require("node:child_process");
+    var evidence = /* @__PURE__ */ new Set([
+      "full-decode-and-vad-no-speech-segments",
+      "non-speech-markers",
+      "verified-silent-audio",
+      "verified-no-audio-track"
+    ]);
+    function confirmed(error) {
+      return (error == null ? void 0 : error.code) === "TRANSCRIPTION_NO_SPEECH" && evidence.has(error.noSpeechEvidence);
+    }
+    __name(confirmed, "confirmed");
+    function outcome(proof) {
+      if (!evidence.has(proof) && proof !== "all-x-videos-verified") throw new Error("Missing no-speech proof");
+      return { outcome: "no_speech", error: {
+        code: "TRANSCRIPTION_NO_SPEECH",
+        stage: proof,
+        message: "已核实无可转写语音",
+        retryable: false
+      } };
+    }
+    __name(outcome, "outcome");
+    function providerProof(result, id) {
+      if (!id || (result == null ? void 0 : result.status) !== "no_speech" || result.transcription || result.providerNoSpeechCode !== "20000003") return {};
+      return { error: { code: "TRANSCRIPTION_NO_SPEECH", stage: "doubao-20000003", retryable: false, message: "语音识别服务未检测到可转写语音" } };
+    }
+    __name(providerProof, "providerProof");
+    function confirmedCloud(job) {
+      var _a, _b;
+      if ((job == null ? void 0 : job.status) !== "no_speech" || job.retryable || job.transcription || ((_a = job.error) == null ? void 0 : _a.code) !== "TRANSCRIPTION_NO_SPEECH" || job.error.retryable !== false) return false;
+      if (job.sourceType === "x_url") return job.error.stage === "all-x-videos-verified" && !!((_b = job.content) == null ? void 0 : _b.markdown) && Number.isInteger(job.content.videoCount) && job.content.videoCount > 0 && job.content.videoCount <= 8 && job.content.noSpeechVideoCount === job.content.videoCount;
+      if (job.error.stage === "doubao-20000003") return !job.content && !!job.providerRequestId && job.phase === "asr" && job.backend === "doubao" && job.mediaReady === true && job.mediaFormat === "mp3" && Number.isSafeInteger(job.mediaSize) && job.mediaSize > 0;
+      return !job.content && evidence.has(job.error.stage);
+    }
+    __name(confirmedCloud, "confirmedCloud");
+    function silentError(proof) {
+      return Object.assign(new Error("未检测到可转写语音"), {
+        code: "TRANSCRIPTION_NO_SPEECH",
+        noSpeechEvidence: proof,
+        retryable: false
+      });
+    }
+    __name(silentError, "silentError");
+    function emptyError() {
+      return Object.assign(new Error("未获得可验证的转写结果"), { code: "TRANSCRIPTION_EMPTY_OUTPUT" });
+    }
+    __name(emptyError, "emptyError");
+    function inspect(file) {
+      const fd = fs2.openSync(file, "r");
+      try {
+        const stat = fs2.fstatSync(fd);
+        if (!stat.isFile() || stat.size < 32) return null;
+        const read = /* @__PURE__ */ __name((off, n) => {
+          const b = Buffer.alloc(n);
+          if (fs2.readSync(fd, b, 0, n, off) !== n) throw Error("short read");
+          return b;
+        }, "read");
+        let budget = 512;
+        const boxes = /* @__PURE__ */ __name((start, end) => {
+          const list = [];
+          for (let i = start; i < end; ) {
+            if (--budget < 0 || end - i < 8) throw Error("incomplete box");
+            const b = read(i, 8), type = b.toString("latin1", 4);
+            let size = b.readUInt32BE(0), header = 8;
+            if (size === 1) {
+              size = Number(read(i + 8, 8).readBigUInt64BE());
+              header = 16;
+            }
+            if (!Number.isSafeInteger(size) || size < header || size > end - i) throw Error("invalid box");
+            list.push({ type, data: i + header, end: i + size });
+            i += size;
+          }
+          return list;
+        }, "boxes");
+        const root = boxes(0, stat.size);
+        const only = /* @__PURE__ */ __name((items, type) => {
+          const matches = items.filter((x) => x.type === type);
+          if (matches.length !== 1) throw Error("ambiguous box");
+          return matches[0];
+        }, "only");
+        const inside = /* @__PURE__ */ __name((box) => boxes(box.data, box.end), "inside");
+        const bytes = /* @__PURE__ */ __name((box, n) => {
+          if (box.end - box.data < n) throw Error("short box");
+          return read(box.data, n);
+        }, "bytes");
+        const ftyp = only(root, "ftyp");
+        if (ftyp.end - ftyp.data > 4096 || /dash|cmf[asv]|msdh|msix/i.test(bytes(ftyp, ftyp.end - ftyp.data).toString("latin1")) || !root.some((b) => b.type === "mdat" && b.end > b.data) || root.some((b) => ["moof", "sidx", "styp"].includes(b.type))) return null;
+        const movie = inside(only(root, "moov"));
+        if (movie.some((b) => b.type === "mvex")) return null;
+        const tracks = {};
+        for (const track of movie.filter((b) => b.type === "trak")) {
+          const media = inside(only(inside(track), "mdia"));
+          const kind = bytes(only(media, "hdlr"), 12).toString("latin1", 8, 12);
+          if (!["vide", "soun"].includes(kind) || tracks[kind]) return null;
+          const mdhd = only(media, "mdhd"), long = bytes(mdhd, 1)[0] === 1;
+          const h = bytes(mdhd, long ? 32 : 20);
+          const rate = h.readUInt32BE(long ? 20 : 12);
+          const duration = long ? Number(h.readBigUInt64BE(24)) : h.readUInt32BE(16);
+          if (h[0] > 1 || !rate || !(duration > 0) || !Number.isSafeInteger(duration)) return null;
+          const table = inside(only(inside(only(media, "minf")), "stbl"));
+          const count = bytes(only(table, "stsz"), 12).readUInt32BE(8);
+          if (!count) return null;
+          tracks[kind] = { count, duration, seconds: duration / rate };
+        }
+        return tracks.vide ? { ...tracks, size: stat.size, mtime: stat.mtimeMs } : null;
+      } finally {
+        fs2.closeSync(fd);
+      }
+    }
+    __name(inspect, "inspect");
+    async function probe(file, ffmpeg, { signal, standalone = false, markers = false, matchesOriginal = null } = {}) {
+      if (!file || !ffmpeg || (signal == null ? void 0 : signal.aborted) || !path2.isAbsolute(file)) return "";
+      let info;
+      try {
+        info = inspect(file);
+      } catch (_) {
+        return "";
+      }
+      if (!info || !info.soun && !standalone) return "";
+      if (matchesOriginal) {
+        try {
+          if (!await matchesOriginal(file) || (signal == null ? void 0 : signal.aborted)) return "";
+        } catch (_) {
+          return "";
+        }
+      }
+      const args = [
+        "-hide_banner",
+        "-nostdin",
+        "-nostats",
+        "-v",
+        "error",
+        "-xerror",
+        "-err_detect",
+        "explode",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        "mov",
+        "-i",
+        file,
+        "-map",
+        "0:v:0",
+        "-fps_mode",
+        "passthrough"
+      ];
+      if (info.soun) args.push(
+        "-map",
+        "0:a:0",
+        "-af",
+        "astats=metadata=1:reset=0:measure_perchannel=none:measure_overall=Peak_level+Number_of_samples,ametadata=print:file=-"
+      );
+      args.push("-progress", "pipe:2", "-f", "null", "-");
+      return new Promise((resolve) => {
+        let child, tail = "", progress = "", stopped = false;
+        try {
+          child = spawn(ffmpeg, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+        } catch (_) {
+          resolve("");
+          return;
+        }
+        const cancel = /* @__PURE__ */ __name(() => {
+          stopped = true;
+          try {
+            child.kill();
+          } catch (_) {
+          }
+        }, "cancel");
+        const timer = setTimeout(cancel, 12e4);
+        signal == null ? void 0 : signal.addEventListener("abort", cancel, { once: true });
+        if (signal == null ? void 0 : signal.aborted) cancel();
+        child.stdout.on("data", (c) => {
+          tail = (tail + c.toString("ascii")).slice(-4096);
+        });
+        child.stderr.on("data", (c) => {
+          progress = (progress + c.toString("ascii")).slice(-4096);
+        });
+        child.once("error", () => {
+          stopped = true;
+        });
+        child.once("close", (code) => {
+          clearTimeout(timer);
+          signal == null ? void 0 : signal.removeEventListener("abort", cancel);
+          if (code !== 0 || stopped || (signal == null ? void 0 : signal.aborted) || !/progress=end\s*$/.test(progress)) return resolve("");
+          const last = /* @__PURE__ */ __name((text, re) => {
+            var _a;
+            return (_a = Array.from(text.matchAll(re)).at(-1)) == null ? void 0 : _a[1];
+          }, "last");
+          const frames = Number(last(progress, /^frame=(\d+)\s*$/gm));
+          if (frames !== info.vide.count) return resolve("");
+          try {
+            const stat = fs2.statSync(file);
+            if (stat.size !== info.size || stat.mtimeMs !== info.mtime) return resolve("");
+          } catch (_) {
+            return resolve("");
+          }
+          if (!info.soun) return resolve("verified-no-audio-track");
+          const peak = last(tail, /^lavfi\.astats\.Overall\.Peak_level=([^\s]+)$/gm);
+          const samples = Number(last(tail, /^lavfi\.astats\.Overall\.Number_of_samples=([\d.]+)$/gm));
+          if (!(samples > 0) || Math.abs(samples - info.soun.duration) > 2048 || Math.abs(info.soun.seconds - info.vide.seconds) > 0.25) return resolve("");
+          if (peak === "-inf") return resolve("verified-silent-audio");
+          return resolve(markers && Number.isFinite(Number(peak)) ? "non-speech-markers" : "");
+        });
+      });
+    }
+    __name(probe, "probe");
+    module2.exports = { providerProof, probe, confirmed, confirmedCloud, outcome, silentError, emptyError, evidence };
+  }
+});
+
 // src/image-ocr.js
 var require_image_ocr = __commonJS({
   "src/image-ocr.js"(exports2, module2) {
@@ -1349,7 +1564,8 @@ var require_transcription_quality_utils = __commonJS({
       "cloud-confirmed-no-speech",
       "non-speech-markers",
       "full-decode-and-vad-no-speech-segments",
-      "empty-transcript-after-success"
+      "verified-silent-audio",
+      "verified-no-audio-track"
     ]);
     function createNoSpeechTranscriptionError2(text) {
       if (!hasOnlySoundAnnotations(text)) return null;
@@ -1360,10 +1576,7 @@ var require_transcription_quality_utils = __commonJS({
     }
     __name(createNoSpeechTranscriptionError2, "createNoSpeechTranscriptionError");
     function createEmptyNoSpeechTranscriptionError2() {
-      return Object.assign(new Error(NO_SPEECH_MESSAGE), {
-        code: "TRANSCRIPTION_NO_SPEECH",
-        noSpeechEvidence: "empty-transcript-after-success"
-      });
+      return require_silence_proof().emptyError();
     }
     __name(createEmptyNoSpeechTranscriptionError2, "createEmptyNoSpeechTranscriptionError");
     function isRecognizedNoSpeechMetadata2(metadata = {}) {
@@ -2053,12 +2266,18 @@ var require_cloud_transcription_response_utils = __commonJS({
 var require_operator_doubao_task = __commonJS({
   "src/operator-doubao-task.js"(exports2, module2) {
     "use strict";
-    var { getHeader, parseDoubaoAsrTaskState: parseDoubaoAsrTaskState2 } = require_cloud_transcription_response_utils();
+    var silence2 = require_silence_proof();
+    var { getHeader, parseDoubaoAsrTaskState: parseDoubaoAsrTaskState2, parseDoubaoAsrResult: parseDoubaoAsrResult2 } = require_cloud_transcription_response_utils();
     function parseOperatorDoubaoState2(response) {
       const code = getHeader(response.headers || {}, "X-Api-Status-Code");
-      if (code === "20000003") return { status: "no_speech", transcription: "" };
       if (response.status === 401 || response.status === 403 || code === "45000030") {
         throw Object.assign(new Error("Operator provider access is unavailable"), { code: "OPERATOR_DOUBAO_ACCESS_DENIED", providerDefinitive: true, retryable: true });
+      }
+      if (code === "20000003" && response.status === 200) {
+        if (parseDoubaoAsrResult2(response.text) || parseDoubaoAsrResult2(response.json)) {
+          throw Object.assign(Error("Conflicting provider response"), { code: "OPERATOR_ASR_CONFLICT" });
+        }
+        return { status: "no_speech", transcription: "", providerNoSpeechCode: code };
       }
       return parseDoubaoAsrTaskState2(response);
     }
@@ -2178,6 +2397,7 @@ var require_operator_doubao_task = __commonJS({
             phase: "asr",
             backend: "doubao",
             outcome: state.status === "no_speech" ? "no_speech" : "succeeded",
+            ...state.status === "no_speech" ? silence2.providerProof(state, task.requestId) : {},
             transcription: state.transcription,
             reconcile: true
           });
@@ -3100,6 +3320,14 @@ var require_x_article = __commonJS({
       }
     }
     __name(photoUrl, "photoUrl");
+    function cardImageUrl(value) {
+      if (typeof value !== "string" || value.length > 256 || /\s/.test(value)) return "";
+      const [base, query, ...rest] = value.split("?");
+      if (rest.length || !/^https:\/\/pbs\.twimg\.com\/card_img\/[1-9]\d{0,19}\/[A-Za-z0-9_-]{1,128}$/.test(base)) return "";
+      if (query !== void 0 && !/^format=jpg(?:&name=(?:small|medium|large|orig|[1-9]\d{0,3}x[1-9]\d{0,3}))?$/.test(query)) return "";
+      return value;
+    }
+    __name(cardImageUrl, "cardImageUrl");
     function videoUrl(value) {
       try {
         const u = new URL(value);
@@ -3312,6 +3540,19 @@ var require_x_article = __commonJS({
       return plain(value).replace(/https?:\/\/\S+/gi, "").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
     }
     __name(comparableText, "comparableText");
+    function skippedPhotos(items) {
+      return items.filter((item) => !item || !item.video_info && !["video", "animated_gif"].includes(item.type) && !collectImages(item).length).length;
+    }
+    __name(skippedPhotos, "skippedPhotos");
+    function readQuote(normalize) {
+      try {
+        return normalize();
+      } catch (error) {
+        if (error.skippedQuotePhotos) return { skipped: error.skippedQuotePhotos };
+        throw error;
+      }
+    }
+    __name(readQuote, "readQuote");
     function normalizeTweet(payload, expectedId, allowQuote = true) {
       if (!payload || payload.__typename !== "Tweet" || String(payload.id_str || "") !== expectedId) throw fail("X_IDENTITY_UNCONFIRMED", "X 未返回目标推文，可能需要登录、已删除或暂时不可访问。");
       const notePayload = payload.note_tweet && payload.note_tweet.note_tweet_results ? payload.note_tweet.note_tweet_results.result : payload.note_tweet;
@@ -3341,7 +3582,6 @@ var require_x_article = __commonJS({
       const videoItems = [...media, ...Array.isArray(article.media_entities) ? article.media_entities : []].filter((p) => p && (["video", "animated_gif"].includes(p.type) || p.video_info));
       const videos = syndicationVideos(videoItems);
       if (card && Array.isArray(card.media_entities)) collectImages(card.media_entities, images);
-      if (!text && !images.length && !videos.length && !cardIndicatesVideo(payload)) throw fail("X_CONTENT_EMPTY", "X 未返回可保存的图文或视频内容。");
       const requiredPhotoItems = [
         ...photos,
         ...media.filter((p) => p && p.type === "photo"),
@@ -3349,10 +3589,18 @@ var require_x_article = __commonJS({
         ...Array.isArray(article.media_entities) ? article.media_entities : [],
         ...card && Array.isArray(card.media_entities) ? card.media_entities : []
       ];
-      const hasInvalidPhoto = requiredPhotoItems.some((item) => !collectImages(item).length);
-      if (hasInvalidPhoto) throw fail("X_IMAGE_INCOMPLETE", "X 返回了无法读取的图片地址，请稍后重试。");
+      const skipped = skippedPhotos(requiredPhotoItems);
+      if (!text && !images.length && !videos.length && !cardIndicatesVideo(payload)) {
+        if (!skipped) throw fail("X_CONTENT_EMPTY", "X 未返回可保存的图文或视频内容。");
+        throw Object.assign(
+          fail("X_IMAGE_INCOMPLETE", "X 返回了无法读取的图片地址，请稍后重试。"),
+          { skippedQuotePhotos: videoItems.length ? 0 : skipped }
+        );
+      }
       let quote = null;
-      if (allowQuote && payload.quoted_tweet && /^\d+$/.test(String(payload.quoted_tweet.id_str || ""))) quote = normalizeTweet(payload.quoted_tweet, String(payload.quoted_tweet.id_str), false);
+      if (allowQuote && payload.quoted_tweet && /^\d+$/.test(String(payload.quoted_tweet.id_str || ""))) {
+        quote = readQuote(() => normalizeTweet(payload.quoted_tweet, String(payload.quoted_tweet.id_str), false));
+      }
       return {
         id: expectedId,
         url: `https://x.com/i/web/status/${expectedId}`,
@@ -3361,6 +3609,7 @@ var require_x_article = __commonJS({
         images,
         bodyBlocks,
         coverImage: collectImages(article.cover_media)[0] || "",
+        imageWarnings: skipped + ((quote == null ? void 0 : quote.skipped) || (quote == null ? void 0 : quote.imageWarnings) || 0),
         language: plain(payload.lang),
         videoPoster: videoItems.map((item) => videoPosterUrl(item.media_url_https || item.thumbnail_url || item.url)).find(Boolean) || "",
         author: plain(payload.user && (payload.user.name || payload.user.screen_name)) || plain(payload.author && (payload.author.name || payload.author.screen_name)),
@@ -3368,11 +3617,12 @@ var require_x_article = __commonJS({
         expectedVideoCount: Math.max(videos.length + videoItems.filter((item) => !syndicationVideos([item]).length).length, cardIndicatesVideo(payload) ? 1 : 0) + ((quote == null ? void 0 : quote.expectedVideoCount) || 0) - (videos.length + ((quote == null ? void 0 : quote.videos) || []).length - uniqueVideos([...videos, ...(quote == null ? void 0 : quote.videos) || []]).length),
         hasVideo: videoItems.length > 0 || cardIndicatesVideo(payload) || (quote == null ? void 0 : quote.hasVideo) === true,
         videos: uniqueVideos([...videos, ...(quote == null ? void 0 : quote.videos) || []]),
-        quote
+        quote: (quote == null ? void 0 : quote.skipped) ? null : quote
       };
     }
     __name(normalizeTweet, "normalizeTweet");
     function normalizeFxTweet(payload, expectedId, allowQuote = true) {
+      var _a;
       if (payload && typeof payload === "object" && Number(payload.code) === 429) {
         throw fail("X_FXEMBED_RATE_LIMITED", "备用 X 内容源暂时限制访问频率。");
       }
@@ -3404,6 +3654,7 @@ var require_x_article = __commonJS({
       const threadBlocks = [];
       const threadTexts = [];
       const threadImages = [];
+      let threadWarnings = 0;
       const seenThreadText = new Set([comparableText(focalText)].filter(Boolean));
       for (const item of (Array.isArray(payload.thread) ? payload.thread : []).slice(0, 100)) {
         if (!item || typeof item !== "object" || item.id && String(item.id) === expectedId) continue;
@@ -3423,6 +3674,7 @@ var require_x_article = __commonJS({
         }
         const itemMedia = item.media && typeof item.media === "object" ? item.media : {};
         const itemPhotos = Array.isArray(itemMedia.photos) ? itemMedia.photos : [];
+        threadWarnings += skippedPhotos(itemPhotos);
         const itemPhotoUrls = collectImages(itemPhotos);
         for (const imageUrl of itemPhotoUrls) {
           if (!threadImages.includes(imageUrl)) threadImages.push(imageUrl);
@@ -3443,10 +3695,8 @@ var require_x_article = __commonJS({
       const article = status.article && typeof status.article === "object" ? status.article : {};
       const images = collectImages([photos, media.all, media.videos, article.cover_media, article.media_entities, article.content]);
       for (const imageUrl of threadImages) if (!images.includes(imageUrl)) images.push(imageUrl);
-      if (photos.some((item) => {
-        const candidate = item && (item.url || item.media_url_https || item.media_info && item.media_info.original_img_url);
-        return !candidate || !photoUrl(candidate);
-      })) throw fail("X_FXEMBED_IMAGE_INVALID", "备用 X 内容源返回了无效图片地址。");
+      const card = allowQuote && photos.find((item) => (item == null ? void 0 : item.type) === "photo" && cardImageUrl(item.url));
+      const skipped = threadWarnings + skippedPhotos(card ? photos.filter((item) => item !== card) : photos);
       const author = status.author && typeof status.author === "object" ? status.author : payload.author && typeof payload.author === "object" ? payload.author : {};
       const createdAt = plain(status.created_at) || (Number.isFinite(status.created_timestamp) ? new Date(status.created_timestamp * 1e3).toISOString() : "");
       const videos = [];
@@ -3455,24 +3705,32 @@ var require_x_article = __commonJS({
         const candidate = syndicationVideos([item])[0] || url;
         if (candidate && !videos.includes(candidate)) videos.push(candidate);
       }
-      if (!text && !images.length && !videos.length) throw fail("X_FXEMBED_CONTENT_EMPTY", "备用 X 内容源没有返回可保存的正文、图片或视频。");
+      if (!text && !images.length && !videos.length) {
+        if (!skipped) throw fail("X_FXEMBED_CONTENT_EMPTY", "备用 X 内容源没有返回可保存的正文、图片或视频。");
+        throw Object.assign(
+          fail("X_FXEMBED_IMAGE_INVALID", "备用 X 内容源返回了无效图片地址。"),
+          { skippedQuotePhotos: ((_a = media.videos) == null ? void 0 : _a.length) ? 0 : skipped }
+        );
+      }
       const baseBlockText = bodyBlocks.filter((block) => block.type !== "image").map((block) => block.text || "").join("\n\n");
       const completeBodyBlocks = bodyBlocks.length && comparableText(baseBlockText).includes(comparableText(focalText)) ? [...bodyBlocks, ...threadBlocks] : [...focalText ? [{ type: "paragraph", text: focalText }] : [], ...bodyBlocks.filter((block) => block.type === "image"), ...threadBlocks];
       const quoteRaw = allowQuote && (status.quote || status.quoted_tweet);
       const quoteId = quoteRaw && String(quoteRaw.id || quoteRaw.id_str || "");
       if (quoteRaw && !/^\d+$/.test(quoteId)) throw fail("X_IDENTITY_UNCONFIRMED", "引用推文身份未确认");
-      const quote = quoteRaw ? normalizeFxTweet({ code: 200, status: quoteRaw }, quoteId, false) : null;
+      const quote = quoteRaw ? readQuote(() => normalizeFxTweet({ code: 200, status: quoteRaw }, quoteId, false)) : null;
       return {
         id: expectedId,
         url: `https://x.com/i/web/status/${expectedId}`,
         title,
         text,
         images,
-        quote,
+        quote: (quote == null ? void 0 : quote.skipped) ? null : quote,
         bodyBlocks: completeBodyBlocks,
         coverImage: collectImages(article.cover_media)[0] || "",
+        ...card ? { cardImage: card.url } : {},
+        imageWarnings: skipped + ((quote == null ? void 0 : quote.skipped) || (quote == null ? void 0 : quote.imageWarnings) || 0),
         language: plain(status.lang),
-        videoPoster: (media.videos || []).map((item) => videoPosterUrl(item.thumbnail_url)).find(Boolean) || "",
+        videoPoster: (media.videos || []).map((item) => videoPosterUrl(item == null ? void 0 : item.thumbnail_url)).find(Boolean) || "",
         author: plain(author.name || author.screen_name || author.username),
         createdAt,
         expectedVideoCount: videos.length + (Array.isArray(media.videos) ? media.videos.filter((item) => !videoUrl(item && (item.url || item.video_url)) && !syndicationVideos([item]).length).length : 0) + ((quote == null ? void 0 : quote.expectedVideoCount) || 0) - (videos.length + ((quote == null ? void 0 : quote.videos) || []).length - uniqueVideos([...videos, ...(quote == null ? void 0 : quote.videos) || []]).length),
@@ -3523,7 +3781,7 @@ var require_x_article = __commonJS({
           }
           syndicationPost = normalizeTweet(payload, id);
           articleBodyMissing = Boolean(payload.article && articleTitle(payload.article) && !articleHasBody(payload.article));
-          requiresFallback = articleNeedsFallback(payload) || (syndicationPost.hasVideo || cardIndicatesVideo(payload)) && !syndicationPost.videos.length;
+          requiresFallback = articleNeedsFallback(payload) || syndicationPost.hasVideo && syndicationPost.videos.length < syndicationPost.expectedVideoCount;
           if (!requiresFallback) return syndicationPost;
         } catch (error) {
           if (isAbortError2(error, signal)) throw abortError();
@@ -3569,6 +3827,7 @@ var require_x_article = __commonJS({
           ...post,
           title: syndicationPost.title || post.title,
           text: richerText,
+          imageWarnings: syndicationPost.imageWarnings + post.imageWarnings,
           images,
           videos,
           expectedVideoCount,
@@ -3622,8 +3881,8 @@ var require_x_article = __commonJS({
     }
     __name(sentences, "sentences");
     function errorCode(error) {
-      if (Number(error.status) === 401 || Number(error.status) === 403) return "X_AI_AUTH_FAILED";
-      if (Number(error.status) === 429 || error.code === "X_TRANSLATION_RATE_LIMITED") return "X_AI_RATE_LIMITED";
+      if ([401, 403].includes(Number(error.status || error.statusCode))) return "X_AI_AUTH_FAILED";
+      if (Number(error.status || error.statusCode) === 429 || error.code === "X_TRANSLATION_RATE_LIMITED") return "X_AI_RATE_LIMITED";
       return /^X_[A-Z_]+$/.test(String(error.code || "")) ? error.code : "X_AI_REQUEST_FAILED";
     }
     __name(errorCode, "errorCode");
@@ -3660,57 +3919,7 @@ var require_x_article = __commonJS({
       return plain(text).replace(/^---\s*\n[\s\S]*?\n---\s*(?:\n|$)/, "").replace(/```[^\n]*\n[\s\S]*?```/g, "").replace(/!\[[^\]]*\]\([^)]*\)/g, "").replace(/!?\[\[[^\]]*\]\]/g, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/https?:\/\/[^\s<>]+/g, "").replace(/<[^>]+>/g, "").replace(/^\s*(?:#{1,6}\s+|>\s*)/gm, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').trim();
     }
     __name(recordText, "recordText");
-    async function processCloudTranslation(post, translate, signal) {
-      const result = { titleTranslation: "", pairs: [], summary: "", warnings: [] };
-      if (!postId(post && post.url)) return result;
-      abort(signal);
-      const text = plain(post.aiText || [post.text, post.quote && post.quote.text, post.videoTranscript].filter(Boolean).join("\n\n"));
-      const title = plain(post.title);
-      if (text.length + title.length > 12e4) {
-        result.warnings.push("X_AI_INPUT_TOO_LARGE");
-        return result;
-      }
-      const items = [
-        ...title && needsTranslation(title) ? [{ id: -1, original: title }] : [],
-        ...sentences(text).map((original, id) => ({ id, original })).filter((item) => needsTranslation(item.original))
-      ];
-      if (!items.length) return result;
-      try {
-        if (items.some((item) => item.original.length > 5e3)) throw fail("X_AI_INPUT_TOO_LARGE", "单句过长。");
-        const translated = [];
-        let batch = [], size = 0;
-        const flush = /* @__PURE__ */ __name(async () => {
-          if (!batch.length) return;
-          abort(signal);
-          const response = await translate({ url: post.url, items: batch }, signal);
-          abort(signal);
-          const rows = response && response.translations;
-          if (!Array.isArray(rows) || rows.length !== batch.length || rows.some((row, index) => !row || row.id !== batch[index].id || typeof row.text !== "string" || !row.text.trim() || row.text.length > 16e3)) {
-            throw fail("X_AI_ALIGNMENT_FAILED", "译句未能逐句对应原文。");
-          }
-          translated.push(...rows.map((row, index) => ({ id: batch[index].id, original: batch[index].original, translation: row.text.trim() })));
-          batch = [];
-          size = 0;
-        }, "flush");
-        for (const item of items) {
-          if (batch.length >= 20 || size + item.original.length > 5e3) await flush();
-          batch.push(item);
-          size += item.original.length;
-        }
-        await flush();
-        result.titleTranslation = (translated.find((row) => row.id === -1) || {}).translation || "";
-        result.pairs = translated.filter((row) => row.id !== -1 && row.translation !== row.original);
-      } catch (error) {
-        if (isAbortError2(error, signal)) throw abortError();
-        result.warnings.push(errorCode(error));
-      }
-      return result;
-    }
-    __name(processCloudTranslation, "processCloudTranslation");
-    function renderPost(post, ai = {}) {
-      const title = plain(post.title || "X");
-      const displayedTitle = ai.titleTranslation && ai.titleTranslation !== title ? `${markdownText(ai.titleTranslation)}（${markdownText(title)}）` : markdownText(title);
-      const sections = [`# **${displayedTitle}**`];
+    function timedTranscript(post) {
       const timedSegments = Array.isArray(post.videoTranscriptSegments) ? post.videoTranscriptSegments : [];
       const coverageSegments = timedSegments.map((segment, index) => ({
         ...segment,
@@ -3718,6 +3927,95 @@ var require_x_article = __commonJS({
         endMs: (index + 1) * 1e3
       }));
       const hasTimedTranscript = Boolean(post.videoTranscript && timedSegments.length && transcriptSegmentsCoverText2(coverageSegments, post.videoTranscript));
+      return { timedSegments, hasTimedTranscript };
+    }
+    __name(timedTranscript, "timedTranscript");
+    async function processCloudTranslation(post, translate, signal, onBatchComplete) {
+      var _a, _b;
+      const result = { titleTranslation: "", pairs: [], summary: "", warnings: [] };
+      if (!postId(post && post.url)) return result;
+      abort(signal);
+      const { timedSegments: timed, hasTimedTranscript: showTimed } = timedTranscript(post);
+      const includeBody = !showTimed || post.transcriptionError;
+      const body = ((_a = post.bodyBlocks) == null ? void 0 : _a.length) ? post.bodyBlocks.filter((block) => !["code", "image", "divider"].includes(block.type)).map((block) => block.text) : [post.text];
+      const parts = (post.aiText ? [post.aiText] : [
+        ...includeBody ? [...body, (_b = post.quote) == null ? void 0 : _b.text] : [],
+        ...showTimed ? timed.map((seg) => seg.text) : [post.videoTranscript]
+      ]).map(plain).filter(Boolean);
+      const title = plain(post.title);
+      if (parts.join("\n\n").length + title.length > 12e4) {
+        result.warnings.push("X_AI_INPUT_TOO_LARGE");
+        return result;
+      }
+      const items = [
+        ...title && needsTranslation(title) ? [{ id: -1, original: title }] : [],
+        ...Array.from(new Set(parts.flatMap(sentences))).filter(needsTranslation).map((original, id) => ({ id, original }))
+      ];
+      if (!items.length) return result;
+      const batches = [];
+      let size = 0;
+      const warn = /* @__PURE__ */ __name((code) => {
+        if (!result.warnings.includes(code)) result.warnings.push(code);
+      }, "warn");
+      for (const item of items) {
+        if (item.original.length > 5e3) {
+          warn("X_AI_INPUT_TOO_LARGE");
+          continue;
+        }
+        if (!batches.length || batches.at(-1).length >= 20 || size + item.original.length > 5e3) {
+          batches.push([]);
+          size = 0;
+        }
+        batches.at(-1).push(item);
+        size += item.original.length;
+      }
+      let retries = 2, consecutiveFailures = 0;
+      batchesLoop: for (const batch of batches) {
+        for (let attempt = 0; ; attempt += 1) {
+          abort(signal);
+          try {
+            const response = await translate({ url: post.url, items: batch }, signal);
+            abort(signal);
+            const rows = response && response.translations;
+            if (!Array.isArray(rows) || rows.length !== batch.length || rows.some((row, i) => !row || row.id !== batch[i].id || typeof row.text !== "string" || !row.text.trim() || row.text.length > 16e3)) {
+              throw fail("X_AI_ALIGNMENT_FAILED", "译句未能逐句对应原文。");
+            }
+            for (const [i, item] of batch.entries()) {
+              const translation = rows[i].text.trim();
+              if (item.id === -1) result.titleTranslation = translation;
+              else if (translation !== item.original) result.pairs.push({ ...item, translation });
+            }
+            consecutiveFailures = 0;
+            if (onBatchComplete) onBatchComplete();
+            break;
+          } catch (error) {
+            if (isAbortError2(error, signal) || (error == null ? void 0 : error.code) === "ABORT_ERR") throw abortError();
+            const code = errorCode(error || {});
+            const status = Number((error == null ? void 0 : error.status) || (error == null ? void 0 : error.statusCode));
+            const transient = [408, 500, 502, 503, 504].includes(status) || !status && /^(?:网络连接失败：|request timed out|socket hang up)/i.test(String((error == null ? void 0 : error.message) || "")) || /^(?:X_AI_ALIGNMENT_FAILED|X_TRANSLATION_(?:TIMEOUT|INVALID_RESPONSE|UNAVAILABLE)|ECONNRESET|ETIMEDOUT|EAI_AGAIN|REQUEST_TIMEOUT)$/.test((error == null ? void 0 : error.code) || "");
+            if ([401, 403, 429].includes(status) || ["X_AI_AUTH_FAILED", "X_AI_RATE_LIMITED"].includes(code)) {
+              warn(code);
+              break batchesLoop;
+            }
+            if (transient && !attempt && retries > 0) {
+              retries -= 1;
+              continue;
+            }
+            warn(code);
+            if (++consecutiveFailures >= 2 || !transient) break batchesLoop;
+            break;
+          }
+        }
+      }
+      return result;
+    }
+    __name(processCloudTranslation, "processCloudTranslation");
+    function renderPost(post, ai = {}) {
+      var _a;
+      const title = plain(post.title || "X");
+      const displayedTitle = ai.titleTranslation && ai.titleTranslation !== title ? `${markdownText(ai.titleTranslation)}（${markdownText(title)}）` : markdownText(title);
+      const sections = [`# **${displayedTitle}**`];
+      const { timedSegments, hasTimedTranscript } = timedTranscript(post);
       const transcriptOnly = hasTimedTranscript && !post.transcriptionError;
       const bodyBlocks = Array.isArray(post.bodyBlocks) ? post.bodyBlocks : [];
       const bodyImageUrls = new Set(bodyBlocks.filter((block) => block.type === "image").map((block) => photoIdentity(block.url)));
@@ -3767,7 +4065,8 @@ ${fence}`;
         if (transcriptOnly) sections.push(...quoteImages);
         else sections.push("### 引用推文", markdownText(post.quote.author), renderSentencePairs(post.quote.text, ai.pairs), ...quoteImages, `来源：${post.quote.url}`);
       }
-      if (ai.warnings && ai.warnings.length) sections.push("> 翻译暂未完成，原文与图片已保留。");
+      if (post.imageWarnings) sections.push("> 部分 X 配图地址不可用，已跳过。");
+      if (ai.warnings && ai.warnings.length) sections.push(((_a = ai.pairs) == null ? void 0 : _a.length) ? "> 翻译暂未完成，已保留译文和其余原文。" : "> 翻译暂未完成，原文已保留。");
       return sections.filter(Boolean).join("\n\n");
     }
     __name(renderPost, "renderPost");
@@ -3781,7 +4080,33 @@ ${fence}`;
       }).join("\n\n");
     }
     __name(renderSentencePairs, "renderSentencePairs");
-    module2.exports = { DEFAULTS, isXUrl, postId, photoUrl, videoUrl, normalizeTweet, normalizeFxTweet, fetchPost, sentences, needsTranslation, recordText, processCloudTranslation, renderPost, errorCode, boundedRequest, collectArticleBodyBlocks };
+    async function translateDelivery(markdown, url, translate, signal, onBatchComplete) {
+      abort(signal);
+      const lines = markdown.split("\n"), originals = /* @__PURE__ */ new Map();
+      let fence = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i], marker = line.match(/^\s*(\x60{3,})/);
+        if (marker) {
+          if (!fence) fence = marker[1].length;
+          else if (marker[1].length >= fence) fence = 0;
+          continue;
+        }
+        if (fence || !line.trim() || /^(?:#|>|!\[|\[|---|来源：|<|\*\*\[)/.test(line) || /^https?:\/\/\S+$/.test(line) || !lines[i + 1] && /^> /.test(lines[i + 2] || "")) continue;
+        const original = line.replace(/\\([\\\x60*_{}\[\]()#!|])/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+        if (needsTranslation(original)) originals.set(i, original);
+      }
+      if (!originals.size) return { markdown, incomplete: false };
+      const ai = await processCloudTranslation({ url, text: [...originals.values()].join("\n") }, translate, signal, onBatchComplete);
+      const pairs = new Map(ai.pairs.map((pair) => [pair.original, pair.translation]));
+      for (const [i, original] of originals) {
+        const parts = sentences(original);
+        if (parts.some((part) => pairs.has(part))) lines[i] = renderSentencePairs(original, ai.pairs);
+      }
+      if (ai.warnings.length && !markdown.includes("翻译暂未完成")) lines.push("", "> 翻译暂未完成，原文已保留。");
+      return { markdown: lines.join("\n"), incomplete: !!ai.warnings.length };
+    }
+    __name(translateDelivery, "translateDelivery");
+    module2.exports = { translateDelivery, DEFAULTS, isXUrl, postId, photoUrl, cardImageUrl, videoUrl, normalizeTweet, normalizeFxTweet, fetchPost, sentences, needsTranslation, recordText, processCloudTranslation, renderPost, errorCode, boundedRequest, collectArticleBodyBlocks };
   }
 });
 
@@ -4017,6 +4342,8 @@ var require_failure_reason_utils = __commonJS({
       CHANNELS_IMAGE_TEXT_UNSUPPORTED: ["暂不支持视频号图文内容。", "请改用视频、文字或其他方式收集；不要反复重试。"],
       CHANNELS_CONTENT_UNAVAILABLE: ["平台返回：此内容暂时无法播放（可能已删除、失效或当前不可见）。", "请确认原链接仍可打开；仍失败时保留任务编号排查。"],
       CHANNELS_SERVICE_UNAVAILABLE: ["视频号内容解析服务暂不可用，未能取得内容。", "请稍后重试；仍失败时保留任务编号，无需重装本地组件。"],
+      CLOUD_MEDIA_TOO_LONG: ["音视频超过 30 分钟，云端兜底未转写。", "可在本地转写，或分段后重新提交。"],
+      CLOUD_MEDIA_DURATION_UNKNOWN: ["未能确认音视频时长，云端兜底未转写。", "请检查源文件，或改用本地转写。"],
       CLOUD_FALLBACK_FAILED: ["本次云端兜底处理失败，尚未交付结果。", "请保留任务编号查看后续处理；无需因此重装自己电脑的转写组件。"],
       CLOUD_MEDIA_UPLOAD_TIMEOUT: ["发送媒体到云端的请求超时。", "请保留任务编号排查上传连接；这不是本地转写组件安装失败，无需因此重装组件。"],
       CLOUD_FALLBACK_EXPIRED: ["这条云端任务超过 24 小时未完成，已停止等待。", "请重新提交这条内容；不会重复扣费。"],
@@ -4110,6 +4437,9 @@ var require_failure_reason_utils = __commonJS({
     function failureMessage2(error) {
       var _a;
       const fallback = (_a = error == null ? void 0 : error.diagnostic) == null ? void 0 : _a.cloudFallback;
+      if ((error == null ? void 0 : error.code) === "CLOUD_FALLBACK_FAILED" && (fallback == null ? void 0 : fallback.status) === "failed" && fallback.code === "X_FXEMBED_IMAGE_INVALID") {
+        return "X 备用来源的配图地址未通过校验，这条帖子未能通过云端交付。请单独重试该帖。";
+      }
       if ((error == null ? void 0 : error.code) === "CLOUD_FALLBACK_FAILED" && (fallback == null ? void 0 : fallback.status) === "failed" && fallback.code === "LOCAL_ASR_TIMEOUT") {
         return "云端节点识别语音超时，未能完成转写。请保留任务编号反馈，无需重装本地转写组件。";
       }
@@ -8041,12 +8371,14 @@ var require_bilibili_diagnostic_utils = __commonJS({
 var require_fallback_delivery_marker = __commonJS({
   "src/fallback-delivery-marker.js"(exports2, module2) {
     "use strict";
+    var silence2 = require_silence_proof();
     var crypto2 = require("node:crypto");
     function fallbackDeliveryId2(record) {
+      var _a;
       const metadata = record && record.metadata || {};
       const recordId = String(record && (record._id || record.id || record.recordId) || "").trim();
       const jobId = String(metadata.cloudFallbackJobId || "").trim();
-      const deliveredNoSpeech = metadata.cloudFallbackStatus === "no_speech" && metadata.platform === "X" && metadata.cloudFallbackResultKind === "no_speech" && metadata.noSpeechEvidence === "cloud-confirmed-no-speech" && metadata.conversionStatus === "no_speech" && metadata.transcriptionStatus === "no_speech" && !!String(metadata.markdown || "").trim() && !String(metadata.transcription || "").trim();
+      const deliveredNoSpeech = metadata.cloudFallbackStatus === "no_speech" && metadata.cloudFallbackResultKind === "no_speech" && metadata.noSpeechEvidence === "cloud-confirmed-no-speech" && metadata.conversionStatus === "no_speech" && metadata.transcriptionStatus === "no_speech" && !String(metadata.transcription || "").trim() && !metadata.transcriptionError && !metadata.conversionError && /^[a-f0-9]{64}$/.test(metadata.cloudFallbackDeliveryKey || "") && ((_a = metadata.cloudFallbackError) == null ? void 0 : _a.code) === "TRANSCRIPTION_NO_SPEECH" && metadata.cloudFallbackError.retryable === false && !metadata.cloudFallbackRetryable && (metadata.platform === "X" ? metadata.cloudFallbackError.stage === "all-x-videos-verified" && !!String(metadata.markdown || "").trim() : silence2.evidence.has(metadata.cloudFallbackError.stage) || metadata.cloudFallbackError.stage === "doubao-20000003");
       if (!recordId || !jobId || !(metadata.cloudFallbackStatus === "succeeded" || deliveredNoSpeech)) return "";
       return crypto2.createHash("sha256").update(JSON.stringify([
         recordId,
@@ -17293,6 +17625,7 @@ var require_cloud_fallback_job_utils = __commonJS({
     }
     __name(normalizeCloudFallbackRecordSnapshot2, "normalizeCloudFallbackRecordSnapshot");
     function normalizeCloudFallbackJob2(value) {
+      var _a, _b;
       if (!value || typeof value !== "object" || Array.isArray(value)) return null;
       const jobId = String(value.jobId || value.id || "").trim();
       if (!jobId || jobId.length > 180) return null;
@@ -17302,7 +17635,10 @@ var require_cloud_fallback_job_utils = __commonJS({
       const recordId = String(value.recordId || value.syncRecordId || "").trim().slice(0, 180);
       const sourceUrl = String(value.sourceUrl || value.url || "").trim().slice(0, 4096);
       const fileID = String(value.fileID || value.audioFileID || value.fileId || "").trim().slice(0, 512);
-      const transcription = String(value.transcription || "").trim().slice(0, 2e5);
+      const transcription = String(value.transcription || "").trim();
+      if (transcription.length > 2 * 1024 * 1024 || String(((_a = value.content) == null ? void 0 : _a.markdown) || "").length > 1024 * 1024) {
+        return normalizeCloudFallbackJob2({ ...value, transcription: "", content: null });
+      }
       const content = normalizeCloudFallbackContent(value.content);
       const recordSnapshot = normalizeCloudFallbackRecordSnapshot2(value.recordSnapshot);
       return {
@@ -17328,6 +17664,7 @@ var require_cloud_fallback_job_utils = __commonJS({
         providerRequestId: String(value.providerRequestId || "").trim().slice(0, 180),
         ...transcription ? { transcription } : {},
         ...content ? { content } : {},
+        ...status === "no_speech" && ((_b = value.error) == null ? void 0 : _b.stage) === "doubao-20000003" && value.backend === "doubao" && value.phase === "asr" && value.mediaReady === true && value.mediaFormat === "mp3" && Number.isSafeInteger(value.mediaSize) && value.mediaSize > 0 ? { backend: "doubao", phase: "asr", mediaReady: true, mediaSize: value.mediaSize, mediaFormat: "mp3" } : {},
         error: normalizeCloudFallbackError(value.error),
         clientRequestId: String(value.clientRequestId || value.idempotencyKey || "").trim().slice(0, 240),
         createdAt: String(value.createdAt || "").trim(),
@@ -17418,7 +17755,7 @@ var require_cloud_fallback_job_utils = __commonJS({
       const anchor = candidates.find((job) => job.jobId === anchorId) || candidates.slice().sort((a, b) => timestamp(b) - timestamp(a))[0];
       if (!anchor) return null;
       const equivalent = candidates.filter((job) => job.jobId === anchor.jobId || sameCloudFallbackDelivery2(job, anchor));
-      return equivalent.find((job) => job.status === "succeeded" && (job.transcription || job.content)) || equivalent.find(isCloudFallbackJobPending2) || anchor;
+      return equivalent.find((job) => job.status === "succeeded" && String(job.transcription || "").trim()) || equivalent.find((job) => job.status === "succeeded" && job.content) || anchor.status === "no_speech" && equivalent.find((job) => job.status === "succeeded") || equivalent.find(isCloudFallbackJobPending2) || anchor;
     }
     __name(selectCloudFallbackDelivery2, "selectCloudFallbackDelivery");
     function normalizeCloudFallbackAck2(value) {
@@ -17450,7 +17787,7 @@ var require_cloud_fallback_job_utils = __commonJS({
     }
     __name(normalizeCloudFallbackAcks2, "normalizeCloudFallbackAcks");
     var CLOUD_FALLBACK_URL_SOURCE_TYPES = ["x_url", "douyin_url", "xiaohongshu_url", "wechat_article", "zhihu_article", "toutiao_article", "wechat_channels_url", "bilibili_url", "xiaoyuzhou_url"];
-    var MAX_CLOUD_FALLBACK_CONTENT_MARKDOWN = 4e5;
+    var MAX_CLOUD_FALLBACK_CONTENT_MARKDOWN = 1024 * 1024;
     var MAX_CLOUD_FALLBACK_CONTENT_IMAGES = 60;
     var MAX_CLOUD_FALLBACK_CONTENT_TAGS = 40;
     function normalizeCloudFallbackSourceType2(value) {
@@ -17481,6 +17818,7 @@ var require_cloud_fallback_job_utils = __commonJS({
       return {
         title: String(value.title || "").trim().slice(0, 300),
         author: String(value.author || "").trim().slice(0, 160),
+        ...Number.isInteger(value.videoCount) && value.videoCount > 0 && value.videoCount <= 8 && value.noSpeechVideoCount === value.videoCount ? { videoCount: value.videoCount, noSpeechVideoCount: value.videoCount } : {},
         markdown,
         imageUrls,
         tags
@@ -17902,6 +18240,392 @@ Content-Type: ${String(contentType || "audio/mpeg").replace(/[\r\n]/g, "")}\r
   }
 });
 
+// src/operator-result-retention.js
+var require_operator_result_retention = __commonJS({
+  "src/operator-result-retention.js"(exports2, module2) {
+    "use strict";
+    var crypto2 = require("crypto");
+    var fs2 = require("fs");
+    var zlib = require("zlib");
+    var LIMIT = 8 * 1024 * 1024;
+    var TTL = 30 * 60 * 1e3;
+    var digest = /* @__PURE__ */ __name((value) => crypto2.createHash("sha256").update(JSON.stringify(value)).digest("hex"), "digest");
+    var fingerprint = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value), "fingerprint");
+    function scope(job) {
+      if (!fingerprint(job.deliveryKey) || !fingerprint(job.recordSourceFingerprint) || job.jobId !== "cfb_" + job.deliveryKey.slice(0, 48) || !job.recordId || !Number.isSafeInteger(job.recordRetryCount) || job.recordRetryCount < 0 || !job.attemptId || !Number.isSafeInteger(job.fencingVersion) || job.fencingVersion < 1 || !job.workerId || !job.sourceType || !job.createdAt || !Number.isFinite(Date.parse(job.createdAt)) || job.durationPolicyVersion != null && job.durationPolicyVersion !== 1) return "";
+      return digest([
+        job.workerId,
+        job.jobId,
+        job.createdAt,
+        job.recordId,
+        job.deliveryKey,
+        job.recordSourceFingerprint,
+        job.recordRetryCount,
+        job.sourceType,
+        job.sourceUrl,
+        job.phase,
+        job.backend,
+        job.fileID,
+        job.durationPolicyVersion,
+        job.durationOriginalUpload,
+        job.mediaSha256
+      ]);
+    }
+    __name(scope, "scope");
+    function stamp(file) {
+      const s = fs2.lstatSync(file, { bigint: true });
+      if (!s.isFile() || s.size <= 0n) throw Error("NOT_REGULAR");
+      return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
+    }
+    __name(stamp, "stamp");
+    async function media(file, signal) {
+      const initial = stamp(file);
+      const hash = crypto2.createHash("sha256");
+      for await (const bytes of fs2.createReadStream(file, { signal })) hash.update(bytes);
+      if (stamp(file) !== initial) throw Error("INPUT_CHANGED");
+      return { key: hash.digest("hex"), unchanged: /* @__PURE__ */ __name(() => stamp(file) === initial, "unchanged") };
+    }
+    __name(media, "media");
+    function sizeError(body) {
+      var _a;
+      const length = /* @__PURE__ */ __name((value) => String(value || "").replace(/[\u0000\u000b\u000c\u000e-\u001f\u007f]/g, "").replace(/\r\n?/g, "\n").trim().length, "length");
+      if (length(body.transcription) > 2 * 1024 * 1024) return "TRANSCRIPTION_TOO_LARGE";
+      if (length((_a = body.content) == null ? void 0 : _a.markdown) > 1024 * 1024) return "CONTENT_TOO_LARGE";
+      return "";
+    }
+    __name(sizeError, "sizeError");
+    function encode(result) {
+      const text = typeof result === "string" ? result : result == null ? void 0 : result.transcription;
+      if (typeof text !== "string" || !text.trim() || (result == null ? void 0 : result.status) === "no_speech" || (result == null ? void 0 : result.status) && result.status !== "succeeded" || (result == null ? void 0 : result.qualityWarning) || (result == null ? void 0 : result.qualityStatus) && !["passed", "accepted"].includes(result.qualityStatus) || Buffer.byteLength(text) > LIMIT) return null;
+      const segments = result == null ? void 0 : result.transcriptionSegments;
+      if (segments && (!Array.isArray(segments) || segments.some((s) => !s || typeof s.text !== "string" || !Number.isSafeInteger(s.startMs) || !Number.isSafeInteger(s.endMs) || s.speaker != null && typeof s.speaker !== "string" || Object.keys(s).some((k) => !["text", "startMs", "endMs", "speaker"].includes(k))))) return null;
+      const data = JSON.stringify(typeof result === "string" ? text : { transcription: text, ...segments ? { transcriptionSegments: segments } : {} });
+      const length = Buffer.byteLength(data);
+      if (length + 1 <= LIMIT) return Buffer.from("0" + data);
+      if (length > LIMIT * 3) return null;
+      const compressed = zlib.deflateRawSync(data, { level: 1 });
+      try {
+        return compressed.length + 1 <= LIMIT ? Buffer.concat([Buffer.from("1"), compressed]) : null;
+      } finally {
+        compressed.fill(0);
+      }
+    }
+    __name(encode, "encode");
+    function decode(data) {
+      if (data[0] === 48) return JSON.parse(data.toString("utf8", 1));
+      const plain = zlib.inflateRawSync(data.subarray(1), { maxOutputLength: LIMIT * 3 });
+      try {
+        return JSON.parse(plain.toString());
+      } finally {
+        plain.fill(0);
+      }
+    }
+    __name(decode, "decode");
+    function recognitionScope(plugin, options) {
+      var _a, _b, _c;
+      try {
+        const runtime = (_a = plugin.getOperatorRuntimeFingerprint) == null ? void 0 : _a.call(plugin);
+        if (!fingerprint(runtime)) return "";
+        const language = ["zh", "en"].includes(options.transcriptionLanguage) ? options.transcriptionLanguage : ((_b = plugin.settings) == null ? void 0 : _b.transcriptionLanguage) === "en" ? "en" : "zh";
+        return digest([
+          language,
+          options.includeQualityDetails === true,
+          ((_c = plugin.settings) == null ? void 0 : _c.aiCorrectionEnabled) !== false,
+          runtime
+        ]);
+      } catch (_) {
+        return "";
+      }
+    }
+    __name(recognitionScope, "recognitionScope");
+    function createRetention() {
+      const entries = /* @__PURE__ */ new Map();
+      function remove(key) {
+        const item = entries.get(key);
+        if (!item) return;
+        entries.delete(key);
+        clearTimeout(item.timer);
+        for (const data of item.clips.values()) data.fill(0);
+      }
+      __name(remove, "remove");
+      function open(job) {
+        const key = scope(job);
+        if (!key) return null;
+        const prior = entries.get(key);
+        if (prior && (prior.fence >= job.fencingVersion || prior.attempt === digest(job.attemptId))) {
+          throw Object.assign(Error("Stale completion claim"), { code: "LEASE_LOST" });
+        }
+        if (prior && performance.now() >= prior.until) remove(key);
+        const previous = entries.get(key);
+        if (previous) {
+          previous.fence = job.fencingVersion;
+          previous.attempt = digest(job.attemptId);
+        }
+        const pending = /* @__PURE__ */ new Map();
+        let size = 0, allReused = true;
+        const release = /* @__PURE__ */ __name(() => {
+          for (const value of pending.values()) value.fill(0);
+          pending.clear();
+        }, "release");
+        return {
+          async recognize(file, signal, check, run, semantics = () => true) {
+            let input;
+            const before = semantics();
+            try {
+              if (before) {
+                input = await media(file, signal);
+                input.key = digest([input.key, before]);
+                if (before !== semantics()) input = null;
+              }
+            } catch (_) {
+              input = null;
+            }
+            check();
+            let hit;
+            try {
+              if (input && previous && entries.get(key) === previous && input.unchanged()) hit = previous.clips.get(input.key);
+            } catch (_) {
+            }
+            if (hit && performance.now() < previous.until) {
+              const result2 = decode(hit);
+              check();
+              if (!pending.has(input.key) && pending.size < 8 && size + hit.length <= LIMIT) {
+                pending.set(input.key, Buffer.from(hit));
+                size += hit.length;
+              }
+              return result2;
+            }
+            allReused = false;
+            const result = await run();
+            check();
+            if (input && !pending.has(input.key) && pending.size < 8) {
+              try {
+                const value = input.unchanged() && before === semantics() && encode(result);
+                if (value && size + value.length <= LIMIT) {
+                  pending.set(input.key, value);
+                  size += value.length;
+                } else if (value) value.fill(0);
+              } catch (_) {
+              }
+            }
+            return result;
+          },
+          hasText: /* @__PURE__ */ __name(() => pending.size > 0, "hasText"),
+          repeatedOversize: /* @__PURE__ */ __name((body) => allReused && (previous == null ? void 0 : previous.denials) >= 2 && entries.get(key) === previous && performance.now() < previous.until && previous.bodyHash === digest(body), "repeatedOversize"),
+          retain(body, denied) {
+            var _a, _b;
+            if (!pending.size || size > LIMIT) return;
+            const until = (previous == null ? void 0 : previous.until) ?? performance.now() + TTL;
+            const delay2 = until - performance.now();
+            if (delay2 <= 0) return;
+            const bodyHash = digest(body);
+            const denials = denied ? 1 + (allReused && (previous == null ? void 0 : previous.bodyHash) === bodyHash ? previous.denials : 0) : 0;
+            remove(key);
+            while (entries.size >= 4) remove(entries.keys().next().value);
+            const item = {
+              clips: new Map(pending),
+              fence: job.fencingVersion,
+              attempt: digest(job.attemptId),
+              bodyHash,
+              denials,
+              until
+            };
+            pending.clear();
+            entries.set(key, item);
+            item.timer = setTimeout(() => {
+              if (entries.get(key) === item) remove(key);
+            }, Math.ceil(delay2));
+            (_b = (_a = item.timer).unref) == null ? void 0 : _b.call(_a);
+          },
+          forget: /* @__PURE__ */ __name(() => remove(key), "forget"),
+          release
+        };
+      }
+      __name(open, "open");
+      return { open, clear: /* @__PURE__ */ __name(() => {
+        for (const key of entries.keys()) remove(key);
+      }, "clear") };
+    }
+    __name(createRetention, "createRetention");
+    module2.exports = { createRetention, sizeError, recognitionScope };
+  }
+});
+
+// src/operator-duration.js
+var require_operator_duration = __commonJS({
+  "src/operator-duration.js"(exports2, module2) {
+    "use strict";
+    var { spawn } = require("child_process");
+    var LIMIT_US = 1800 * 1e6;
+    function rejection(long = false) {
+      return Object.assign(new Error(long ? "音视频超过 30 分钟，无法使用云端兜底。" : "无法确认音视频时长，云端未开始转写。"), {
+        code: long ? "CLOUD_MEDIA_TOO_LONG" : "CLOUD_MEDIA_DURATION_UNKNOWN",
+        retryable: false
+      });
+    }
+    __name(rejection, "rejection");
+    function measure(plugin, file, { signal, observation } = {}) {
+      return new Promise((resolve, reject) => {
+        var _a, _b, _c, _d, _e;
+        let ffmpeg;
+        try {
+          ffmpeg = (_b = (_a = plugin.getOperatorLocalAsrInstallStatus) == null ? void 0 : _a.call(plugin)) == null ? void 0 : _b.ffmpegPath;
+        } catch (_) {
+        }
+        if (!ffmpeg) try {
+          ffmpeg = (_d = (_c = plugin.getLocalAsrInstallStatus) == null ? void 0 : _c.call(plugin)) == null ? void 0 : _d.ffmpegPath;
+        } catch (_) {
+        }
+        if (!ffmpeg) try {
+          ffmpeg = (_e = plugin.resolveSystemFfmpegPath) == null ? void 0 : _e.call(plugin);
+        } catch (_) {
+        }
+        if (!ffmpeg || !file) return reject(rejection());
+        let child, timer, done = false, pending = "", bytes = 0, maximum = 0;
+        const tracks = /* @__PURE__ */ new Map();
+        const finish = /* @__PURE__ */ __name((error) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          signal == null ? void 0 : signal.removeEventListener("abort", abort);
+          if (error) {
+            try {
+              child == null ? void 0 : child.kill("SIGKILL");
+            } catch (_) {
+            }
+            reject(error);
+          } else resolve(maximum);
+        }, "finish");
+        const abort = /* @__PURE__ */ __name(() => finish(Object.assign(new Error("Cancelled"), { name: "AbortError" })), "abort");
+        if (signal == null ? void 0 : signal.aborted) return abort();
+        try {
+          child = spawn(ffmpeg, [
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-format_whitelist",
+            "mov,mp4,m4a,3gp,3g2,mj2,mp3,wav,aac,flac,ogg,matroska,webm,asf,flv,mpeg,mpegts,avi,aiff,amr,ape,caf,ac3,eac3",
+            "-threads",
+            "1",
+            "-max_streams",
+            "16",
+            "-i",
+            file,
+            "-map",
+            "0:a:0?",
+            "-map",
+            "0:a?",
+            "-map",
+            "0:V?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-ac:a:0",
+            "1",
+            "-c:a:0",
+            "pcm_s16le",
+            "-threads",
+            "1",
+            "-f",
+            "framecrc",
+            "pipe:1"
+          ], { windowsHide: true, shell: false, stdio: ["ignore", "pipe", "ignore"] });
+        } catch (_) {
+          return finish(rejection());
+        }
+        child.once("error", () => finish(rejection()));
+        child.stdout.on("error", () => finish(rejection()));
+        timer = setTimeout(() => finish(rejection()), 9e4);
+        signal == null ? void 0 : signal.addEventListener("abort", abort, { once: true });
+        const line = /* @__PURE__ */ __name((raw) => {
+          const tb = /^#tb (\d+):\s*(\d+)\/(\d+)/.exec(raw);
+          if (tb) {
+            const n = Number(tb[2]), d = Number(tb[3]);
+            if (!n || !d || !Number.isSafeInteger(n) || !Number.isSafeInteger(d)) return finish(rejection());
+            tracks.set(tb[1], { n, d, start: Infinity, sum: 0, end: -Infinity });
+          }
+          const media = /^#media_type (\d+):\s*(audio|video)\s*$/.exec(raw);
+          if (media && tracks.has(media[1])) tracks.get(media[1]).type = media[2];
+          if (/^#codec_id 1:\s*aac\s*$/.test(raw) && tracks.has("1")) tracks.get("1").aac = true;
+          if (!raw || raw[0] === "#") return;
+          const parts = raw.split(",", 5);
+          const t = tracks.get(parts[0].trim()), pts = Number(parts[2]), length = Number(parts[3]);
+          if (!t || !Number.isSafeInteger(pts) || !Number.isSafeInteger(length) || length <= 0) return finish(rejection());
+          t.last = { pts, length };
+          if (parts[0].trim() === "1" && t.type === "audio") return;
+          t.start = Math.min(t.start, pts);
+          t.end = Math.max(t.end, pts + length);
+          t.sum += length;
+          const audio = t.type === "audio" && parts[0].trim() === "0";
+          t.span = audio ? Math.max(t.end - Math.min(t.start, 0), t.sum) : t.end;
+          if ((t.span - (audio ? length : 0)) * t.n > 1800 * t.d) return finish(rejection(true));
+        }, "line");
+        child.stdout.on("data", (chunk) => {
+          if (done) return;
+          bytes += chunk.length;
+          if (bytes > 64 * 1024 * 1024) return finish(rejection());
+          const lines = (pending + chunk.toString("ascii")).split(/\r?\n/);
+          pending = lines.pop();
+          if (pending.length > 2048) return finish(rejection());
+          for (const raw of lines) {
+            line(raw);
+            if (done) return;
+          }
+        });
+        child.once("close", (code) => {
+          if (done) return;
+          const audio = tracks.get("0"), copy = tracks.get("1");
+          if (code !== 0 || pending.trim() || !(audio == null ? void 0 : audio.sum) || !audio.type || audio.type === "audio" && !(copy == null ? void 0 : copy.last)) return finish(rejection());
+          if ((copy == null ? void 0 : copy.aac) && audio.n === copy.n && audio.d === copy.d && audio.last.pts === copy.last.pts && audio.last.pts + audio.last.length === audio.end && [960, 1024, 2048].includes(audio.last.length) && copy.last.length < audio.last.length) {
+            const padding = audio.last.length - copy.last.length;
+            audio.span -= padding;
+            if (observation && audio.n === 1) observation.aacSamples = audio.sum - padding;
+          }
+          let num = BigInt(0), den = BigInt(1);
+          for (const [id, t] of tracks) {
+            if (id === "1" && t.type === "audio") continue;
+            if (!Number.isSafeInteger(t.span) || t.span <= 0) return finish(rejection());
+            const n = BigInt(t.span) * BigInt(t.n), d = BigInt(t.d);
+            if (n > BigInt(1800) * d) return finish(rejection(true));
+            if (n * den > num * d) {
+              num = n;
+              den = d;
+            }
+          }
+          maximum = toMicros(num, den);
+          if (observation) {
+            observation.fraction = { num, den };
+            observation.videoOnly = audio.type === "video";
+            observation.ffmpeg = ffmpeg;
+          }
+          finish();
+        });
+      });
+    }
+    __name(measure, "measure");
+    function toMicros(num, den) {
+      return Number((num * BigInt(1e6) + den - BigInt(1)) / den);
+    }
+    __name(toMicros, "toMicros");
+    function accumulate(owner, { num, den }) {
+      const prev = owner.durationFraction;
+      if (prev) {
+        num = prev.num * den + num * prev.den;
+        den *= prev.den;
+      }
+      if (num > BigInt(1800) * den) throw rejection(true);
+      owner.durationFraction = { num, den };
+      owner.measuredDurationUs = toMicros(num, den);
+    }
+    __name(accumulate, "accumulate");
+    module2.exports = { measure, accumulate, LIMIT_US, rejection };
+  }
+});
+
 // src/operator-media-stall.js
 var require_operator_media_stall = __commonJS({
   "src/operator-media-stall.js"(exports2, module2) {
@@ -18030,10 +18754,223 @@ var require_operator_media_stall = __commonJS({
   }
 });
 
+// src/result-packet.js
+var require_result_packet = __commonJS({
+  "src/result-packet.js"(exports2, module2) {
+    "use strict";
+    var version = "cfb-deflate-v2";
+    var accept = "application/vnd.inbox.result-v2+json";
+    var threshold = 96 * 1024;
+    var maxBytes = 12 * 1024 * 1024;
+    var wireLimit = 17 * 1024 * 1024;
+    function failure(code = "RESULT_PACKET_INVALID", statusCode = 400) {
+      return Object.assign(new Error("Result integrity or size check failed"), { code, statusCode });
+    }
+    __name(failure, "failure");
+    function fingerprint(scope, bytes) {
+      return require("crypto").createHash("sha256").update(JSON.stringify([version, ...scope])).update(bytes).digest("hex");
+    }
+    __name(fingerprint, "fingerprint");
+    var upload = /* @__PURE__ */ __name((j) => ["up", j.jobId, j.workerId, j.attemptId, j.fencingVersion, j.phase, j.backend || "", j.resultKind || "", j.providerRequestId || ""], "upload");
+    var storage = /* @__PURE__ */ __name((j) => [
+      "store",
+      j.openid,
+      j.sharedLeaderId || j.jobId,
+      j.recordId,
+      j.recordRetryCount ?? 0,
+      j.recordSourceFingerprint || "",
+      j.sourceType
+    ], "storage");
+    var receive = /* @__PURE__ */ __name((j) => [
+      "read",
+      j.jobId,
+      j.recordId,
+      j.deliveryKey || "",
+      j.recordRetryCount ?? 0,
+      j.recordSourceFingerprint || "",
+      j.sourceType,
+      j.status,
+      j.attemptId || ""
+    ], "receive");
+    function large(value) {
+      var _a, _b;
+      const text = value == null ? void 0 : value.transcription;
+      const md = (_a = value == null ? void 0 : value.content) == null ? void 0 : _a.markdown;
+      return typeof text === "string" && text.length > threshold / 4 || typeof md === "string" && md.length > threshold / 4 || ((_b = value == null ? void 0 : value.transcriptionSegments) == null ? void 0 : _b.length) > 0;
+    }
+    __name(large, "large");
+    function pack(value, scope) {
+      const bytes = Buffer.from(JSON.stringify(value));
+      if (bytes.length > maxBytes) throw failure("RESULT_PACKET_TOO_LARGE", 413);
+      const packed = require("zlib").deflateRawSync(bytes, { level: 6 }).toString("base64");
+      if (packed.length > wireLimit) throw failure("RESULT_PACKET_TOO_LARGE", 413);
+      return { version, size: bytes.length, hash: fingerprint(scope, bytes), packed };
+    }
+    __name(pack, "pack");
+    function unpack(packet, scope) {
+      if (!packet || packet.version !== version || !Number.isSafeInteger(packet.size) || packet.size < 2 || packet.size > maxBytes || typeof packet.packed !== "string" || !packet.packed || packet.packed.length > wireLimit || typeof packet.hash !== "string" || !/^[0-9a-f]{64}$/.test(packet.hash)) throw failure();
+      try {
+        const data = Buffer.from(packet.packed, "base64");
+        if (data.toString("base64") !== packet.packed) throw failure();
+        const { buffer, engine } = require("zlib").inflateRawSync(data, { info: true, maxOutputLength: packet.size });
+        if (buffer.length !== packet.size || engine.bytesWritten !== data.length || fingerprint(scope, buffer) !== packet.hash) throw failure();
+        const result = JSON.parse(buffer.toString("utf8"));
+        if (!result || typeof result.transcription !== "string" || !result.transcription.trim() || Object.keys(result).some((k) => k !== "transcription" && k !== "content" && !(scope[0] === "up" && k === "transcriptionSegments"))) throw failure();
+        const segments = result.transcriptionSegments;
+        if (segments != null && (!Array.isArray(segments) || segments.length > 5e4 || segments.some((x) => !x || typeof x.text !== "string" || !Number.isSafeInteger(x.startMs) || !Number.isSafeInteger(x.endMs) || x.speaker != null && typeof x.speaker !== "string" || Object.keys(x).some((k) => !["startMs", "endMs", "speaker", "text"].includes(k))))) throw failure();
+        const c = result.content;
+        if (c != null) {
+          if (typeof c !== "object" || Array.isArray(c) || typeof c.markdown !== "string" || Object.keys(c).some((k) => !["markdown", "title", "author", "imageUrls", "tags", "videoCount", "noSpeechVideoCount"].includes(k))) throw failure();
+          for (const key of ["imageUrls", "tags"]) {
+            if (c[key] != null && (!Array.isArray(c[key]) || c[key].length > 128 || c[key].some((x) => typeof x !== "string" || x.length > 4096))) throw failure();
+          }
+          if (["title", "author"].some((k) => c[k] != null && typeof c[k] !== "string") || ["videoCount", "noSpeechVideoCount"].some((k) => c[k] != null && !Number.isSafeInteger(c[k]))) throw failure();
+        }
+        return result;
+      } catch (_) {
+        throw failure();
+      }
+    }
+    __name(unpack, "unpack");
+    function split(body, scope) {
+      const { transcription, content, ...outer } = body;
+      return { ...outer, resultPacket: pack({ transcription, content }, scope) };
+    }
+    __name(split, "split");
+    function encodeWorker(body) {
+      if (!large(body) || Buffer.byteLength(JSON.stringify(body)) <= threshold) return body;
+      const { transcription, content, transcriptionSegments, ...outer } = body;
+      const resultPacket = pack({ transcription, content, transcriptionSegments }, upload(body));
+      return { ...outer, resultPacket };
+    }
+    __name(encodeWorker, "encodeWorker");
+    function decodeClient(job, expectedId) {
+      if (!(job == null ? void 0 : job.resultPacket)) return job;
+      if (!(Date.parse(job.expiresAt) > Date.now()) || job.jobId !== expectedId || job.status !== "succeeded" || job.resultKind !== "transcription" || job.content != null || job.transcription) throw failure();
+      const { resultPacket, ...outer } = job;
+      return { ...outer, ...unpack(resultPacket, receive(job)) };
+    }
+    __name(decodeClient, "decodeClient");
+    module2.exports = {
+      version,
+      accept,
+      threshold,
+      maxBytes,
+      wireLimit,
+      failure,
+      large,
+      pack,
+      unpack,
+      split,
+      upload,
+      storage,
+      receive,
+      encodeWorker,
+      decodeClient
+    };
+    var partSize = 152 * 1024;
+    var maxParts = Math.ceil(wireLimit / partSize);
+    var partHeader = "X-Inbox-Result-Part";
+    var idOf = /* @__PURE__ */ __name((job, index) => "rp_" + fingerprint(["slot", job.jobId, job.attemptId, job.fencingVersion], String(index)).slice(0, 48), "idOf");
+    var secret = /* @__PURE__ */ __name(() => require("crypto").randomBytes(32).toString("hex"), "secret");
+    function protect(value, key, scope) {
+      const crypto2 = require("crypto");
+      const nonce = crypto2.randomBytes(12);
+      const cipher = crypto2.createCipheriv("aes-256-gcm", Buffer.from(key, "hex"), nonce);
+      cipher.setAAD(Buffer.from(scope));
+      return Buffer.concat([nonce, cipher.update(Buffer.from(value, "base64")), cipher.final(), cipher.getAuthTag()]).toString("base64");
+    }
+    __name(protect, "protect");
+    function open(value, key, scope) {
+      try {
+        if (!/^[0-9a-f]{64}$/.test(key) || typeof value !== "string" || value.length > partSize + 48) throw failure();
+        const bytes = Buffer.from(value, "base64");
+        if (bytes.toString("base64") !== value) throw failure();
+        const cipher = require("crypto").createDecipheriv("aes-256-gcm", Buffer.from(key, "hex"), bytes.subarray(0, 12));
+        cipher.setAAD(Buffer.from(scope));
+        cipher.setAuthTag(bytes.subarray(-16));
+        return Buffer.concat([cipher.update(bytes.subarray(12, -16)), cipher.final()]).toString("base64");
+      } catch (_) {
+        throw failure();
+      }
+    }
+    __name(open, "open");
+    function validParts(p) {
+      return p && Number.isSafeInteger(p.count) && p.count >= 2 && p.count <= maxParts && p.version === version && Number.isSafeInteger(p.size) && p.size > 0 && p.size <= maxBytes && typeof p.hash === "string" && /^[0-9a-f]{64}$/.test(p.hash);
+    }
+    __name(validParts, "validParts");
+    async function stage(request, post) {
+      var _a, _b, _c, _d;
+      const p = request.resultPacket;
+      if (!p || p.packed.length <= partSize) return request;
+      const key = secret();
+      const count = Math.ceil(p.packed.length / partSize);
+      const { packed, ...header } = p;
+      for (let index = 0; index < count; index++) {
+        const chunk = packed.slice(index * partSize, (index + 1) * partSize);
+        const value = protect(chunk, key, idOf(request, index));
+        const response = await post({ ...request, resultPacket: { ...header, count, index, value } });
+        if (!(response == null ? void 0 : response.success) || ((_a = response.data) == null ? void 0 : _a.part) !== index || ((_b = response.data) == null ? void 0 : _b.hash) !== p.hash || ((_c = response.data) == null ? void 0 : _c.attemptId) !== request.attemptId || ((_d = response.data) == null ? void 0 : _d.jobId) !== request.jobId) throw failure();
+      }
+      return { ...request, resultPacket: { ...header, count, key } };
+    }
+    __name(stage, "stage");
+    function checkManifest(job) {
+      var _a;
+      const p = (_a = job.content) == null ? void 0 : _a.parts;
+      if (!validParts(p) || p.group !== fingerprint(storage(job), p.key) || job.status !== "succeeded" || job.resultKind !== "transcription" || !(Date.parse(job.expiresAt) > Date.now())) throw failure();
+      return p;
+    }
+    __name(checkManifest, "checkManifest");
+    function summary(job, view) {
+      const { group, version: version2, size, hash, count } = checkManifest(job);
+      return { ...view, resultParts: {
+        group,
+        version: version2,
+        size,
+        hash,
+        count,
+        binding: fingerprint(receive(view), group + hash)
+      } };
+    }
+    __name(summary, "summary");
+    async function assemble(job, expectedId, get) {
+      const { resultParts: p, ...view } = job;
+      if (!validParts(p) || typeof p.group !== "string" || !/^[0-9a-f]{64}$/.test(p.group) || p.binding !== fingerprint(receive(view), p.group + p.hash) || view.jobId !== expectedId || view.status !== "succeeded" || view.resultKind !== "transcription" || view.content != null || view.transcription || view.resultPacket || !(Date.parse(view.expiresAt) > Date.now())) throw failure();
+      const parts = [];
+      for (let i = 0; i < p.count; i++) {
+        const r = await get(i);
+        if ((r == null ? void 0 : r.jobId) !== expectedId || r.index !== i || r.group !== p.group || typeof r.value !== "string" || !r.value || r.value.length > partSize || i + 1 < p.count && r.value.length !== partSize) throw failure();
+        parts.push(r.value);
+      }
+      if (!(Date.parse(view.expiresAt) > Date.now())) throw failure();
+      return { ...view, ...unpack({ ...p, packed: parts.join("") }, ["parts", p.group]) };
+    }
+    __name(assemble, "assemble");
+    Object.assign(module2.exports, {
+      partSize,
+      partHeader,
+      validParts,
+      secret,
+      idOf,
+      protect,
+      open,
+      stage,
+      fingerprint,
+      checkManifest,
+      summary,
+      assemble
+    });
+  }
+});
+
 // src/operator-media-node.js
 var require_operator_media_node = __commonJS({
   "src/operator-media-node.js"(exports2, module2) {
+    var { createRetention, sizeError, recognitionScope } = require_operator_result_retention();
+    var silence2 = require_silence_proof();
     var xArticle2 = require_x_article();
+    var duration = require_operator_duration();
     var { reconcileOperatorDoubaoTasks } = require_operator_doubao_task();
     var bilibiliDiagnostic2 = require_bilibili_diagnostic_utils();
     var { sanitizeArticleTransportDiagnostic: sanitizeArticleTransportDiagnostic2 } = require_article_transport_diagnostic();
@@ -18376,9 +19313,16 @@ var require_operator_media_node = __commonJS({
       };
     }
     __name(createCapacityState, "createCapacityState");
+    function negotiatedResultEncoding(body, response, now) {
+      const data = response == null ? void 0 : response.data;
+      if ((response == null ? void 0 : response.success) !== true || !(data == null ? void 0 : data.resultEncoding) || !(body == null ? void 0 : body.jobId) || !body.attemptId || data.jobId !== body.jobId || data.attemptId !== body.attemptId || !Number.isSafeInteger(body.fencingVersion) || body.fencingVersion < 1 || data.fencingVersion !== body.fencingVersion || !(Date.parse(data.leaseExpiresAt) > now)) return "";
+      return data.resultEncoding === require_result_packet().version ? data.resultEncoding : "";
+    }
+    __name(negotiatedResultEncoding, "negotiatedResultEncoding");
     function createSingleOperatorMediaNode({
       lane = "",
       sharedCapacity = null,
+      runLeasedLocalAsr = null,
       setCapacityTimer = /* @__PURE__ */ __name((fn, delay2) => setInterval(fn, delay2), "setCapacityTimer"),
       clearCapacityTimer = /* @__PURE__ */ __name((id) => clearInterval(id), "clearCapacityTimer"),
       plugin = null,
@@ -18400,6 +19344,7 @@ var require_operator_media_node = __commonJS({
       clearTimer = /* @__PURE__ */ __name((id) => clearTimeout(id), "clearTimer")
     } = {}) {
       const config = readOperatorNodeConfig({ env, apiBase });
+      const retention = createRetention();
       const watch = createMediaWatchdog({ mediaIdleTimeoutMs, mediaTotalTimeoutMs, localAsrTimeoutMs, providerTimeoutMs });
       const transport = typeof request === "function" ? request : (path3, body, options) => requestJsonViaNode2(config.apiBase, path3, config.workerToken, body, options);
       const callApi = /* @__PURE__ */ __name((route, body, options = {}) => {
@@ -18484,10 +19429,87 @@ var require_operator_media_node = __commonJS({
           throw nodeError("LEASE_LOST", "节点租约已过期");
         }
       }, "assertCurrentLease");
+      const confirmPermit = /* @__PURE__ */ __name((owner, body, response, started) => {
+        const data = response == null ? void 0 : response.data;
+        const permit = data == null ? void 0 : data.localAsrPermit;
+        const until = Math.min(Date.parse(data == null ? void 0 : data.leaseExpiresAt), Date.parse(permit == null ? void 0 : permit.until));
+        const reference = Number.isFinite(response == null ? void 0 : response[serverTime]) ? response[serverTime] + 1e3 : clock();
+        const deadline = started + Math.min(JOB_LEASE_MS, until - reference);
+        if ((response == null ? void 0 : response.success) !== true || !permit || permit.workerId !== config.workerId || permit.phase !== owner.phase || permit.backend !== owner.backend || data.jobId !== body.jobId || data.attemptId !== body.attemptId || !Number.isSafeInteger(body.fencingVersion) || body.fencingVersion < 1 || data.fencingVersion !== body.fencingVersion || !(deadline > performance.now())) {
+          throw nodeError("LOCAL_ASR_FORBIDDEN", "运营任务授权未确认");
+        }
+        if (owner.confirmedAt > started) return;
+        owner.confirmedAt = started;
+        owner.permitDeadline = deadline;
+        clearTimeout(owner.permitTimer);
+        owner.permitTimer = setTimeout(() => {
+          if (activeJob !== owner || owner.completionSent || owner.permitDeadline !== deadline) return;
+          owner.leaseRevoked = true;
+          activeController.abort();
+        }, Math.ceil(deadline - performance.now()));
+      }, "confirmPermit");
+      const measure = /* @__PURE__ */ __name(async (job, file, signal = activeController.signal) => {
+        if (job.durationPolicyVersion !== 1) return;
+        const owner = activeJob;
+        assertCurrentLease(owner);
+        const observation = {};
+        await duration.measure(plugin, file, { signal, observation });
+        throwIfAborted2(signal);
+        assertCurrentLease(owner);
+        duration.accumulate(owner, observation.fraction);
+        owner.aacSamples = observation.aacSamples;
+      }, "measure");
+      const runClaimedAsr = /* @__PURE__ */ __name(async (job, inputPath, options) => {
+        if (job.durationPolicyVersion === 1 && (!(activeJob == null ? void 0 : activeJob.measuredDurationUs) || typeof runLeasedLocalAsr !== "function")) {
+          throw duration.rejection();
+        }
+        if (typeof runLeasedLocalAsr !== "function") {
+          const run = plugin.runOperatorLocalTranscription || plugin.runLocalTranscription;
+          return await run.call(plugin, inputPath, options);
+        }
+        const owner = activeJob;
+        const controller = activeController;
+        const check = /* @__PURE__ */ __name(() => {
+          throwIfAborted2(options.signal);
+          assertCurrentLease(owner);
+          if (!running || stopRequested || controller !== activeController || controller.signal.aborted || owner.completionSent || !(owner.permitDeadline > performance.now())) {
+            throw nodeError("LEASE_LOST", "运营任务授权已失效");
+          }
+        }, "check");
+        assertCurrentLease(owner);
+        if (job.workerId !== config.workerId || job.protocolVersion !== WORKER_PROTOCOL_VERSION || owner.phase === "asr" && owner.backend !== "local_whisper_cpp" || owner.phase === "media" && owner.backend) throw nodeError("LOCAL_ASR_FORBIDDEN", "运营任务不匹配");
+        owner.localExecution = true;
+        try {
+          try {
+            await heartbeat(job, owner.stage, owner.progress, options.signal);
+          } catch (error) {
+            error.operatorPermitRejected = true;
+            throw error;
+          }
+          check();
+          if (owner.retention === void 0) owner.retention = retention.open(job);
+          const run = /* @__PURE__ */ __name(() => runLeasedLocalAsr(inputPath, options, check), "run");
+          let result;
+          try {
+            result = await (owner.retention ? owner.retention.recognize(inputPath, options.signal, check, run, () => recognitionScope(plugin, options)) : run());
+          } catch (error) {
+            if (silence2.confirmed(error) || (error == null ? void 0 : error.noSpeech) === true) check();
+            throw error;
+          }
+          check();
+          return result;
+        } finally {
+          owner.localExecution = false;
+          clearTimeout(owner.permitTimer);
+          owner.permitDeadline = 0;
+        }
+      }, "runClaimedAsr");
       const heartbeat = /* @__PURE__ */ __name(async (job, stage, progress, signal = activeController == null ? void 0 : activeController.signal) => {
         const body = { ...baseForJob(job), ...activeJob && activeJob.providerRequestId ? { providerRequestId: activeJob.providerRequestId } : {}, stage: String(stage || "").slice(0, 64), progress: Math.max(0, Math.min(100, Number(progress) || 0)) };
         const owner = activeJob;
         assertCurrentLease(owner);
+        if (owner.localExecution) body.authorizeLocalAsr = true;
+        if (owner.measuredDurationUs) body.measuredDurationUs = owner.measuredDurationUs;
         const started = performance.now();
         const response = await callApi("/transcriptions/fallback/worker/heartbeat", body, { signal });
         if (!owner || owner !== activeJob || (signal == null ? void 0 : signal.aborted) || owner.completionSent) return response;
@@ -18497,7 +19519,14 @@ var require_operator_media_node = __commonJS({
         if ((data == null ? void 0 : data.attemptId) && data.attemptId !== body.attemptId || (data == null ? void 0 : data.jobId) && data.jobId !== body.jobId || (data == null ? void 0 : data.fencingVersion) != null && Number(data.fencingVersion) !== Number(body.fencingVersion)) {
           throw nodeError("LEASE_LOST", "节点租约不匹配");
         }
+        if (body.authorizeLocalAsr && owner.localExecution) confirmPermit(owner, body, response, started);
         const expiry = Date.parse(data == null ? void 0 : data.leaseExpiresAt);
+        const serverNow = response == null ? void 0 : response[serverTime];
+        const reference = Number.isFinite(serverNow) ? serverNow + 1e3 : clock();
+        if (!(owner.encodingConfirmedAt > started)) {
+          owner.resultEncoding = negotiatedResultEncoding(body, response, reference + (performance.now() - started));
+          owner.encodingConfirmedAt = started;
+        }
         if (!Number.isFinite(expiry)) {
           if (owner.confirmedExpiry) {
             throw nodeError("HEARTBEAT_UNCONFIRMED", "续租响应缺少租约时间");
@@ -18507,8 +19536,7 @@ var require_operator_media_node = __commonJS({
           if (owner.confirmedExpiry && expiry <= owner.confirmedExpiry) return response;
           owner.confirmedExpiry = expiry;
         }
-        const serverNow = response == null ? void 0 : response[serverTime];
-        const budget = Number.isFinite(expiry) ? Math.min(JOB_LEASE_MS, expiry - (Number.isFinite(serverNow) ? serverNow + 1e3 : clock())) : JOB_LEASE_MS;
+        const budget = Number.isFinite(expiry) ? Math.min(JOB_LEASE_MS, expiry - reference) : JOB_LEASE_MS;
         const deadline = started + budget;
         if (!owner.leaseDeadline || deadline > owner.leaseDeadline) {
           owner.leaseDeadline = deadline;
@@ -18530,6 +19558,7 @@ var require_operator_media_node = __commonJS({
       }, "heartbeat");
       const stopHeartbeat = /* @__PURE__ */ __name(() => {
         clearTimeout(leaseTimer);
+        clearTimeout(activeJob == null ? void 0 : activeJob.permitTimer);
         leaseTimer = null;
         if (activeHeartbeatTimer) clearInterval(activeHeartbeatTimer);
         activeHeartbeatTimer = null;
@@ -18546,7 +19575,7 @@ var require_operator_media_node = __commonJS({
           } catch (error) {
             if (controller !== activeController || controller.signal.aborted || !activeHeartbeatTimer) return;
             lastErrorCode = redactError(error).code;
-            if (error && error.code !== "STALE_HEARTBEAT" && (error.code === "LEASE_LOST" || error.code === "JOB_CANCELLED")) {
+            if (error && error.code !== "STALE_HEARTBEAT" && (error.code === "LEASE_LOST" || error.code === "JOB_CANCELLED" || error.code === "LOCAL_ASR_FORBIDDEN" || error.statusCode === 401 || error.statusCode === 403 || ["WORKER_UNAUTHORIZED", "WORKER_ID_MISMATCH", "WORKER_CAPABILITY_FORBIDDEN"].includes(error.code))) {
               activeJob.leaseRevoked = true;
               controller.abort();
             }
@@ -18563,7 +19592,59 @@ var require_operator_media_node = __commonJS({
           if (!["failed", "submission_unknown"].includes(body.outcome)) throwIfAborted2(activeController.signal);
           activeJob.completionSent = true;
         }
-        return await callApi("/transcriptions/fallback/worker/complete", { ...baseForJob(job), ...body }, { signal: null });
+        const owner = activeJob;
+        const ticket = owner == null ? void 0 : owner.retention;
+        const send = /* @__PURE__ */ __name(async (payload2) => {
+          let request2 = { ...baseForJob(job), ...payload2 };
+          if ((owner == null ? void 0 : owner.resultEncoding) && payload2.outcome === "succeeded" && payload2.transcription) {
+            const codec2 = require_result_packet();
+            if (owner.resultEncoding === codec2.version) {
+              request2 = await codec2.stage(codec2.encodeWorker(request2), (part) => {
+                assertCurrentLease(owner);
+                throwIfAborted2(activeController.signal);
+                return callApi("/transcriptions/fallback/worker/complete", part, { signal: activeController.signal });
+              });
+            }
+            assertCurrentLease(owner);
+            throwIfAborted2(activeController.signal);
+          }
+          return callApi("/transcriptions/fallback/worker/complete", request2, { signal: null });
+        }, "send");
+        if (body.outcome !== "succeeded" || !body.transcription || (owner == null ? void 0 : owner.retention) === void 0) return await send(body);
+        const hardLimit = sizeError(body);
+        if (!hardLimit && !ticket) return await send(body);
+        const codec = require_result_packet();
+        const retryScope = owner.resultEncoding === codec.version ? [codec.version, body] : body;
+        const tooLarge = hardLimit || ((ticket == null ? void 0 : ticket.repeatedOversize(retryScope)) ? "EXCEED_MAX_PAYLOAD_SIZE" : "");
+        const payload = tooLarge ? {
+          phase: body.phase,
+          backend: body.backend,
+          outcome: "failed",
+          error: {
+            code: tooLarge,
+            stage: owner.stage,
+            retryable: !hardLimit,
+            message: "转写结果超过回传限制，尚未确认保存。"
+          }
+        } : body;
+        try {
+          assertCurrentLease(owner);
+          throwIfAborted2(activeController.signal);
+          const reply = await send(payload);
+          if ((reply == null ? void 0 : reply.success) === false) throw nodeError(reply.errCode || reply.code || "COMPLETION_UNCONFIRMED", "回传未确认");
+          const ack = reply == null ? void 0 : reply.data;
+          if ((reply == null ? void 0 : reply.success) !== true || (ack == null ? void 0 : ack.jobId) !== job.jobId || ack.attemptId !== job.attemptId || ack.fencingVersion !== job.fencingVersion || (tooLarge ? ack.status !== "failed" : ack.status !== "succeeded")) {
+            throw nodeError("COMPLETION_UNCONFIRMED", "回传未确认");
+          }
+          lastErrorCode = tooLarge;
+          if (!tooLarge || hardLimit || !ack.retryable) ticket == null ? void 0 : ticket.forget();
+          return reply;
+        } catch (error) {
+          const denied = (error == null ? void 0 : error.statusCode) === 413 || ["HTTP_413", "EXCEED_MAX_PAYLOAD_SIZE"].includes(error == null ? void 0 : error.code);
+          if (!running || stopRequested || activeJob !== owner || owner.leaseRevoked || activeController.signal.aborted || ["LEASE_LOST", "JOB_CANCELLED", "LOCAL_ASR_FORBIDDEN", "JOB_NOT_FOUND"].includes(error == null ? void 0 : error.code) || [401, 403, 404, 409].includes(error == null ? void 0 : error.statusCode)) ticket == null ? void 0 : ticket.forget();
+          else if (!tooLarge && (ticket == null ? void 0 : ticket.hasText())) ticket.retain(retryScope, denied);
+          throw error;
+        }
       }, "complete");
       const handoffCapturedMedia = /* @__PURE__ */ __name(async (job, inputPath) => {
         const owner = activeJob;
@@ -18573,6 +19654,7 @@ var require_operator_media_node = __commonJS({
           signal,
           onProgress,
           workerConfig: config,
+          aacSamples: owner.aacSamples,
           request: /* @__PURE__ */ __name((route, payload, options) => {
             throwIfAborted2(signal);
             assertCurrentLease(owner);
@@ -18580,7 +19662,7 @@ var require_operator_media_node = __commonJS({
               watch.assertAvailable(route);
               owner.completionSent = true;
             }
-            return callApi(route, payload, { ...options, signal });
+            return callApi(route, owner.measuredDurationUs ? { ...payload, measuredDurationUs: owner.measuredDurationUs } : payload, { ...options, signal });
           }, "request"),
           beforeComplete: /* @__PURE__ */ __name(async () => {
             throwIfAborted2(signal);
@@ -18592,6 +19674,7 @@ var require_operator_media_node = __commonJS({
         return uploaded.completion;
       }, "handoffCapturedMedia");
       const transcribeCapturedMedia = /* @__PURE__ */ __name(async (job, inputPath) => {
+        await measure(job, inputPath);
         if (getCapabilities().includes("media_handoff") && (!getCapabilities().includes("local_asr") || inlineAsrBlocked())) {
           return await handoffCapturedMedia(job, inputPath);
         }
@@ -18605,7 +19688,7 @@ var require_operator_media_node = __commonJS({
         const prepared = await watch(
           "media-transcode",
           activeController.signal,
-          ({ signal }) => plugin.transcodeCloudFallbackMediaToMp3(inputPath, { signal }),
+          ({ signal }) => plugin.transcodeCloudFallbackMediaToMp3(inputPath, { signal, aacSamples: activeJob.aacSamples }),
           { onLate: discardLateMedia }
         );
         const asrPath = String(prepared && prepared.path || "").trim();
@@ -18613,11 +19696,12 @@ var require_operator_media_node = __commonJS({
         try {
           activeJob.stage = "acquiring";
           activeJob.progress = 55;
-          const runLocalAsr = typeof plugin.runOperatorLocalTranscription === "function" ? plugin.runOperatorLocalTranscription.bind(plugin) : plugin.runLocalTranscription.bind(plugin);
+          const runLocalAsr = /* @__PURE__ */ __name((file, options) => runClaimedAsr(job, file, options), "runLocalAsr");
           let result;
           try {
             result = await watch("media-local-asr", activeController.signal, ({ signal }) => runLocalAsr(asrPath, {
               inputPath: asrPath,
+              originalMediaPath: inputPath,
               signal,
               includeQualityDetails: true,
               recordId: "",
@@ -18625,10 +19709,16 @@ var require_operator_media_node = __commonJS({
               operatorNode: true
             }), { localAsr: true });
           } catch (error) {
-            if (error && (error.code === "TRANSCRIPTION_NO_SPEECH" && ["full-decode-and-vad-no-speech-segments", "non-speech-markers", "empty-transcript-after-success"].includes(error.noSpeechEvidence) || error.code === "LOCAL_ASR_NO_SPEECH" && error.noSpeech === true && error.retryable === false)) {
+            if (error == null ? void 0 : error.operatorPermitRejected) throw error;
+            if (silence2.confirmed(error) && !activeController.signal.aborted && !activeJob.leaseRevoked) {
+              stopHeartbeat();
+              return await complete(job, { phase: "media", backend: "local_whisper_cpp", ...silence2.outcome(error.noSpeechEvidence) });
+            }
+            if ((error == null ? void 0 : error.code) === "LOCAL_ASR_NO_SPEECH" && error.noSpeech === true && error.retryable === false && !activeController.signal.aborted && !activeJob.leaseRevoked) {
               stopHeartbeat();
               return await complete(job, { phase: "media", backend: "local_whisper_cpp", outcome: "no_speech" });
             }
+            if ((error == null ? void 0 : error.operatorPermitRejected) || ["LOCAL_ASR_FORBIDDEN", "LEASE_LOST", "JOB_CANCELLED"].includes(error == null ? void 0 : error.code)) throw error;
             if (error && error.name !== "AbortError" && !activeController.signal.aborted && getCapabilities().includes("media_handoff")) return await handoffCapturedMedia(job, asrPath);
             throw error;
           }
@@ -18769,6 +19859,7 @@ var require_operator_media_node = __commonJS({
                 workerId: config.workerId,
                 protocolVersion: WORKER_PROTOCOL_VERSION,
                 capabilities,
+                durationPolicyVersion: 1,
                 runtimeCapabilities: capabilities,
                 availableCapabilities: capabilities,
                 phases: ["media", "asr"],
@@ -18826,7 +19917,7 @@ var require_operator_media_node = __commonJS({
         }
       }), "failBody");
       const processJob = /* @__PURE__ */ __name(async (job) => {
-        var _a;
+        var _a, _b;
         const phase = String(job && job.phase || "").trim();
         const base = baseForJob(job);
         if (!base.jobId || !base.attemptId || !base.leaseToken) throw nodeError("OPERATOR_JOB_INVALID", "运营节点任务租约无效");
@@ -18922,11 +20013,26 @@ var require_operator_media_node = __commonJS({
             return await complete(job, { phase: "media", outcome: "succeeded", content: articleContent });
           }
           if (phase === "media" && mediaPlatform === "x") {
-            const result2 = await acquire((options) => plugin.acquireOperatorXVideoContent(job.sourceUrl, options));
+            const result2 = await acquire((options) => plugin.acquireOperatorXVideoContent(job.sourceUrl, {
+              ...options,
+              transcribe: /* @__PURE__ */ __name((file, opts) => runClaimedAsr(job, file, opts), "transcribe"),
+              ...job.durationPolicyVersion === 1 ? { preflight: /* @__PURE__ */ __name((file) => measure(job, file, options.signal), "preflight") } : {}
+            }));
             if (activeController.signal.aborted) throw Object.assign(new Error("Operator stopped"), { name: "AbortError" });
             if (!((_a = result2 == null ? void 0 : result2.content) == null ? void 0 : _a.markdown) || result2.status !== "no_speech" && result2.resultKind !== "content" && !result2.transcription) throw nodeError("X_VIDEO_RESULT_INCOMPLETE", "X 视频未完整处理", { retryable: true });
             stopHeartbeat();
-            return await complete(job, { phase: "media", outcome: result2.status === "no_speech" ? "no_speech" : "succeeded", resultKind: result2.resultKind, transcription: result2.transcription, content: result2.content });
+            if (result2.status === "no_speech") {
+              if (result2.noSpeechEvidence !== "all-x-videos-verified" || result2.transcription || !result2.content.videoCount || result2.content.noSpeechVideoCount !== result2.content.videoCount) {
+                throw nodeError("X_VIDEO_RESULT_INCOMPLETE", "X 视频无语音证据不足", { retryable: true });
+              }
+              return await complete(job, {
+                phase: "media",
+                ...silence2.outcome(result2.noSpeechEvidence),
+                resultKind: "no_speech",
+                content: result2.content
+              });
+            }
+            return await complete(job, { phase: "media", outcome: "succeeded", resultKind: result2.resultKind, transcription: result2.transcription, content: result2.content });
           }
           if (phase === "media" && mediaPlatform === "wechat_channels") {
             if (!plugin || typeof plugin.acquireOperatorWechatChannelsMediaToTempFile !== "function") {
@@ -18961,11 +20067,11 @@ var require_operator_media_node = __commonJS({
             activeJob.progress = 45;
             return await transcribeCapturedMedia(job, tempPath);
           }
-          if (phase === "media" && ["bilibili", "xiaoyuzhou"].includes(mediaPlatform) && getCapabilities().includes("media_handoff") && typeof plugin.acquireOperatorNativePlatformContent === "function") {
+          if (phase === "media" && ["bilibili", "xiaoyuzhou"].includes(mediaPlatform) && (job.durationPolicyVersion === 1 || runLeasedLocalAsr || getCapabilities().includes("media_handoff")) && typeof plugin.acquireOperatorNativePlatformContent === "function") {
             const captured = await acquire((options) => plugin.acquireOperatorNativePlatformContent(mediaPlatform, job.sourceUrl, options));
             if (captured.transcription) {
               stopHeartbeat();
-              return await complete(job, { phase: "media", outcome: "succeeded", transcription: captured.transcription });
+              return await complete(job, { phase: "media", outcome: "succeeded", resultKind: "native_subtitle", transcription: captured.transcription });
             }
             tempPath = captured.tempPath;
             if (!tempPath) throw nodeError("OPERATOR_MEDIA_ACQUIRE_EMPTY", "运营节点未取得音频", { retryable: true });
@@ -18983,6 +20089,15 @@ var require_operator_media_node = __commonJS({
               content: sourceUrl,
               metadata: { url: sourceUrl, title: String(job.title || ""), platform: mediaPlatform === "bilibili" ? "B站" : "小宇宙" }
             };
+            if (job.durationPolicyVersion === 1) {
+              const reader = Object.create(plugin);
+              reader.buildTranscriptRecordFromMedia = async (_record, media) => media;
+              const captured = await acquire((options) => reader[methodName](sourceRecord, sourceUrl, null, "", options));
+              const subtitle = String((captured == null ? void 0 : captured.subtitleText) || "").trim();
+              if (!subtitle) throw duration.rejection();
+              stopHeartbeat();
+              return await complete(job, { phase: "media", outcome: "succeeded", resultKind: "native_subtitle", transcription: subtitle });
+            }
             const result2 = await acquire((options) => plugin[methodName](sourceRecord, sourceUrl, null, String(job.title || ""), {
               ...options,
               forceLocal: true,
@@ -18990,6 +20105,10 @@ var require_operator_media_node = __commonJS({
             }));
             const metadata = result2 && result2.metadata && typeof result2.metadata === "object" ? result2.metadata : {};
             const transcription2 = String(metadata.transcription || "").trim();
+            if (silence2.evidence.has(metadata.noSpeechEvidence) && require_transcription_quality_utils().isRecognizedNoSpeechMetadata(metadata)) {
+              stopHeartbeat();
+              return await complete(job, { phase: "media", backend: "local_whisper_cpp", ...silence2.outcome(metadata.noSpeechEvidence) });
+            }
             if (metadata.transcriptionStatus !== "success" || !transcription2) {
               throw nodeError("OPERATOR_NATIVE_TRANSCRIPTION_FAILED", String(metadata.transcriptionError || "运营节点原生平台转写未成功"), { retryable: true });
             }
@@ -19019,7 +20138,28 @@ var require_operator_media_node = __commonJS({
             activeJob.progress = 45;
             return await transcribeCapturedMedia(job, tempPath);
           }
+          const loadControlled = /* @__PURE__ */ __name(async () => {
+            tempPath = await watch(
+              "controlled-media",
+              activeController.signal,
+              ({ signal, onProgress }) => plugin.downloadMediaToTempFile(job.controlledMediaUrl, { signal, onProgress, maxBytes: MAX_OPERATOR_MEDIA_BYTES }),
+              { onLate: discardLateMedia }
+            );
+            if (typeof plugin.verifyOperatorControlledMediaFile !== "function") {
+              throw nodeError("OPERATOR_MEDIA_INTEGRITY_REQUIRED", "运营节点缺少受控媒体校验能力", { retryable: false });
+            }
+            await watch(
+              "media-integrity",
+              activeController.signal,
+              ({ signal }) => plugin.verifyOperatorControlledMediaFile(tempPath, job, { signal })
+            );
+            await measure(job, tempPath);
+          }, "loadControlled");
           if (String(job.backend || "").trim() === DOUBAO_CAPABILITY) {
+            if (job.durationPolicyVersion === 1) {
+              if (job.legacyOwnedFile || !job.mediaSha256 || !job.mediaSize) throw duration.rejection();
+              await loadControlled();
+            }
             activeJob.stage = "acquiring";
             activeJob.progress = 45;
             const owner = activeJob;
@@ -19056,7 +20196,7 @@ var require_operator_media_node = __commonJS({
             }, "clearSubmitted");
             if ((result2 == null ? void 0 : result2.status) === "no_speech") {
               stopHeartbeat();
-              const completed2 = await complete(job, { phase: "asr", backend: DOUBAO_CAPABILITY, outcome: "no_speech", providerRequestId: result2.providerRequestId });
+              const completed2 = await complete(job, { phase: "asr", backend: DOUBAO_CAPABILITY, outcome: "no_speech", ...silence2.providerProof(result2, result2.providerRequestId), providerRequestId: result2.providerRequestId });
               await clearSubmitted();
               return completed2;
             }
@@ -19081,23 +20221,10 @@ var require_operator_media_node = __commonJS({
           if (typeof plugin.isOperatorLocalAsrAvailable === "function" && !plugin.isOperatorLocalAsrAvailable()) {
             throw nodeError("OPERATOR_ASR_BUSY", "运营节点本地转写正忙", { retryable: true });
           }
-          tempPath = await watch(
-            "controlled-media",
-            activeController.signal,
-            ({ signal, onProgress }) => plugin.downloadMediaToTempFile(job.controlledMediaUrl, { signal, onProgress, maxBytes: MAX_OPERATOR_MEDIA_BYTES }),
-            { onLate: discardLateMedia }
-          );
-          if (typeof plugin.verifyOperatorControlledMediaFile !== "function") {
-            throw nodeError("OPERATOR_MEDIA_INTEGRITY_REQUIRED", "运营节点缺少受控媒体校验能力", { retryable: false });
-          }
-          await watch(
-            "media-integrity",
-            activeController.signal,
-            ({ signal }) => plugin.verifyOperatorControlledMediaFile(tempPath, job, { signal })
-          );
+          await loadControlled();
           activeJob.stage = "transcribing";
           activeJob.progress = 45;
-          const runLocalAsr = typeof plugin.runOperatorLocalTranscription === "function" ? plugin.runOperatorLocalTranscription.bind(plugin) : plugin.runLocalTranscription.bind(plugin);
+          const runLocalAsr = /* @__PURE__ */ __name((file, options) => runClaimedAsr(job, file, options), "runLocalAsr");
           const result = await watch("local-asr", activeController.signal, ({ signal }) => runLocalAsr(tempPath, {
             inputPath: tempPath,
             signal,
@@ -19122,6 +20249,10 @@ var require_operator_media_node = __commonJS({
           if (activeJob.completionSent) throw error;
           if (activeJob.leaseRevoked || ["LEASE_LOST", "JOB_CANCELLED"].includes(error == null ? void 0 : error.code) || !stopRequested && activeController.signal.aborted) return null;
           try {
+            if (!stopRequested && activeJob.stage === "transcribing" && silence2.confirmed(error)) {
+              lastErrorCode = "";
+              return await complete(job, { phase: "asr", backend: "local_whisper_cpp", ...silence2.outcome(error.noSpeechEvidence) });
+            }
             return await complete(job, failBody(error, activeJob && activeJob.stage, { shutdown: stopRequested }));
           } catch (completionError) {
             lastErrorCode = redactError(completionError).code;
@@ -19129,6 +20260,7 @@ var require_operator_media_node = __commonJS({
           }
         } finally {
           stopHeartbeat();
+          (_b = activeJob.retention) == null ? void 0 : _b.release();
           activeController.abort();
           if (tempPath) await cleanup(tempPath);
           activeController = null;
@@ -19193,6 +20325,7 @@ var require_operator_media_node = __commonJS({
               workerId: config.workerId,
               protocolVersion: WORKER_PROTOCOL_VERSION,
               capabilities: offered,
+              durationPolicyVersion: 1,
               runtimeCapabilities: offered,
               availableCapabilities: offered,
               capacitySlots: offered.includes("media_handoff") ? 3 : 1,
@@ -19259,6 +20392,7 @@ var require_operator_media_node = __commonJS({
         async stop() {
           running = false;
           stopRequested = true;
+          retention.clear();
           if (pollTimer) clearTimer(pollTimer);
           pollTimer = null;
           stopCapacityHeartbeat();
@@ -19318,6 +20452,7 @@ var require_operator_media_node = __commonJS({
       requestJsonViaNode: requestJsonViaNode2,
       redactError,
       createOperatorMediaNode,
+      negotiatedResultEncoding,
       classifyFailureReason
     };
   }
@@ -20159,6 +21294,8 @@ var require_progress_notice_utils = __commonJS({
       const currentFailedItems = (Array.isArray(failed) ? failed : []).filter((item) => !item.setupRequired);
       const cloudPending = hasPendingCloudResult2(skipped);
       let message = !writtenCount && cloudPending ? "" : buildSyncNotice2(writtenCount);
+      const delivered = writtenCount && written.filter((item) => item == null ? void 0 : item.deliveredByFallback).length;
+      if (delivered) message += "（含云端兜底已写入 " + delivered + " 条）";
       if (!writtenCount && currentFailedItems.length) {
         message = `同步失败：${currentFailedItems.length} 条内容未同步：${currentFailedItems[0].message}`;
       }
@@ -21318,6 +22455,8 @@ var require_sync_lifecycle_utils = __commonJS({
       CLOUD_FALLBACK_SUBMIT_FAILED: "本地提取失败，云端兜底暂未接收任务；请保持插件联网，稍后重试。",
       // Preserve safe, machine-readable failure causes through the lifecycle API.
       // The mini-program uses these codes to show a precise recovery step.
+      "CLOUD_MEDIA_TOO_LONG": "音视频超过 30 分钟，无法使用云端兜底。可在本地转写。",
+      "CLOUD_MEDIA_DURATION_UNKNOWN": "无法确认音视频时长，云端未开始转写。请检查文件或改用本地转写。",
       CLOUD_FALLBACK_FAILED: "云端兜底处理失败，尚未交付结果",
       CLOUD_FALLBACK_EXPIRED: "云端任务超时，已停止等待，请重新提交",
       CLOUD_FALLBACK_DISPATCH_RETIRED: "云端任务已失效，请重新提交",
@@ -22361,6 +23500,9 @@ ${NO_SPEECH_SAVED_MESSAGE}
         const errorText = metadata.conversionError || "";
         const transcriptionStatus = String(metadata.transcriptionStatus || "").toLowerCase();
         const transcription = formatTranscriptForReading2(toSimplifiedChinese(metadata.transcription || ""));
+        if (attachmentLine && isRecognizedNoSpeechMetadata2(metadata)) {
+          return [attachmentLine, "本次未检测到可转写语音。"].join("\n\n");
+        }
         if (transcriptionStatus || transcription) {
           const transcriptionError = metadata.transcriptionError || "";
           const content = transcription || (transcriptionStatus === "failed" ? `转写失败。${transcriptionError || "未能提取到音视频文案。"}` : "转写处理中，或未配置可用的转写方案。");
@@ -26140,6 +27282,123 @@ var require_transcription_note_title_utils = __commonJS({
   }
 });
 
+// src/windows-run-log.js
+var require_windows_run_log = __commonJS({
+  "src/windows-run-log.js"(exports2, module2) {
+    "use strict";
+    var fs2 = require("fs");
+    var path2 = require("path");
+    var crypto2 = require("crypto");
+    var marker = "# wechat-inbox-log-write-tolerance-v2";
+    var variable = "WECHAT_INBOX_ASR_RUN_ID";
+    function upgrade(source) {
+      if (source.includes(marker)) return source;
+      const anchor = /^\$RunLog = Join-Path \$Root "transcribe-last\.log"\r?$/m;
+      const set = /\| Set-Content -LiteralPath \$RunLog -Encoding UTF8(?: -ErrorAction SilentlyContinue)?(?=\r?$)/gm;
+      const append = /^( *)Add-Content -LiteralPath \$RunLog -Encoding UTF8(?: -ErrorAction SilentlyContinue)? -Value /gm;
+      if (!anchor.test(source) || !source.includes('$NativeProcessRunnerVersion = "diagnostics-process-v2"') || (source.match(set) || []).length !== 2 || (source.match(append) || []).length !== 3 || (source.match(/(?:Set|Add)-Content -LiteralPath \$RunLog/g) || []).length !== 5) return null;
+      const header = [
+        marker,
+        "$runId = $env:WECHAT_INBOX_ASR_RUN_ID",
+        'if ($runId -cmatch "^[0-9a-f]{32}$") { $RunLog = Join-Path $Root ("transcribe-run-" + $runId + ".log") }',
+        '$inboxPrivate = $runId -cmatch "^[0-9a-f]{32}$"',
+        "function Select-InboxRunLog {",
+        "  param([object]$Lines)",
+        "  foreach ($line in $Lines) {",
+        '    if ($line -like "---*") { break }',
+        '    if ($line -cmatch "^(time|status|mode|chunkSeconds|chunkRetrySeconds|chunkCount|recoveryTriggered|skippedRepeatChunks|ffmpegExit|whisperExit|progressStage|progressCurrent|progressTotal|progressPercent|progressStartedAt|progressHeartbeatAt|progressPid)=[0-9A-Za-z_:T+. -]{1,64}$") { $line }',
+        "  }",
+        "}",
+        "function Add-InboxRunLog {",
+        "  param([object]$Value)",
+        '  if ($runId -eq "off") { return }',
+        "  try { if ($inboxPrivate) { $Value = @(Select-InboxRunLog -Lines $Value) } } catch { return }",
+        "  try { Add-Content -LiteralPath $RunLog -Encoding UTF8 -ErrorAction Stop -Value $Value } catch {}",
+        "}"
+      ].join(source.includes("\r\n") ? "\r\n" : "\n");
+      return source.replace(set, '| & { if ($runId -ne "off") { try { if ($inboxPrivate) { $logFields = @(Select-InboxRunLog -Lines @($input)) } else { $logFields = @($input) }; $logFields | Set-Content -LiteralPath $RunLog -Encoding UTF8 -ErrorAction Stop } catch {} } }').replace(append, "$1Add-InboxRunLog -Value ").replace(anchor, (line) => line + "\n" + header);
+    }
+    __name(upgrade, "upgrade");
+    function roomForLog(root) {
+      const dir = fs2.lstatSync(root);
+      if (!dir.isDirectory() || dir.isSymbolicLink()) return false;
+      let count = 0, bytes = 0, removed = 0;
+      for (const name of fs2.readdirSync(root)) {
+        if (!/^transcribe-run-[a-f0-9]{32}\.log$/.test(name)) continue;
+        const file = path2.join(root, name);
+        try {
+          const st = fs2.lstatSync(file);
+          if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) continue;
+          if (removed < 16 && Date.now() - st.mtimeMs > 24 * 36e5) {
+            fs2.unlinkSync(file);
+            removed++;
+            continue;
+          }
+          bytes += st.size;
+        } catch (_) {
+        }
+        if (++count >= 16 || bytes >= 8 * 1024 * 1024) return false;
+      }
+      return true;
+    }
+    __name(roomForLog, "roomForLog");
+    function createLogs(root, isolated) {
+      const last = path2.join(root, "transcribe-last.log");
+      let current = "", id = "";
+      function discard() {
+        if (current) {
+          try {
+            fs2.unlinkSync(current);
+          } catch (_) {
+          }
+          current = "";
+        }
+        id = "";
+      }
+      __name(discard, "discard");
+      function begin() {
+        if (!isolated) return;
+        discard();
+        try {
+          if (!roomForLog(root)) {
+            id = "off";
+            return;
+          }
+          const nonce = crypto2.randomBytes(16).toString("hex");
+          const file = path2.join(root, "transcribe-run-" + nonce + ".log");
+          fs2.writeFileSync(file, "", { flag: "wx", mode: 384 });
+          id = nonce;
+          current = file;
+        } catch (_) {
+          id = "off";
+        }
+      }
+      __name(begin, "begin");
+      return {
+        begin,
+        wrapper(fields) {
+          if (!isolated) return { ...fields, logPath: last };
+          if (!id) begin();
+          return { logPath: current, status: fields.status, command: "local-asr" };
+        },
+        env: /* @__PURE__ */ __name(() => isolated ? { [variable]: id || "off" } : {}, "env"),
+        path: /* @__PURE__ */ __name(() => isolated ? current : last, "path"),
+        publish: /* @__PURE__ */ __name(() => {
+          if (!current) return;
+          try {
+            fs2.renameSync(current, last);
+            current = "";
+          } catch (_) {
+          }
+        }, "publish"),
+        discard
+      };
+    }
+    __name(createLogs, "createLogs");
+    module2.exports = { marker, upgrade, createLogs };
+  }
+});
+
 // src/xiaohongshu-operator-redirect.js
 var require_xiaohongshu_operator_redirect = __commonJS({
   "src/xiaohongshu-operator-redirect.js"(exports2, module2) {
@@ -26188,6 +27447,7 @@ var require_xiaohongshu_operator_redirect = __commonJS({
 });
 
 // src/main.js
+var silence = require_silence_proof();
 var imageOcr = require_image_ocr();
 var { createZhihuDeadline, requestZhihuOnce } = require_operator_zhihu_deadline();
 var xVideoDownload = require_x_video_download();
@@ -26354,6 +27614,41 @@ var OPERATOR_NODE_ID_ENV = "WECHAT_INBOX_OPERATOR_NODE_ID";
 var OPERATOR_NODE_TOKEN_ENV = "WECHAT_INBOX_OPERATOR_NODE_TOKEN";
 var OPERATOR_NODE_API_BASE_ENV = "WECHAT_INBOX_OPERATOR_NODE_API_BASE";
 var operatorMediaNodeModule = null;
+var operatorAsrScope = /* @__PURE__ */ Symbol("operator-asr-scope");
+var operatorAsrRuns = /* @__PURE__ */ new WeakMap();
+function createBoundOperatorNode(plugin) {
+  const { createOperatorMediaNode, readOperatorNodeConfig } = getOperatorMediaNodeModule();
+  const apiBase = readOperatorNodeConfig({ apiBase: plugin.settings.apiBase }).apiBase;
+  if (![OFFICIAL_SYNC_API_BASE, ...LEGACY_OFFICIAL_SYNC_API_BASES].includes(apiBase)) {
+    throw Object.assign(new Error("运营节点服务地址未确认"), { code: "OPERATOR_NODE_API_INVALID" });
+  }
+  return createOperatorMediaNode({
+    plugin,
+    apiBase,
+    async runLeasedLocalAsr(inputPath, options, check) {
+      check();
+      const key = {};
+      operatorAsrRuns.set(key, { plugin, inputPath, signal: options.signal, check });
+      try {
+        return await plugin.runOperatorLocalTranscription(inputPath, { ...options, [operatorAsrScope]: key });
+      } finally {
+        operatorAsrRuns.delete(key);
+      }
+    }
+  });
+}
+__name(createBoundOperatorNode, "createBoundOperatorNode");
+function operatorRun(plugin, path2, options) {
+  const key = options[operatorAsrScope];
+  if (!key) return null;
+  const run = operatorAsrRuns.get(key);
+  if (!run || run.plugin !== plugin || run.inputPath !== path2 || run.signal !== options.signal || run.signal.aborted) {
+    throw Object.assign(new Error("运营任务授权已失效"), { code: "LEASE_LOST" });
+  }
+  run.check();
+  return run;
+}
+__name(operatorRun, "operatorRun");
 function getOperatorMediaNodeModule() {
   if (!operatorMediaNodeModule) {
     operatorMediaNodeModule = require_operator_media_node();
@@ -26599,7 +27894,7 @@ var WECHAT_ARTICLE_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 var WECHAT_ARTICLE_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 var XIAOHONGSHU_SESSION_PARTITION = "persist:wechat-inbox-sync-xiaohongshu";
 var XIAOHONGSHU_MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-var PLUGIN_RUNTIME_VERSION = "1.4.64";
+var PLUGIN_RUNTIME_VERSION = "1.4.65";
 var PLUGIN_RUNTIME_BUILD_MARKER = "clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1";
 var LEGACY_OFFICIAL_SYNC_API_BASES = [
   "https://he02-d8gebzv050ed6c4ef-d350b93bf-1357443479.ap-shanghai.app.tcloudbase.com/sync"
@@ -27496,7 +28791,7 @@ function getLocalAsrInstallStatus(installRoot = getLocalAsrInstallRoot(), exists
   const senseVoiceReady = !isWindows && !isMac || exists(senseVoiceExe) && exists(senseVoiceModel) && exists(senseVoiceTokens) && exists(senseVoiceVad);
   const missingReasons = [];
   if (!hasTranscribeScript) missingReasons.push("转写脚本未找到，请重新安装/更新本地转写组件");
-  if (scriptVersionStatus.scriptOutdated) missingReasons.push("转写脚本过旧，请重新安装/更新本地转写组件");
+  else if (scriptVersionStatus.scriptOutdated) missingReasons.push("转写脚本过旧，请重新安装/更新本地转写组件");
   if (!hasWhisper) missingReasons.push("whisper 未找到，请重新安装/更新本地转写组件");
   if (!hasFfmpeg) missingReasons.push("ffmpeg 未找到，请重新安装/更新本地转写组件");
   if (!hasModel) missingReasons.push("模型文件未找到，请重新安装/更新本地转写组件");
@@ -27623,6 +28918,7 @@ ${explanation}` : "",
 __name(buildLocalAsrRunLogText, "buildLocalAsrRunLogText");
 function appendLocalAsrRunLog({
   installRoot = getLocalAsrInstallRoot(),
+  logPath = getLocalAsrRunLogPath(installRoot),
   status = "",
   command = "",
   inputPath = "",
@@ -27633,7 +28929,7 @@ function appendLocalAsrRunLog({
 } = {}) {
   try {
     fs.mkdirSync(installRoot, { recursive: true });
-    const logPath = getLocalAsrRunLogPath(installRoot);
+    if (!logPath) return "";
     const wrapperText = buildLocalAsrRunLogText({
       status,
       command,
@@ -27722,8 +29018,7 @@ function readSyncDiagnosticLog(installRoot = getLocalAsrInstallRoot()) {
   }
 }
 __name(readSyncDiagnosticLog, "readSyncDiagnosticLog");
-function readLocalAsrRunLog(installRoot = getLocalAsrInstallRoot()) {
-  const logPath = getLocalAsrRunLogPath(installRoot);
+function readLocalAsrRunLog(installRoot = getLocalAsrInstallRoot(), logPath = getLocalAsrRunLogPath(installRoot)) {
   try {
     if (!fs.existsSync(logPath)) return "";
     return fs.readFileSync(logPath, "utf8").slice(-8e3);
@@ -29521,7 +30816,7 @@ function isCloudFallbackTerminalRecord(record) {
   const metadata = record && record.metadata && typeof record.metadata === "object" ? record.metadata : {};
   if (!isCloudFallbackRecordGenerationCurrent(record) || !metadata.cloudFallbackJobId || isCloudFallbackPendingRecord(record)) return false;
   const status = String(metadata.cloudFallbackStatus || metadata.transcriptionStatus || "").trim().toLowerCase();
-  if (status === "no_speech" && metadata.platform === "X" && metadata.markdown && metadata.noSpeechEvidence === "cloud-confirmed-no-speech") return false;
+  if (status === "no_speech" && fallbackDeliveryId(record)) return false;
   if (!["no_speech", "failed", "needs_action", "cancelled"].includes(status)) return false;
   if (Object.prototype.hasOwnProperty.call(metadata, "cloudFallbackRecordRetryCount")) {
     return normalizeCloudFallbackRecordRetryCount(metadata.cloudFallbackRecordRetryCount) === getCloudFallbackRecordRetryCount(record);
@@ -29531,7 +30826,7 @@ function isCloudFallbackTerminalRecord(record) {
 __name(isCloudFallbackTerminalRecord, "isCloudFallbackTerminalRecord");
 function isCloudFallbackCompletedRecord(record) {
   const metadata = record && record.metadata && typeof record.metadata === "object" ? record.metadata : {};
-  return isCloudFallbackRecordGenerationCurrent(record) && Boolean(metadata.cloudFallbackJobId) && (String(metadata.transcriptionStatus || "").trim().toLowerCase() === "success" && Boolean(String(metadata.transcription || "").trim()) || metadata.platform === "X" && metadata.markdown && ["succeeded", "no_speech"].includes(metadata.cloudFallbackStatus));
+  return isCloudFallbackRecordGenerationCurrent(record) && Boolean(metadata.cloudFallbackJobId) && (metadata.cloudFallbackStatus === "no_speech" && !!fallbackDeliveryId(record) || String(metadata.transcriptionStatus || "").trim().toLowerCase() === "success" && Boolean(String(metadata.transcription || "").trim()) || metadata.platform === "X" && metadata.markdown && metadata.cloudFallbackStatus === "succeeded");
 }
 __name(isCloudFallbackCompletedRecord, "isCloudFallbackCompletedRecord");
 function getActiveCloudFallbackLifecycle(record) {
@@ -30057,6 +31352,11 @@ function downloadArrayBufferViaNode(url, headers = {}, options = {}, redirectCou
         fail(new Error("媒体下载大小超限"));
         return;
       }
+      if (options.requireFullBilibiliMedia) {
+        response.once("close", () => {
+          if (!settled) fail(createMediaDownloadInterruptedError());
+        });
+      }
       response.once("aborted", () => fail(createMediaDownloadInterruptedError()));
       response.once("error", (error) => fail(error && error.code ? error : createMediaDownloadInterruptedError()));
       response.on("data", (chunk) => {
@@ -30081,9 +31381,17 @@ function downloadArrayBufferViaNode(url, headers = {}, options = {}, redirectCou
         }
       });
       response.once("end", () => {
+        var _a;
         if (signal && signal.aborted) {
           finish(reject, createAbortError());
           return;
+        }
+        if (options.requireFullBilibiliMedia) {
+          const range = (_a = response.headers) == null ? void 0 : _a["content-range"];
+          if (!received || response.complete === false || total && received !== total || (response.statusCode === 206 || range) && range !== `bytes 0-${received - 1}/${received}`) {
+            fail(createMediaDownloadInterruptedError());
+            return;
+          }
         }
         const buffer = Buffer.concat(chunks);
         if (typeof options.onProgress === "function") {
@@ -33805,6 +35113,49 @@ function extractBilibiliProgressiveVideoUrlFromPlayurlPayload(payload) {
   return extractBilibiliProgressiveVideoUrlsFromPlayurlPayload(payload)[0] || "";
 }
 __name(extractBilibiliProgressiveVideoUrlFromPlayurlPayload, "extractBilibiliProgressiveVideoUrlFromPlayurlPayload");
+var BILIBILI_TRANSFER_ERRORS = /* @__PURE__ */ new Set([
+  "MEDIA_DOWNLOAD_INTERRUPTED",
+  "MEDIA_DOWNLOAD_TIMEOUT",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ESOCKETTIMEDOUT",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ECONNREFUSED",
+  "ENOTFOUND"
+]);
+function bilibiliMediaFailure(error) {
+  var _a, _b;
+  const status = getTransportErrorDiagnostic(error).status;
+  const code = String(error.code || "");
+  if (error.channelsStage === "download" && [401, 403, 412].includes(status) && !error.apiCode && !((_a = error.diagnostic) == null ? void 0 : _a.cloudFallback) && !error.cloudFallbackGateCode && !fallbackOutbox.excluded(error) && !isSetupRequired(error) && /^(?:HTTP_?(?:401|403|412)|MEDIA_DOWNLOAD_(?:FAILED|HTTP_ERROR)|)$/.test(code)) return "refresh";
+  if (error.retryable === false || ((_b = error.diagnostic) == null ? void 0 : _b.cloudFallback) || error.cloudFallbackGateCode || fallbackOutbox.excluded(error) || isSetupRequired(error) || /^(?:PRO_REQUIRED|UNAUTHORIZED|FORBIDDEN|PERMISSION_DENIED|EACCES|EPERM|ENOSPC|EROFS|ABORT_ERR|ERR_CANCELED|CLOUD_FALLBACK_.*|FALLBACK_.*|LOCAL_TRANSCRIPTION_.*_REQUIRED)$/.test(code) || /^(?:HTTP_4(?!08)\d\d|BILIBILI_HTTP_412|ERR_CERT_.*|CERT_.*|UNABLE_TO_VERIFY_LEAF_SIGNATURE)$/.test(code) || error.apiCode < 0 || status >= 400 && status < 500 && status !== 408) return "stop";
+  if (error.channelsStage && error.channelsStage !== "download") return "handoff";
+  if (status === 408 || [500, 502, 503, 504].includes(status) || isMediaDownloadInterruptedError(error) || BILIBILI_TRANSFER_ERRORS.has(code) || code === "BROWSER_TASK_TIMEOUT" || isMediaDownloadTimeoutError(error) || /socket hang up|premature close|\b(?:ECONNRESET|ETIMEDOUT|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_TIMED_OUT)\b/i.test(error.message || "")) return "retry";
+  return error.channelsStage === "download" ? "stop" : "handoff";
+}
+__name(bilibiliMediaFailure, "bilibiliMediaFailure");
+function bilibiliFailureSummary(error) {
+  const status = getTransportErrorDiagnostic(error).status;
+  const reason = BILIBILI_TRANSFER_ERRORS.has(error.code) || error.code === "LOCAL_ASR_FAILED" ? error.code : status >= 400 && status <= 599 ? "HTTP_" + status : "FAILED";
+  return "BILIBILI_" + (error.channelsStage === "download" ? "MEDIA_DOWNLOAD" : "TRANSCRIPTION") + ":" + reason;
+}
+__name(bilibiliFailureSummary, "bilibiliFailureSummary");
+async function boundedBilibiliPlayurl(task, signal, remainingMs = 2e4) {
+  throwIfAborted(signal);
+  const controller = new AbortController();
+  try {
+    return await runBrowserTaskWithTimeout(
+      waitForPromiseWithAbort(task(controller.signal), signal),
+      Math.min(2e4, remainingMs),
+      "Bilibili playurl"
+    );
+  } finally {
+    controller.abort();
+  }
+}
+__name(boundedBilibiliPlayurl, "boundedBilibiliPlayurl");
 function createBilibiliHttpError(stage, response = {}, apiCode = 0) {
   const httpStatus = Number(response && response.status) || 0;
   const businessCode = Number.isInteger(Number(apiCode)) ? Number(apiCode) : 0;
@@ -33848,7 +35199,11 @@ function appendBilibiliDiagnosticStage(diagnostic, {
     transport: String(transport || "unknown").slice(0, 64),
     host: getSafeUrlDiagnostic(url).host || "unknown-host",
     ok: ok === true,
-    ...error ? { error: { ...getTransportErrorDiagnostic(error), apiCode: Number.isInteger(error.apiCode) ? error.apiCode : 0 } } : {}
+    ...error ? { error: {
+      ...getTransportErrorDiagnostic(error),
+      ...isMediaDownloadInterruptedError(error) ? { reason: "connection" } : {},
+      apiCode: Number.isInteger(error.apiCode) ? error.apiCode : 0
+    } } : {}
   });
   diagnostic.stages = diagnostic.stages.slice(-24);
 }
@@ -41800,7 +43155,10 @@ function getRecordConversionWarning(record) {
   if (status === "link_saved") {
     return [errorMsg || "网页抓取未成功", diagnosticNotice, aiMetadataWarning].filter(Boolean).join("；");
   }
-  return [commentWarning, pdfExtractionWarning, aiMetadataWarning].filter(Boolean).join("；");
+  const xWarnings = [];
+  if (metadata.xTranslationIncomplete) xWarnings.push("X 原文已保存，逐句翻译未完成");
+  if (metadata.xImageWarnings || metadata.xImageDownloadFailures) xWarnings.push("X 部分图片未保存");
+  return [...xWarnings, commentWarning, pdfExtractionWarning, aiMetadataWarning].filter(Boolean).join("；");
 }
 __name(getRecordConversionWarning, "getRecordConversionWarning");
 var LocalComponentInstallConfirmModalBase = Modal || class {
@@ -42010,6 +43368,21 @@ function getKnownLocalComponentInstallFailureReason(rawMessage) {
   return "";
 }
 __name(getKnownLocalComponentInstallFailureReason, "getKnownLocalComponentInstallFailureReason");
+function localFallbackSetupHint(error) {
+  var _a;
+  if (os.platform() !== "linux" || !error) return "";
+  const code = "LOCAL_COMPONENT_SETUP_REQUIRED";
+  const decisions = [error.cloudFallback, (_a = error.diagnostic) == null ? void 0 : _a.cloudFallback].filter((v) => v != null);
+  if (!decisions.length && error.cloudFallbackGateCode !== code) return "";
+  if (error.cloudFallbackGateCode && error.cloudFallbackGateCode !== code) return "";
+  if (!decisions.every((v) => v.status === "not_submitted" && v.stage === "eligibility" && v.code === code)) return "";
+  const detail = selectFailureDetail(error);
+  const xhs = error.code === "XIAOHONGSHU_CONTENT_UNAVAILABLE" && detail === error.code;
+  if (!xhs && (![code, "TRANSCRIPTION_FAILED"].includes(error.code) || detail && detail !== code)) return "";
+  const reason = xhs ? failureMessage(error) : "";
+  return reason + "本机 Linux 未通过本地转写组件检查，本次未提交云端兜底。请在组件已就绪的 Windows 或 macOS 电脑上核对同步历史，无需在 Linux 上反复安装。";
+}
+__name(localFallbackSetupHint, "localFallbackSetupHint");
 function formatLocalComponentInstallFailureReason(error) {
   const rawMessage = String(error && (error.message || error) || "未知错误").trim();
   const knownReason = getKnownLocalComponentInstallFailureReason(rawMessage);
@@ -42054,6 +43427,8 @@ function normalizeLocalAsrFailure(error) {
   return next;
 }
 __name(normalizeLocalAsrFailure, "normalizeLocalAsrFailure");
+var windowsRunLog = require_windows_run_log();
+var resultPacketCodec = require_result_packet();
 var LOCAL_ASR_LOG_TOLERANCE_MARKER = "# wechat-inbox-log-write-tolerance-v1";
 function hardenLocalAsrRunLogScript(installRoot, platform = process.platform) {
   if (platform !== "win32") return "not-applicable";
@@ -42063,9 +43438,10 @@ function hardenLocalAsrRunLogScript(installRoot, platform = process.platform) {
   try {
     if (!fs.existsSync(scriptPath)) return "missing";
     const source = fs.readFileSync(scriptPath, "utf8");
-    if (source.includes(LOCAL_ASR_LOG_TOLERANCE_MARKER)) return "already";
+    const upgraded = windowsRunLog.upgrade(source);
+    if (upgraded === source || !upgraded && source.includes(LOCAL_ASR_LOG_TOLERANCE_MARKER)) return "already";
     if (!/Add-Content -LiteralPath \$RunLog -Encoding UTF8/.test(source)) return "unknown-script";
-    let patched = source.replace(
+    let patched = upgraded || source.replace(
       /Add-Content -LiteralPath \$RunLog -Encoding UTF8(?! -ErrorAction)/g,
       "Add-Content -LiteralPath $RunLog -Encoding UTF8 -ErrorAction SilentlyContinue"
     ).replace(
@@ -42073,16 +43449,24 @@ function hardenLocalAsrRunLogScript(installRoot, platform = process.platform) {
       "Set-Content -LiteralPath $RunLog -Encoding UTF8 -ErrorAction SilentlyContinue"
     );
     if (patched === source) return "unsupported";
-    patched = patched.replace(
+    if (!upgraded) patched = patched.replace(
       /(\$RunLog = Join-Path \$Root "transcribe-last\.log"\r?\n)/,
       `$1${LOCAL_ASR_LOG_TOLERANCE_MARKER}
 `
     );
-    const backupPath = `${scriptPath}.bak-log-tolerance`;
-    if (!fs.existsSync(backupPath)) fs.writeFileSync(backupPath, source, "utf8");
+    const backupPath = scriptPath + (upgraded ? ".bak-log-tolerance-v2" : ".bak-log-tolerance");
+    if (!fs.existsSync(backupPath)) fs.writeFileSync(backupPath, source, { encoding: "utf8", flag: "wx" });
     const tempPath = `${scriptPath}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tempPath, patched, "utf8");
-    fs.renameSync(tempPath, scriptPath);
+    fs.writeFileSync(tempPath, patched, { encoding: "utf8", flag: "wx" });
+    try {
+      if (fs.readFileSync(scriptPath, "utf8") !== source) return "changed";
+      fs.renameSync(tempPath, scriptPath);
+    } finally {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch (_) {
+      }
+    }
     return "patched";
   } catch (_error) {
     return "failed";
@@ -42178,6 +43562,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     diagnosticId,
     binding,
     error,
+    timeoutDecision,
     stage,
     retryCount,
     sourceUrl
@@ -42258,7 +43643,17 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     let technicalReport;
     try {
       technicalReport = buildFailureTechnicalReport({
-        error,
+        // Keep the existing lifecycle and event classification. Only the technical
+        // report carries the original local timeout alongside the submission gate.
+        error: timeoutDecision ? {
+          ...error,
+          name: error.name,
+          message: error.message,
+          stack: error.stack,
+          cause: error.cause,
+          code: "RECORD_PROCESSING_TIMEOUT",
+          diagnostic: { ...error.diagnostic, cloudFallback: timeoutDecision }
+        } : error,
         recordId: normalizedRecordId,
         attemptId,
         stage: diagnosticStage,
@@ -42463,11 +43858,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const operatorNodeConfigured = String(process.env[OPERATOR_NODE_ENABLED_ENV] || "").trim() === "1" && Boolean(String(process.env[OPERATOR_NODE_ID_ENV] || "").trim()) && Boolean(String(process.env[OPERATOR_NODE_TOKEN_ENV] || "").trim());
     if (operatorNodeConfigured) {
       try {
-        const { createOperatorMediaNode } = getOperatorMediaNodeModule();
-        this.operatorMediaNode = createOperatorMediaNode({
-          plugin: this,
-          apiBase: this.settings.apiBase
-        });
+        this.operatorMediaNode = createBoundOperatorNode(this);
         this.register(() => {
           if (this.operatorMediaNode && typeof this.operatorMediaNode.stop === "function") {
             return this.operatorMediaNode.stop();
@@ -43183,6 +44574,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     }
   }
   async writeCapturedWechatChannelsRecord(record, syncedAt, binding = null) {
+    var _a;
     const dateFolder = getDateFolderName(record.createdAt);
     const rootDir = normalizeConfiguredVaultPath(this.settings.inboxDir);
     const noteDir = normalizeVaultPath(this.settings.noteSaveMode === "root" ? rootDir : `${rootDir}/${dateFolder}`);
@@ -43209,6 +44601,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       recordId: getRecordId(record),
       filePath,
       title,
+      ...((_a = recordForMarkdown == null ? void 0 : recordForMarkdown.metadata) == null ? void 0 : _a.transcriptionSource) === "cloud-fallback" ? { deliveredByFallback: true } : {},
       conversionWarning: getRecordConversionWarning(recordForMarkdown)
     };
   }
@@ -43260,6 +44653,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     return payload;
   }
   async requestJson(path2, method = "GET", body = {}, binding = null, options = {}) {
+    var _a, _b;
     const signal = options.signal || null;
     throwIfAborted(signal);
     const fallbackToken = getPrimaryBoundToken(normalizeBindings(this.settings));
@@ -43286,6 +44680,8 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const isFeishuCloudRequest = /^\/feishu(?:\/|$)/.test(String(path2 || ""));
     const apiBaseForRequest = isFeishuCloudRequest ? FEISHU_OAUTH_SYNC_API_BASE : this.settings.apiBase;
     const requestPath = path2;
+    const resultRequest = method === "GET" && /^\/transcriptions\/fallback\/jobs\/[^/]+$/.test(path2);
+    const createResult = method === "POST" && path2 === "/transcriptions/fallback/jobs";
     const requestBody = body || {};
     const requestOptions = {
       url: `${trimTrailingSlash(apiBaseForRequest)}${requestPath}`,
@@ -43296,7 +44692,8 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         Authorization: `Bearer ${token}`,
         "X-Wechat-Inbox-Token": token,
         "X-Wechat-Inbox-Client-Id": this.settings.clientId,
-        Accept: "application/json",
+        ...resultRequest && Number.isSafeInteger(options.resultPart) ? { "X-Inbox-Result-Part": String(options.resultPart) } : {},
+        Accept: resultRequest || createResult ? "application/json, " + resultPacketCodec.accept : "application/json",
         "Content-Type": "application/json",
         ...options.noCache === true ? {
           "Cache-Control": "no-cache",
@@ -43386,6 +44783,23 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       }
       const requestError = createSyncApiRequestError(payload, response.status, message);
       throw requestError;
+    }
+    if ((resultRequest || createResult) && (((_a = payload == null ? void 0 : payload.data) == null ? void 0 : _a.resultPacket) || ((_b = payload == null ? void 0 : payload.data) == null ? void 0 : _b.resultParts))) {
+      if (options.resultPart != null) throw resultPacketCodec.failure();
+      const expected = resultRequest ? decodeURIComponent(path2.split("/").pop()) : payload.data.jobId;
+      if (createResult && body.recordId && payload.data.recordId !== body.recordId) throw resultPacketCodec.failure();
+      const codec = resultPacketCodec;
+      if (!/^[a-zA-Z0-9_-]{1,96}$/.test(expected)) throw codec.failure();
+      payload.data = payload.data.resultParts ? await codec.assemble(payload.data, expected, async (index) => {
+        const response2 = await this.requestJson(
+          "/transcriptions/fallback/jobs/" + expected,
+          "GET",
+          {},
+          binding,
+          { ...options, noCache: true, resultPart: index }
+        );
+        return response2.data;
+      }) : codec.decodeClient(payload.data, expected);
     }
     return payload;
   }
@@ -44394,7 +45808,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       throw createAbortError();
     }
     if (processingContext) processingContext.acceptedFallback = job;
-    if (job.status === "succeeded") {
+    if (["succeeded", "no_speech"].includes(job.status)) {
       throw createCloudFallbackPendingError(job, "", "云端结果已就绪，正在领取并保存到 Obsidian");
     }
     return job;
@@ -44717,6 +46131,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
           { noCache: true }
         );
         const data = payload && payload.data ? payload.data : payload;
+        if ((data == null ? void 0 : data.status) === "succeeded" && current.deliveryKey && data.deliveryKey && (data.jobId !== current.jobId || data.deliveryKey !== current.deliveryKey || current.recordId && current.recordId !== data.recordId || current.recordSourceFingerprint && data.recordSourceFingerprint !== current.recordSourceFingerprint || current.recordRetryCount != null && Number(data.recordRetryCount) !== current.recordRetryCount)) {
+          throw resultPacketCodec.failure();
+        }
         const refreshed = normalizeCloudFallbackJob({
           ...data,
           jobId: data && (data.jobId || data.id) || current.jobId,
@@ -44773,12 +46190,14 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const applyJobToRecord = /* @__PURE__ */ __name((record, job) => {
       const recordId = getRecordId(record);
       const metadata = record && record.metadata && typeof record.metadata === "object" ? record.metadata : {};
+      if (job.status === "no_speech" && String(metadata.transcription || "").trim()) return record;
       if (metadata.cloudFallbackJobId && metadata.cloudFallbackJobId !== job.jobId) {
         const previous = refreshedJobs.find((item) => item.jobId === metadata.cloudFallbackJobId);
         if (!sameCloudFallbackDelivery(previous, job)) return record;
       }
       const recordRetryCount = getCloudFallbackJobRecordRetryCount(job) === null ? getCloudFallbackRecordRetryCount(record) : getCloudFallbackJobRecordRetryCount(job);
-      const isContentJob = Boolean(job.content);
+      const verifiedSilent = silence.confirmedCloud(job) && /^[a-f0-9]{64}$/.test(job.deliveryKey || "") && job.recordSourceFingerprint && isCloudFallbackJobForRecord(job, record) && getCloudFallbackJobRecordRetryCount(job) !== null && job.recordId === recordId && (record.type === "file" && metadata.fileID || ["link", "text", "webpage"].includes(record.type));
+      const isContentJob = Boolean(job.content && (job.status !== "no_speech" || verifiedSilent));
       const nextMetadata = {
         ...metadata,
         cloudFallbackJobId: job.jobId,
@@ -44815,7 +46234,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
           transcriptOnly: true
         }
       };
-      if (job.content && (job.status === "succeeded" || job.sourceType === "x_url" && job.status === "no_speech")) {
+      if (isContentJob && (job.status === "succeeded" || job.sourceType === "x_url" && verifiedSilent)) {
         if (job.sourceType === "x_url") {
           Object.assign(nextMetadata, this.buildCloudFallbackContentRecord(record, job, { platform: "X" }).metadata);
         }
@@ -44843,6 +46262,17 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
         nextMetadata.transcription = "";
         nextMetadata.transcriptionStatus = "no_speech";
         nextMetadata.conversionStatus = "no_speech";
+        if (verifiedSilent) {
+          Object.assign(nextMetadata, {
+            noSpeechEvidence: "cloud-confirmed-no-speech",
+            cloudFallbackResultKind: "no_speech",
+            transcriptionSource: "cloud-fallback",
+            conversionError: "",
+            transcriptionError: ""
+          });
+          return { ...record, metadata: nextMetadata };
+        }
+        nextMetadata.noSpeechEvidence = "";
         nextMetadata.transcriptionError = job.error && job.error.message || "云端未检测到语音";
       } else if (isCloudFallbackJobPending(job)) {
         nextMetadata.transcriptionStatus = "pending";
@@ -44991,7 +46421,7 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     return actionMessage;
   }
   async downloadArrayBuffer(url, headers = {}, options = {}) {
-    if (options.allowRedirect || options.signal || typeof options.onProgress === "function") {
+    if (options.requireFullBilibiliMedia || options.allowRedirect || options.signal || typeof options.onProgress === "function") {
       return downloadArrayBufferViaNode(url, headers, options);
     }
     try {
@@ -46097,6 +47527,8 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
     const status = this.getLocalAsrInstallStatus(installRoot, platform);
     const ocrStatus = this.getLocalOcrInstallStatus();
     const logText = readLocalAsrInstallLog(installRoot);
+    const scriptMissing = !status.hasTranscribeScript;
+    const scriptCompatibility = scriptMissing ? "未安装" : status.scriptOutdated ? "不可用" : status.scriptUpgradeRecommended ? "兼容可用，建议升级" : "当前版本";
     const runLogText = options.installationOnly ? "" : asrRecovery.readDiagnosticLog(getLocalAsrRunLogPath(installRoot));
     const syncLogText = options.installationOnly ? "" : readSyncDiagnosticLog(installRoot);
     const lastSyncText = !options.installationOnly && this.lastSyncDiagnostic ? JSON.stringify(this.lastSyncDiagnostic, null, 2) : "";
@@ -46110,9 +47542,9 @@ var _WechatObsidianInboxPlugin = class _WechatObsidianInboxPlugin extends Plugin
       `安装目录：${status.installRoot}`,
       `转写脚本：${status.transcribeScript}`,
       `脚本存在：${status.hasTranscribeScript ? "是" : "否"}`,
-      `脚本版本：${status.scriptOutdated ? "过旧，请重新安装本地转写组件" : status.scriptVersion}`,
-      `脚本过旧：${status.scriptOutdated ? "是" : "否"}`,
-      `脚本兼容状态：${status.upgradeRecommended ? "兼容可用，建议升级" : status.scriptOutdated ? "不可用" : "当前版本"}`,
+      `脚本版本：${scriptMissing ? "未安装" : status.scriptOutdated ? "过旧，请重新安装本地转写组件" : status.scriptVersion}`,
+      `脚本过旧：${scriptMissing ? "不适用" : status.scriptOutdated ? "是" : "否"}`,
+      `脚本兼容状态：${scriptCompatibility}`,
       `whisper：${status.hasWhisper ? "是" : "否"}`,
       `whisper 路径：${status.whisperPath || "未找到"}`,
       `ffmpeg：${status.hasFfmpeg ? "是" : "否"}`,
@@ -46499,7 +47931,7 @@ ${installation}`, "sync-install-diagnostic.txt");
    */
   buildCloudFallbackContentRecord(record, job, { url = "", platform = "" } = {}) {
     const content = job && job.content;
-    if (!content) return record;
+    if (!content || job.status === "no_speech" && !silence.confirmedCloud(job)) return record;
     const metadata = record && record.metadata && typeof record.metadata === "object" ? record.metadata : {};
     const cloudImages = Array.isArray(content.imageUrls) ? content.imageUrls : [];
     const localImages = Array.isArray(metadata.imageUrls) ? metadata.imageUrls : [];
@@ -48150,7 +49582,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     this.__systemFfmpegPath = resolved;
     return resolved;
   }
-  async transcodeCloudFallbackMediaToMp3(inputPath, { signal = null } = {}) {
+  async transcodeCloudFallbackMediaToMp3(inputPath, { signal = null, aacSamples } = {}) {
     throwIfAborted(signal);
     const normalizedPath = String(inputPath || "").trim();
     if (!normalizedPath || !fs.existsSync(normalizedPath)) {
@@ -48210,6 +49642,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             "1",
             "-ar",
             "16000",
+            ...Number.isSafeInteger(aacSamples) && aacSamples > 0 ? ["-map", "0:a:0", "-af", `atrim=end_sample=${aacSamples}`] : [],
             "-codec:a",
             "libmp3lame",
             "-b:a",
@@ -49051,6 +50484,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
   }
   async uploadWorkerMediaForJob(inputPath, job, {
     signal = null,
+    aacSamples,
     onProgress = null,
     workerConfig = null,
     request = null,
@@ -49068,7 +50502,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     const operatorNodeApi = getOperatorMediaNodeModule();
     throwIfAborted(signal);
-    const preparedMedia = await this.transcodeCloudFallbackMediaToMp3(inputPath, { signal });
+    const preparedMedia = await this.transcodeCloudFallbackMediaToMp3(inputPath, { signal, aacSamples });
     const lease = {
       jobId: String(job && job.jobId || "").trim(),
       attemptId: String(job && job.attemptId || "").trim(),
@@ -49139,6 +50573,51 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const nativeStatus = operatorLinuxAsr.status();
     return nativeStatus.ready ? nativeStatus : this.getLocalAsrInstallStatus();
   }
+  getOperatorRuntimeFingerprint() {
+    var _a;
+    try {
+      const linux = operatorLinuxAsr.configuration();
+      const status = linux || this.getOperatorLocalAsrInstallStatus();
+      if (!linux && (status == null ? void 0 : status.ready) !== true) return "";
+      const files = linux ? [linux.executablePath, linux.modelPath, linux.ffmpegPath] : [status.modelPath, status.whisperPath, status.ffmpegPath];
+      let script = "";
+      if (!linux) {
+        const source = fs.readFileSync(status.transcribeScript, "utf8");
+        const effective = process.platform === "win32" ? windowsRunLog.upgrade(source) || source : source;
+        script = getLocalAsrScriptIdentityHash(effective);
+      }
+      if (!linux && status.senseVoiceReady && ["win32", "darwin"].includes(process.platform)) {
+        const dir = path.join(status.installRoot, "sensevoice-native");
+        files.push(
+          path.join(dir, "bin", "sherpa-onnx-vad-with-offline-asr" + (process.platform === "win32" ? ".exe" : "")),
+          path.join(dir, "models", "sensevoice", "model.int8.onnx"),
+          path.join(dir, "models", "sensevoice", "tokens.txt"),
+          path.join(dir, "models", "silero_vad.onnx")
+        );
+      }
+      const stamps = files.map((file) => {
+        const st = fs.statSync(file, { bigint: true });
+        if (!st.isFile()) throw Error("ASR_RUNTIME_UNAVAILABLE");
+        return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":");
+      });
+      const provider = !linux && ((_a = this.settings) == null ? void 0 : _a.aiCorrectionEnabled) !== false ? resolveCorrectionProvider(this.settings || {}) : null;
+      const endpoint = provider ? new URL(provider.url) : null;
+      if (endpoint && (endpoint.username || endpoint.password || endpoint.search || endpoint.hash)) return "";
+      return asrRecovery.fingerprint([
+        process.platform,
+        linux == null ? void 0 : linux.moduleHash,
+        linux == null ? void 0 : linux.dependencyHash,
+        script,
+        stamps,
+        provider == null ? void 0 : provider.name,
+        provider == null ? void 0 : provider.model,
+        endpoint == null ? void 0 : endpoint.origin,
+        endpoint == null ? void 0 : endpoint.pathname
+      ]);
+    } catch (_) {
+      return "";
+    }
+  }
   async runOperatorLocalTranscription(inputPath, options = {}) {
     if (!this.isOperatorLocalAsrAvailable()) {
       const error = new Error("负责人本地转写正忙，运营节点暂不领取本地转写任务");
@@ -49150,7 +50629,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     this.localAsrMutexOwner = mutexToken;
     this.operatorLocalAsrActive = true;
     try {
-      if (operatorLinuxAsr.status().ready) return await operatorLinuxAsr.transcribe(inputPath, { signal: options.signal });
+      const scope = operatorRun(this, inputPath, options);
+      if (operatorLinuxAsr.status().ready) {
+        if (!scope) await this.ensureLocalTranscriptionAccess();
+        throwIfAborted(options.signal);
+        return await operatorLinuxAsr.transcribe(inputPath, { signal: options.signal });
+      }
       return await this.runLocalTranscription(inputPath, {
         ...options,
         inputPath,
@@ -49246,6 +50730,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           if (isAbortError(error)) error = Object.assign(new Error("本地转写超时"), { code: "RECORD_PROCESSING_TIMEOUT" });
         }
         if (isAbortError(error) && !isRetryableTranscriptionError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted)) throw createAbortError();
+        if ((error == null ? void 0 : error.code) === "TRANSCRIPTION_NO_SPEECH" && !silence.confirmed(error)) error = silence.emptyError();
+        if (options.bilibiliDownloadBudget && !fallbackOutbox.watchdog(localOptions.signal)) throw error;
         const xiaohongshuSourceUrl = String(options.sourceUrl || "").trim();
         const isXiaohongshuFailure = isXiaohongshuUrl(xiaohongshuSourceUrl) || isXiaohongshuMediaUrl(audioUrl) || isRetryableXiaohongshuContentError(error);
         const sourceUrl = String(options.sourceUrl || "").trim();
@@ -49582,7 +51068,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
   }
   async runLocalTranscriptionCore(audioUrl, options = {}) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q;
     if (this.operatorLocalAsrActive === true && options.operatorNode !== true) {
       const error = new Error("本机运营节点正在进行本地转写，请稍后重试");
       error.code = "LOCAL_ASR_BUSY";
@@ -49598,19 +51084,26 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       stage: "transcribe",
       code: options.reason || "sync"
     });
+    const scope = operatorRun(this, audioUrl, options);
     try {
-      await this.ensureLocalComponentReadyForUse("音视频转写", {
-        reason: "first-use",
-        requireAsr: true,
-        requireOcr: false
-      });
+      if (scope) {
+        if (options.inputPath !== audioUrl || ((_c = this.getLocalAsrInstallStatus()) == null ? void 0 : _c.ready) !== true) {
+          throw Object.assign(new Error("运营转写组件未就绪"), { code: "OPERATOR_ASR_HANDLER_UNAVAILABLE" });
+        }
+      } else {
+        await this.ensureLocalComponentReadyForUse("音视频转写", {
+          reason: "first-use",
+          requireAsr: true,
+          requireOcr: false
+        });
+      }
     } catch (error) {
       error.transcriptionSetupRequired = true;
       throw error;
     }
     try {
       const readiness = this.getLocalTranscriptionComponentReadiness();
-      if (!readiness.resolverStatus || readiness.resolverStatus.ready !== true) {
+      if (!scope && (!readiness.resolverStatus || readiness.resolverStatus.ready !== true)) {
         await this.installLocalTranscriptionComponents({
           reason: "transcription-first-use",
           readiness,
@@ -49681,7 +51174,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           try {
             manifest = await this.getAuthorizedLocalComponentManifest("asr");
           } catch (error) {
-            if (isAbortError(error) || ((_c = options.signal) == null ? void 0 : _c.aborted)) throw error;
+            if (isAbortError(error) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw error;
             const reason = String(error && (error.code || error.message) || "authorization-unavailable").slice(0, 120);
             throw new Error(`macOS 12–13.2 Intel 转写兼容组件尚未就绪（${reason}）；为避免再次调用已确认不兼容的旧引擎，本次转写已停止。请稍后重试；若持续失败，请更新插件后联系支持。`);
           }
@@ -49694,7 +51187,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           try {
             response = await requestUrl({ url: compatAssets[0].downloadUrl, method: "GET" });
           } catch (error) {
-            if (isAbortError(error) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw error;
+            if (isAbortError(error) || ((_e = options.signal) == null ? void 0 : _e.aborted)) throw error;
             throw new Error("macOS Intel 转写兼容组件下载失败；本次转写已停止，未启动旧引擎。请稍后重试；若持续失败，请更新插件后联系支持。");
           }
           if (!response || !Number.isInteger(response.status) || response.status < 200 || response.status >= 300 || !response.arrayBuffer) {
@@ -49785,8 +51278,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
     }, "requestAbort");
     const cancelLocal = /* @__PURE__ */ __name(() => requestAbort("upstream_abort"), "cancelLocal");
-    (_e = options.signal) == null ? void 0 : _e.addEventListener("abort", cancelLocal, { once: true });
-    if ((_f = options.signal) == null ? void 0 : _f.aborted) cancelLocal();
+    (_f = options.signal) == null ? void 0 : _f.addEventListener("abort", cancelLocal, { once: true });
+    if ((_g = options.signal) == null ? void 0 : _g.aborted) cancelLocal();
     this.currentTranscriptionAbortController = abortController;
     this.currentTranscriptionAbortRequest = requestAbort;
     this.currentTranscriptionContext = {
@@ -49797,6 +51290,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     };
     this.setTranscriptionStopAvailable(true);
     let progressTimer = null;
+    const runLogs = windowsRunLog.createLogs(installRoot, platform === "win32" && scriptSource.includes(windowsRunLog.marker) && (commandTemplate === getDefaultLocalTranscriptionCommand("win32") || extractLocalAsrInstallRootFromCommand(commandTemplate, platform) === installRoot));
     let lastProgressKey = "";
     const getFreshAttemptLog = /* @__PURE__ */ __name((attemptNumber, currentLog) => {
       const text = String(currentLog || "");
@@ -49809,10 +51303,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       var _a2;
       if (options.operatorNode && ((_a2 = this.localAsrWaiters) == null ? void 0 : _a2.size)) return;
       const activeAttempt = activeAttemptNumber;
-      const runLog = activeAttempt === null ? "" : readLocalAsrRunLog(installRoot);
+      const runLog = activeAttempt === null ? "" : readLocalAsrRunLog(installRoot, runLogs.path());
       const logFreshness = activeAttempt === null ? "unavailable" : asrRecovery.diagnosticLogFreshness(
         attemptLogBaseline.get(activeAttempt),
-        asrRecovery.snapshotDiagnosticLog(getLocalAsrRunLogPath(installRoot))
+        asrRecovery.snapshotDiagnosticLog(runLogs.path())
       );
       const freshAttemptLog = logFreshness === "fresh" ? getFreshAttemptLog(activeAttempt, runLog) : "";
       const parsedProgress = logFreshness === "fresh" ? parseLocalAsrProgressLog(freshAttemptLog) : null;
@@ -49910,6 +51404,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           sourceUrl: options.sourceUrl || options.url || "",
           decryptKey: options.decryptKey || options.wechatChannelsDecodeKey || "",
           signal: abortController.signal,
+          ...options.bilibiliDownloadBudget ? { bilibiliDownloadBudget: options.bilibiliDownloadBudget } : {},
           ...Number(options.maxBytes) > 0 ? { maxBytes: Math.min(MAX_CLOUD_FALLBACK_MEDIA_BYTES, Number(options.maxBytes)) } : {},
           onMediaDownloadDiagnostic: options.onMediaDownloadDiagnostic,
           onProgress: /* @__PURE__ */ __name((progress = {}) => {
@@ -49927,7 +51422,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         });
       }
       throwIfAborted(abortController.signal);
-      (_g = options.onOperatorTranscribing) == null ? void 0 : _g.call(options, true);
+      (_h = options.onOperatorTranscribing) == null ? void 0 : _h.call(options, true);
       throwIfAborted(abortController.signal);
       session.inputIdentity.media = await asrDiagnosticEvidence.captureMediaIdentityAsync(inputPath, {
         durationHintSeconds: options.durationSeconds
@@ -49967,7 +51462,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
               session.abort.originalSignal = error.signal || "";
             }
           }
-          const logPath = getLocalAsrRunLogPath(installRoot);
+          const logPath = runLogs.path();
           const freshnessSnapshot = asrRecovery.snapshotDiagnosticLog(logPath);
           const logFreshness = asrRecovery.diagnosticLogFreshness(attemptLogBaseline.get(attemptNumber), freshnessSnapshot);
           const attemptLog = logFreshness === "fresh" ? asrRecovery.readDiagnosticLog(logPath) : "";
@@ -50029,7 +51524,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           session.activeAttempt = { attempt: attemptNumber, runningCheckpoints: [] };
           throwIfAborted(abortController.signal);
           attemptStartedAt.set(attemptNumber, (/* @__PURE__ */ new Date()).toISOString());
-          const attemptLogPath = getLocalAsrRunLogPath(installRoot);
+          runLogs.begin();
+          const attemptLogPath = runLogs.path();
           attemptLogBaseline.set(attemptNumber, asrRecovery.snapshotDiagnosticLog(attemptLogPath));
           attemptLogBaselineText.set(attemptNumber, asrRecovery.readDiagnosticLog(attemptLogPath));
           if (attempt > 1) {
@@ -50052,6 +51548,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           attemptStartupGuards.set(attemptNumber, startupGuard);
           let child;
           let executionCompleted = false;
+          if (scope) scope.check();
           try {
             child = asrTimeoutProcessGroup.execWithAsrTimeout(startupGuard.enabled ? startupGuard.command : command, {
               startupGuard,
@@ -50059,7 +51556,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
               maxBuffer: 50 * 1024 * 1024,
               windowsHide: true,
               detached: process.platform === "darwin",
-              env: { ...process.env, WECHAT_INBOX_ASR_CPU_ONLY: cpu2 ? "1" : "0" }
+              env: { ...process.env, ...runLogs.env(), WECHAT_INBOX_ASR_CPU_ONLY: cpu2 ? "1" : "0" }
             }, (error, stdout2, stderr2) => {
               var _a3;
               stopProgressPolling();
@@ -50079,8 +51576,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
                   wrapped.cleanupStatus = ["group_cleanup_attempted", "direct_child_fallback", "process_already_exited", "failed"].includes(error.cleanupStatus) ? error.cleanupStatus : "unknown";
                   wrapped.cleanupError = /^[A-Za-z0-9_.-]{1,64}$/.test(error.cleanupError || "") ? error.cleanupError : "";
                 }
-                const logFreshness = asrRecovery.diagnosticLogFreshness(attemptLogBaseline.get(attemptNumber), asrRecovery.snapshotDiagnosticLog(getLocalAsrRunLogPath(installRoot)));
-                const wrappedLog = logFreshness === "fresh" ? getFreshAttemptLog(attemptNumber, readLocalAsrRunLog(installRoot)) : "";
+                const logFreshness = asrRecovery.diagnosticLogFreshness(attemptLogBaseline.get(attemptNumber), asrRecovery.snapshotDiagnosticLog(runLogs.path()));
+                const wrappedLog = logFreshness === "fresh" ? getFreshAttemptLog(attemptNumber, readLocalAsrRunLog(installRoot, runLogs.path())) : "";
                 wrapped.asrStage = error.code === "ASR_STARTUP_TIMEOUT" ? "transcribe_startup" : logFreshness === "fresh" ? ((_a3 = parseLocalAsrProgressLog(wrappedLog)) == null ? void 0 : _a3.stage) || "" : "";
                 reject(wrapped);
                 return;
@@ -50243,22 +51740,24 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       if (managed && cpu && !qualityRetried) asrRecovery.saveCpuPreference(installRoot, runtimeFingerprint);
       appendLocalAsrRunLog({
         installRoot,
-        status: "success",
-        command,
-        inputPath,
-        outputPath,
-        stdout,
-        stderr
+        ...runLogs.wrapper({
+          status: "success",
+          command,
+          inputPath,
+          outputPath,
+          stdout,
+          stderr
+        })
       });
       const rawTranscriptionSegments = await readTranscriptSegmentsSidecar(outputPath);
       const engineState = await readTranscriptEngineSidecar(outputPath);
       if (engineState && engineState.fallback) {
-        (_h = this.localAsrTelemetry) == null ? void 0 : _h.track("fallback_started", {
+        (_i = this.localAsrTelemetry) == null ? void 0 : _i.track("fallback_started", {
           engine: "whisper",
           stage: "fallback",
           code: engineState.reason || "SENSEVOICE_FALLBACK"
         });
-        (_i = this.localAsrTelemetry) == null ? void 0 : _i.track("fallback_succeeded", {
+        (_j = this.localAsrTelemetry) == null ? void 0 : _j.track("fallback_succeeded", {
           engine: "whisper",
           stage: "fallback",
           code: engineState.reason || "SENSEVOICE_FALLBACK"
@@ -50271,7 +51770,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
       const finalTranscription = corrected.transcription;
       const transcriptionSegments = Array.isArray(corrected.transcriptionSegments) ? corrected.transcriptionSegments : rawTranscriptionSegments;
-      (_j = this.localAsrTelemetry) == null ? void 0 : _j.track("transcribe_succeeded", {
+      (_k = this.localAsrTelemetry) == null ? void 0 : _k.track("transcribe_succeeded", {
         engine: engineState && engineState.engine === "sensevoice-python" ? "sensevoice" : engineState && engineState.engine || telemetryEngine,
         stage: "transcribe",
         durationMs: Date.now() - telemetryStartedAt,
@@ -50284,33 +51783,50 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         ...localResult.qualityWarning ? { qualityWarning: localResult.qualityWarning } : {}
       } : finalTranscription;
     } catch (error) {
-      (_k = this.localAsrTelemetry) == null ? void 0 : _k.track("transcribe_failed", {
-        engine: telemetryEngine,
-        stage: error && error.channelsStage || "transcribe",
-        code: error && error.code || "TRANSCRIPTION_FAILED",
-        durationMs: Date.now() - telemetryStartedAt
-      });
-      try {
-        const engineState = await readTranscriptEngineSidecar(outputPath);
-        if (engineState && engineState.fallback) {
-          (_l = this.localAsrTelemetry) == null ? void 0 : _l.track("fallback_started", {
-            engine: "whisper",
-            stage: "fallback",
-            code: engineState.reason || "SENSEVOICE_FALLBACK"
-          });
-          (_m = this.localAsrTelemetry) == null ? void 0 : _m.track("fallback_failed", {
-            engine: "whisper",
-            stage: "fallback",
-            code: error && error.code || "FALLBACK_FAILED"
-          });
+      const markerOnly = silence.confirmed(error) && error.noSpeechEvidence === "non-speech-markers";
+      const originalFile = options.source === "file-attachment" && !!options.fileID && options.originalMp4;
+      const streamMissing = originalFile && /ffmpeg (?:normalize )?failed with exit code|does not contain any stream|matches no streams/i.test(String((error == null ? void 0 : error.message) || "") + " " + String((error == null ? void 0 : error.stderr) || ""));
+      const blank = error.code === "TRANSCRIPTION_EMPTY_OUTPUT" || /Whisper did not generate transcript text/i.test(error.message || "");
+      if (channelsStage === "transcribe" && !abortController.signal.aborted && !isAbortError(error) && !asrRecovery.isMacNativeCrash(error) && (blank || markerOnly || streamMissing)) {
+        const proof = await silence.probe(options.originalMediaPath || inputPath, installStatus.ffmpegPath, {
+          signal: abortController.signal,
+          standalone: !!originalFile,
+          markers: markerOnly,
+          matchesOriginal: originalFile ? options.matchesOriginal : null
+        });
+        if (abortController.signal.aborted || ((_l = options.signal) == null ? void 0 : _l.aborted)) error = createAbortError();
+        else if (proof && (!streamMissing || proof === "verified-no-audio-track")) error = silence.silentError(proof);
+        else if (markerOnly) error = silence.emptyError();
+      }
+      if (!silence.confirmed(error)) {
+        (_m = this.localAsrTelemetry) == null ? void 0 : _m.track("transcribe_failed", {
+          engine: telemetryEngine,
+          stage: error && error.channelsStage || "transcribe",
+          code: error && error.code || "TRANSCRIPTION_FAILED",
+          durationMs: Date.now() - telemetryStartedAt
+        });
+        try {
+          const engineState = await readTranscriptEngineSidecar(outputPath);
+          if (engineState && engineState.fallback) {
+            (_n = this.localAsrTelemetry) == null ? void 0 : _n.track("fallback_started", {
+              engine: "whisper",
+              stage: "fallback",
+              code: engineState.reason || "SENSEVOICE_FALLBACK"
+            });
+            (_o = this.localAsrTelemetry) == null ? void 0 : _o.track("fallback_failed", {
+              engine: "whisper",
+              stage: "fallback",
+              code: error && error.code || "FALLBACK_FAILED"
+            });
+          }
+        } catch (_) {
         }
-      } catch (_) {
       }
       error.channelsStage = error.channelsStage || channelsStage;
       session.status = isAbortError(error) ? "cancelled" : error.code === "TRANSCRIPTION_NO_SPEECH" ? "no_speech" : "failed";
       if (asrRecovery.isMacNativeCrash(error)) error.message = `本地转写引擎崩溃${session.attempts.length > 1 ? "，CPU 兼容重试仍失败" : ""}；请复制诊断信息。${error.message}`;
       if (isAbortError(error)) {
-        if ((_n = options.signal) == null ? void 0 : _n.aborted) throw createAbortError();
+        if ((_p = options.signal) == null ? void 0 : _p.aborted) throw createAbortError();
         if (session.abort.source === "user_stop") {
           throw createRetryableTranscriptionError("收到停止转写请求");
         }
@@ -50318,20 +51834,24 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
       appendLocalAsrRunLog({
         installRoot,
-        status: session.status,
-        command,
-        inputPath,
-        outputPath,
-        stdout: error && error.stdout ? error.stdout : "",
-        stderr: error && error.stderr ? error.stderr : "",
-        error: error && error.message ? error.message : String(error || "")
+        ...runLogs.wrapper({
+          status: session.status,
+          command,
+          inputPath,
+          outputPath,
+          stdout: error && error.stdout ? error.stdout : "",
+          stderr: error && error.stderr ? error.stderr : "",
+          error: error && error.message ? error.message : String(error || "")
+        })
       });
       throw error;
     } finally {
-      (_o = options.signal) == null ? void 0 : _o.removeEventListener("abort", cancelLocal);
+      (_q = options.signal) == null ? void 0 : _q.removeEventListener("abort", cancelLocal);
       session.finishedAt = (/* @__PURE__ */ new Date()).toISOString();
       session.freeMemoryBytesAfter = os.freemem();
       stopProgressPolling();
+      runLogs.publish();
+      runLogs.discard();
       this.currentTranscriptionAbortController = null;
       this.currentTranscriptionAbortRequest = null;
       this.currentTranscriptionProcess = null;
@@ -50433,7 +51953,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         await transfer("node-http-file", xVideoDownload.nodeFetch);
       } catch (error) {
         if (isAbortError(error) || ((_a = options.signal) == null ? void 0 : _a.aborted)) throw createAbortError();
-        if (["X_MEDIA_DISK_SPACE_LOW", "X_MEDIA_DISK_CHECK_UNAVAILABLE", "EEXIST"].includes(error.code) || /^X_MEDIA_HTTP_(401|403|404|410)$/.test(error.code || "") || Date.now() >= deadline) throw error;
+        if (["X_MEDIA_DISK_SPACE_LOW", "X_MEDIA_DISK_CHECK_UNAVAILABLE", "EEXIST"].includes(error.code) || /^X_MEDIA_HTTP_(401|403|404|410|412|429)$/.test(error.code || "") || Number(error.status) === 429 || Date.now() >= deadline) throw error;
         const remote = getElectronRemote();
         session = (_b = remote == null ? void 0 : remote.session) == null ? void 0 : _b.fromPartition("x-video-" + crypto.randomBytes(12).toString("hex"));
         if (!(session == null ? void 0 : session.fetch)) throw error;
@@ -50475,12 +51995,13 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
   }
   async downloadMediaToTempFile(audioUrl, options = {}) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     if (xVideoDownload.validMediaUrl(audioUrl)) return this.downloadXMediaToTempFile(audioUrl, options);
     const isXMedia = xVideoDownload.validMediaUrl(audioUrl);
     const resolvedUrl = !isXMedia && !options.channelsProviderMedia && shouldResolveMediaDownloadUrl(audioUrl) ? await resolveRedirectUrl(audioUrl, 5, "GET", options.signal) : audioUrl;
     throwIfAborted(options.signal);
-    const mediaDownloadDeadlineAt = Date.now() + 15 * 60 * 1e3;
+    const mediaDownloadDeadlineAt = ((_a = options.bilibiliDownloadBudget) == null ? void 0 : _a.deadlineAt) || Date.now() + 15 * 60 * 1e3;
+    if (options.bilibiliDownloadBudget) options.bilibiliDownloadBudget.deadlineAt = mediaDownloadDeadlineAt;
     const getMediaDownloadRequestOptions = /* @__PURE__ */ __name(() => {
       const remainingMs = mediaDownloadDeadlineAt - Date.now();
       if (remainingMs <= 0) throw createMediaDownloadTimeoutError("total");
@@ -50489,6 +52010,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         ...options.channelsProviderMedia ? { allowRedirect: isChannelsProviderMediaUrl } : {},
         signal: options.signal,
         onProgress: options.onProgress,
+        ...options.bilibiliDownloadBudget ? { requireFullBilibiliMedia: true } : {},
         idleTimeoutMs: 9e4,
         totalTimeoutMs: remainingMs,
         timeout: Math.max(100, Math.min(3e4, remainingMs)),
@@ -50584,10 +52106,10 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         getMediaDownloadRequestOptions()
       ));
     } catch (error) {
-      if (isAbortError(error) || ((_a = options.signal) == null ? void 0 : _a.aborted)) throw createAbortError();
+      if (isAbortError(error) || ((_b = options.signal) == null ? void 0 : _b.aborted)) throw createAbortError();
       if (isXMedia && !["MEDIA_TOO_LARGE", "DOWNLOAD_TOO_LARGE"].includes(error.code)) {
         const remote = getElectronRemote();
-        const session = (_b = remote == null ? void 0 : remote.session) == null ? void 0 : _b.fromPartition("x-video-" + crypto.randomBytes(12).toString("hex"));
+        const session = (_c = remote == null ? void 0 : remote.session) == null ? void 0 : _c.fromPartition("x-video-" + crypto.randomBytes(12).toString("hex"));
         if (!(session == null ? void 0 : session.fetch)) throw error;
         try {
           downloadedArrayBuffer = await runDownloadAttempt("x-isolated-session", false, () => xVideoDownload.downloadXVideo(
@@ -50617,7 +52139,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             downloadedArrayBuffer = await runDownloadAttempt(transport, false, task);
             break;
           } catch (attemptError) {
-            if (isAbortError(attemptError) || ((_c = options.signal) == null ? void 0 : _c.aborted)) throw createAbortError();
+            if (isAbortError(attemptError) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw createAbortError();
             lastError = attemptError;
           }
         }
@@ -50626,7 +52148,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           try {
             refreshedUrls = await refreshXiaohongshuMediaUrlsWithinBudget();
           } catch (refreshError) {
-            if (isAbortError(refreshError) || ((_d = options.signal) == null ? void 0 : _d.aborted)) throw createAbortError();
+            if (isAbortError(refreshError) || ((_e = options.signal) == null ? void 0 : _e.aborted)) throw createAbortError();
             if (isXiaohongshuRateLimitError(refreshError)) throw refreshError;
             lastError = refreshError;
           }
@@ -51161,6 +52683,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
       if (isAudioVideoAttachmentExt(fileExt)) {
         try {
+          if (!byteLength) throw new Error("附件为空，无法验证媒体");
+          if (isRecognizedNoSpeechMetadata(metadata) && fallbackDeliveryId(record)) return { ...record, metadata: nextMetadata };
           this.showSyncProgress({ ...progress, stage: "transcribing", title: fileName });
           const result = await this.runConfiguredTranscription(tempFileURL, {
             binding,
@@ -51169,6 +52693,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             recordId: getRecordId(record),
             retryCount: record.retryCount,
             title,
+            originalMp4: fileExt === "mp4",
+            matchesOriginal: /* @__PURE__ */ __name(async (file) => {
+              const hash = crypto.createHash("sha256");
+              for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+              return hash.digest("hex") === crypto.createHash("sha256").update(nodeBuffer).digest("hex");
+            }, "matchesOriginal"),
             source: "file-attachment",
             forceLocal: metadata.transcriptionMode === "local",
             durationSeconds: Math.max(60, Math.ceil((Number(metadata.duration) || 0) / 1e3) || 60)
@@ -51191,6 +52721,15 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           nextMetadata.aiMetadataSource = nextMetadata.aiMetadataSource || transcriptProperties.aiMetadataSource;
           nextMetadata.contentCategory = nextMetadata.contentCategory || (["mp4", "mov", "m4v"].includes(fileExt) ? "视频" : "音频");
         } catch (error) {
+          if (silence.confirmed(error)) return { ...record, metadata: {
+            ...nextMetadata,
+            transcription: "",
+            transcriptionStatus: "no_speech",
+            conversionStatus: "no_speech",
+            noSpeechEvidence: error.noSpeechEvidence,
+            transcriptionError: "",
+            conversionError: ""
+          } };
           if (["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error == null ? void 0 : error.code) || isSetupRequired(error) || isRetryableTranscriptionError(error)) throw error;
           nextMetadata.transcription = "";
           nextMetadata.transcriptionStatus = "failed";
@@ -51632,6 +53171,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     sourceTitle = "",
     mediaResolutionDiagnostic = null,
     refreshMediaUrls = null,
+    bilibiliSourceBlocked = false,
     preparedMedia = false,
     maxBytes = 0,
     forceLocal = false,
@@ -51736,8 +53276,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const candidates = getCandidates();
     if ((mediaDiagnosticTrace == null ? void 0 : mediaDiagnosticTrace.source) === "xiaohongshu-browser") mediaDiagnosticTrace.mediaCandidateCount = candidates.length;
     const fallbackSourceType = isDouyinUrl(url) ? "douyin_url" : isXiaohongshuUrl(url) ? "xiaohongshu_url" : isWechatChannelsUrl(url) ? "wechat_channels_url" : isBilibiliUrl(url) ? "bilibili_url" : isXiaoyuzhouUrl(url) ? "xiaoyuzhou_url" : "";
-    const fallbackGate = !candidates.length && this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
+    const fallbackGate = !candidates.length && !bilibiliSourceBlocked && this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
     if (!candidates.length) {
+      if (fallbackSourceType === "bilibili_url") throwIfAborted(signal);
       let fallbackDecision = null;
       if (fallbackGate && fallbackGate.allowed) {
         try {
@@ -51748,7 +53289,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             retryCount: record.retryCount,
             title: title || metadata.title || "",
             durationSeconds: Number(metadata.durationSeconds || metadata.duration || 0) || null,
-            localError: noMediaError || `${platform || "平台"}媒体地址获取失败`,
+            localError: fallbackSourceType === "bilibili_url" ? "BILIBILI_SOURCE:NO_MEDIA" : noMediaError || `${platform || "平台"}媒体地址获取失败`,
             provider: this.settings.aiProvider || "",
             binding,
             signal
@@ -51777,13 +53318,19 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           }
           throw createCloudFallbackPendingError(job, noMediaError);
         } catch (cloudError) {
+          if (fallbackSourceType === "bilibili_url" && ((signal == null ? void 0 : signal.aborted) || isAbortError(cloudError))) throw createAbortError();
           if (cloudError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(cloudError.code)) throw cloudError;
+          if (fallbackSourceType === "bilibili_url" && isCloudFallbackSubmissionUncertain(cloudError)) {
+            throw Object.assign(new Error("B站云端兜底提交待确认"), { code: "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN" });
+          }
           fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: submissionGate(cloudError).gateCode, stage: submissionGate(cloudError).gateStage });
           noMediaError = [noMediaError, `云端兜底未提交：${cloudError && cloudError.message || cloudError}`].filter(Boolean).join("；");
         }
       } else if (fallbackGate) {
         noMediaError = [noMediaError, fallbackGate.message].filter(Boolean).join("；");
         fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: fallbackGate.code });
+      } else if (bilibiliSourceBlocked) {
+        fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: "SOURCE_UNAVAILABLE", stage: "source" });
       } else if (fallbackSourceType) {
         fallbackDecision = sanitizeFallbackDecision({ status: "not_submitted", code: this.settings.cloudFallbackEnabled !== true ? "CLOUD_FALLBACK_DISABLED" : "CLOUD_FALLBACK_BINDING_REQUIRED" });
       }
@@ -51810,11 +53357,58 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     let firstRealError = null;
     let noSpeechCount = 0;
     const processedCandidateUrls = /* @__PURE__ */ new Set();
+    const bili = platform === "B站" && fallbackSourceType === "bilibili_url" && Boolean(binding);
+    const biliBudget = bili ? { deadlineAt: 0 } : null;
+    let biliAttempts = 0;
+    let biliNoSpeechUrl = "";
+    let biliAction = "";
     let refreshedMediaUrls = false;
     let shouldRefreshMediaUrls = false;
     try {
       while (true) {
-        const candidate = getCandidates().find((item) => !processedCandidateUrls.has(item.url));
+        if (bili) {
+          throwIfAborted(signal);
+          if (biliAttempts >= 3 || biliBudget.deadlineAt && Date.now() >= biliBudget.deadlineAt) break;
+        }
+        let candidate = getCandidates().find((item) => !processedCandidateUrls.has(item.url));
+        if (bili && biliAction === "refresh") {
+          if (refreshedMediaUrls || typeof refreshMediaUrls !== "function") {
+            biliAction = "handoff";
+            break;
+          }
+          candidate = null;
+        }
+        if (bili && ["retry", "refresh"].includes(biliAction) && !refreshedMediaUrls && (!candidate || biliAttempts === 2)) {
+          refreshedMediaUrls = true;
+          if (typeof refreshMediaUrls === "function") {
+            const remaining = Math.min(2e4, biliBudget.deadlineAt - Date.now());
+            if (remaining <= 0) break;
+            try {
+              const values = await boundedBilibiliPlayurl(
+                (refreshSignal) => refreshMediaUrls(lastError, refreshSignal),
+                signal,
+                remaining
+              );
+              throwIfAborted(signal);
+              const fresh = (Array.isArray(values) ? values : []).map(normalizeExtractedUrl);
+              fresh.forEach((item) => addCandidate(item));
+              candidate = getCandidates().find((item) => fresh.includes(item.url) && !processedCandidateUrls.has(item.url)) || candidate;
+              if (mediaDiagnosticTrace) mediaDiagnosticTrace.mediaCandidateCount = getCandidates().length;
+            } catch (refreshError) {
+              if (isAbortError(refreshError) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
+              if (bilibiliMediaFailure(refreshError) === "stop") {
+                biliAction = "stop";
+                throw refreshError;
+              }
+            }
+          }
+          if (!candidate && biliAction === "refresh") {
+            biliAction = "handoff";
+            break;
+          }
+          if (!candidate && biliAttempts === 1) candidate = getCandidates()[0];
+          if (Date.now() >= biliBudget.deadlineAt) break;
+        }
         if (!candidate) {
           if (!refreshedMediaUrls && typeof refreshMediaUrls === "function" && shouldRefreshMediaUrls) {
             refreshedMediaUrls = true;
@@ -51825,6 +53419,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           }
           break;
         }
+        if (bili) biliAttempts++;
         processedCandidateUrls.add(candidate.url);
         throwIfAborted(signal);
         try {
@@ -51845,6 +53440,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             decryptKey: candidateDecryptKey,
             forceLocal: forceLocal === true || platform === "视频号" || platform === "X" || metadata.transcriptionMode === "local",
             sourcePlatform: platform,
+            ...bili ? { bilibiliDownloadBudget: biliBudget, retryCount: record.retryCount } : {},
             transcriptionLanguage,
             retryLocalQualityOnce: platform === "视频号",
             preserveLocalMediaForCloudFallback: isDouyinUrl(url) && this.settings.cloudFallbackEnabled === true,
@@ -51887,8 +53483,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           if (isAbortError(candidateError) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
           if (candidateError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(candidateError.code)) throw candidateError;
           lastError = candidateError;
-          if (candidateError.code === "TRANSCRIPTION_NO_SPEECH" && (candidateError.noSpeechEvidence === "non-speech-markers" || candidateError.noSpeechEvidence === "empty-transcript-after-success" || platform === "视频号" && candidateError.noSpeechEvidence === "full-decode-and-vad-no-speech-segments")) {
+          if (silence.confirmed(candidateError)) {
             noSpeechCount += 1;
+            if (bili) {
+              biliNoSpeechUrl = candidate.url;
+              throw candidateError;
+            }
             continue;
           }
           firstRealError = firstRealError || candidateError;
@@ -51903,7 +53503,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           if ((mediaDiagnosticTrace == null ? void 0 : mediaDiagnosticTrace.platform) === "bilibili") {
             appendBilibiliDiagnosticStage(mediaDiagnosticTrace, {
               stage: candidateError.channelsStage === "download" ? "media-download" : "transcription",
-              transport: "transcription",
+              transport: candidateError.channelsStage === "download" ? "node-http" : "transcription",
               ok: false,
               error: candidateError
             });
@@ -51917,6 +53517,14 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           if ((mediaDiagnosticTrace == null ? void 0 : mediaDiagnosticTrace.source) === "wechat-channels") {
             channelsDiagnostic.noteFailure(mediaDiagnosticTrace, candidateError, candidateStage);
           }
+          if (bili) {
+            biliAction = bilibiliMediaFailure(candidateError);
+            if (!biliBudget.deadlineAt) biliBudget.deadlineAt = Date.now() + 15 * 60 * 1e3;
+            if (biliAction === "refresh" && (refreshedMediaUrls || biliAttempts >= 3)) biliAction = "handoff";
+            if (!["retry", "refresh"].includes(biliAction)) throw candidateError;
+            if (!candidateError.channelsStage) candidateError.channelsStage = "download";
+            continue;
+          }
           if (candidateError.transcriptionSetupRequired) throw candidateError;
           const candidateStatus = getTransportErrorDiagnostic(candidateError).status;
           if ([401, 403, 412].includes(candidateStatus) && ((mediaDiagnosticTrace == null ? void 0 : mediaDiagnosticTrace.source) !== "wechat-channels" || candidateStage === "download")) shouldRefreshMediaUrls = true;
@@ -51927,12 +53535,12 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       if (isAbortError(error)) throw error;
       if (error && error.code === "CLOUD_FALLBACK_QUEUED") throw error;
       if (error && error.code === "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN") throw error;
-      if (error.code === "TRANSCRIPTION_NO_SPEECH" && noSpeechCount > 0 && noSpeechCount === processedCandidateUrls.size && !firstRealError) {
+      if (error.code === "TRANSCRIPTION_NO_SPEECH" && noSpeechCount > 0 && (bili || noSpeechCount === processedCandidateUrls.size && !firstRealError)) {
         return { ...record, metadata: {
           ...buildTranscriptOnlyMetadata(metadataWithSocialMetrics, {
             url,
             platform,
-            mediaUrl: [...processedCandidateUrls][0],
+            mediaUrl: biliNoSpeechUrl || [...processedCandidateUrls][0],
             mediaUrls: getCandidates().map((item) => item.url),
             subtitleUrl,
             transcription: "",
@@ -51947,7 +53555,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           noSpeechEvidence: error.noSpeechEvidence
         } };
       }
-      if (isRetryableTranscriptionError(error)) {
+      if (isRetryableTranscriptionError(error) && !(bili && ["retry", "handoff"].includes(biliAction))) {
         if ((mediaDiagnosticTrace == null ? void 0 : mediaDiagnosticTrace.source) === "wechat-channels") error.diagnostic = channelsDiagnostic.sanitize(mediaDiagnosticTrace, this.settings);
         throw error;
       }
@@ -51961,8 +53569,9 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
       let finalError = error;
       const windowsPreflight = supportsNewFailureHandoff(record) && error.code === "LOCAL_COMPONENT_BLOCKED_BY_SMART_APP_CONTROL";
-      const linkLevelFailure = ["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT"].includes(error.code);
+      const linkLevelFailure = ["XIAOHONGSHU_LINK_UNAVAILABLE", "XIAOHONGSHU_REDNOTE_REDIRECT"].includes(error.code) || bili && biliAction === "stop" && !windowsPreflight;
       const fallbackGate2 = this.settings.cloudFallbackEnabled === true && fallbackSourceType && binding && !linkLevelFailure && !fallbackOutbox.excluded(error) && !isAbortError(error) && (windowsPreflight || error.transcriptionSetupRequired !== true && !isSetupRequired(error)) && error.code !== "TRANSCRIPTION_NO_SPEECH" ? await this.evaluateCloudFallbackUserGate(fallbackSourceType === "douyin_url" ? { binding, requireDouyinLogin: true, requireDouyinResolver: true } : { binding }) : null;
+      if (bili) throwIfAborted(signal);
       if (fallbackGate2 && fallbackGate2.allowed) {
         try {
           const job = await this.submitCloudFallbackJob({
@@ -51972,7 +53581,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
             retryCount: record.retryCount,
             title: title || metadata.title || "",
             durationSeconds: Number(metadata.durationSeconds || metadata.duration || 0) || null,
-            localError: error.message || String(error),
+            localError: bili ? bilibiliFailureSummary(error) : error.message || String(error),
             provider: this.settings.aiProvider || "",
             binding,
             signal
@@ -52000,10 +53609,13 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           if (job.status === "succeeded" && job.content) {
             return this.buildCloudFallbackContentRecord(record, job, { url });
           }
-          throw createCloudFallbackPendingError(job, error.message || String(error));
+          throw createCloudFallbackPendingError(job, bili ? bilibiliFailureSummary(error) : error.message || String(error));
         } catch (cloudError) {
           if (isAbortError(cloudError) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
           if (cloudError && ["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(cloudError.code)) throw cloudError;
+          if (bili && isCloudFallbackSubmissionUncertain(cloudError)) {
+            throw Object.assign(new Error("B站云端兜底提交待确认"), { code: "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN" });
+          }
           finalError = attachFallbackDecision(error, submissionGate(cloudError));
         }
       } else if (fallbackGate2) {
@@ -52122,6 +53734,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     let requestError = null;
     try {
       const response = await requestUrl({ url, method: "GET", headers, throw: false });
+      throwIfAborted(options.signal);
       const responseError = getBilibiliResponseFailure(response, stage);
       if (responseError) throw responseError;
       appendBilibiliDiagnosticStage(diagnostic, {
@@ -52132,6 +53745,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
       return response;
     } catch (error) {
+      throwIfAborted(options.signal);
       requestError = error;
       appendBilibiliDiagnosticStage(diagnostic, {
         stage,
@@ -52141,6 +53755,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         error
       });
     }
+    if (options.singleTransport || options.boundSource && bilibiliMediaFailure(requestError) === "stop") throw requestError;
     const requestStatus = getTransportErrorDiagnostic(requestError).status;
     const apiOnly412 = !requestStatus && (requestError == null ? void 0 : requestError.apiCode) === -412;
     if (requestStatus !== 412 && !apiOnly412 && !isRequestUrlTransportError(requestError && requestError.message)) {
@@ -52220,6 +53835,20 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     let cid = "";
     let audioUrls = [];
     let progressiveVideoUrls = [];
+    const blockedSource = /* @__PURE__ */ __name(() => this.buildTranscriptRecordFromMedia(record, {
+      url,
+      platform: "B站",
+      mediaUrl: "",
+      binding,
+      source: "audio",
+      title,
+      sourceTitle,
+      markdown,
+      mediaResolutionDiagnostic: diagnostic,
+      noMediaError: bilibiliDiagnostic.summary(diagnostic),
+      bilibiliSourceBlocked: true,
+      signal: options.signal
+    }), "blockedSource");
     const loadOptionalPage = /* @__PURE__ */ __name(async () => {
       if (pageRequested) return;
       pageRequested = true;
@@ -52251,7 +53880,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
           `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`,
           "view-api",
           diagnostic,
-          { signal: options.signal, referer: resolvedUrl }
+          { signal: options.signal, referer: resolvedUrl, boundSource: Boolean(binding) }
         );
         const viewPayload = viewResponse.json || tryParseJson(viewResponse.text) || {};
         const viewData = viewPayload && viewPayload.data && typeof viewPayload.data === "object" ? viewPayload.data : {};
@@ -52274,6 +53903,8 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         bilibiliSocialMetrics = hasSocialMetrics(buildSocialMetrics(viewPayload)) ? buildSocialMetrics(viewPayload) : bilibiliSocialMetrics;
       } catch (error) {
         throwIfAborted(options.signal);
+        if (binding && isAbortError(error)) throw createAbortError();
+        if (binding && bilibiliMediaFailure(error) === "stop") return blockedSource();
       }
       if (cid && (!subtitleUrls.length || requestedPageNumber > 1)) {
         try {
@@ -52336,17 +53967,34 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
         signal: options.signal || null
       });
     }
+    const fetchAudioUrls = /* @__PURE__ */ __name(async (stage, requestSignal) => {
+      const response = await this.requestBilibiliResource(
+        `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&fnval=16&fourk=1`,
+        stage,
+        diagnostic,
+        { signal: requestSignal, referer: resolvedUrl, singleTransport: Boolean(binding) }
+      );
+      return extractBilibiliAudioUrlsFromPlayurlPayload(response.json || response.text);
+    }, "fetchAudioUrls");
+    let refreshSpent = false;
     if (bvid && cid) {
       try {
-        const playurlResponse = await this.requestBilibiliResource(
-          `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&fnval=16&fourk=1`,
-          "audio-playurl-api",
-          diagnostic,
-          { signal: options.signal, referer: resolvedUrl }
-        );
-        audioUrls = extractBilibiliAudioUrlsFromPlayurlPayload(playurlResponse.json || playurlResponse.text);
+        audioUrls = binding ? await boundedBilibiliPlayurl((signal) => fetchAudioUrls("audio-playurl-api", signal), options.signal) : await fetchAudioUrls("audio-playurl-api", options.signal);
       } catch (error) {
         throwIfAborted(options.signal);
+        if (binding && isAbortError(error)) throw createAbortError();
+        const action = binding && bilibiliMediaFailure(error);
+        if (action === "stop") return blockedSource();
+        if (action === "retry") {
+          refreshSpent = true;
+          try {
+            audioUrls = await boundedBilibiliPlayurl((signal) => fetchAudioUrls("audio-playurl-refresh", signal), options.signal);
+          } catch (retryError) {
+            throwIfAborted(options.signal);
+            if (isAbortError(retryError)) throw createAbortError();
+            if (bilibiliMediaFailure(retryError) === "stop") return blockedSource();
+          }
+        }
       }
       if (this.settings.saveOriginalMediaEnabled === true) {
         progressiveVideoUrls = await fetchProgressiveVideoUrls();
@@ -52359,16 +54007,11 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       htmlFallbackMediaUrl
     ].filter(Boolean)));
     diagnostic.mediaCandidateCount = mediaUrls.length;
-    const refreshMediaUrls = bvid && cid ? async () => {
+    const refreshMediaUrls = bvid && cid && !refreshSpent ? async (_error, refreshSignal = options.signal) => {
       try {
-        const refreshResponse = await this.requestBilibiliResource(
-          `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&fnval=16&fourk=1`,
-          "audio-playurl-refresh",
-          diagnostic,
-          { signal: options.signal, referer: resolvedUrl }
-        );
-        return extractBilibiliAudioUrlsFromPlayurlPayload(refreshResponse.json || refreshResponse.text);
+        return await fetchAudioUrls("audio-playurl-refresh", refreshSignal);
       } catch (error) {
+        if (binding) throw error;
         throwIfAborted(options.signal);
         return [];
       }
@@ -52715,13 +54358,47 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
   }
   async maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title, localError } = {}) {
     const originalFailure = localError instanceof Error ? localError : null;
-    const localMessage = originalFailure ? originalFailure.message : localError;
+    throwIfAborted(signal);
+    const source = sanitizePlatformArticleDiagnostic({
+      source: "webpage-extraction",
+      xArticleErrorCode: originalFailure == null ? void 0 : originalFailure.code,
+      xSyndicationErrorCode: originalFailure == null ? void 0 : originalFailure.xSyndicationErrorCode
+    });
+    const code = originalFailure == null ? void 0 : originalFailure.code;
+    const knownMediaCode = /^X_MEDIA_HTTP_[1-5]\d\d$/.test(code || "") || [
+      "X_ARTICLE_BODY_UNAVAILABLE",
+      "X_VIDEO_MEDIA_UNAVAILABLE",
+      "X_TRANSCRIPTION_INCOMPLETE",
+      "X_MEDIA_RESOLUTION_EMPTY",
+      "X_MEDIA_TIMEOUT",
+      "X_MEDIA_DISK_SPACE_LOW",
+      "X_MEDIA_DISK_CHECK_UNAVAILABLE",
+      "X_MEDIA_INCOMPLETE",
+      "X_MEDIA_EMPTY",
+      "X_MEDIA_REDIRECT_REJECTED",
+      "X_MEDIA_URL_INVALID",
+      "X_MEDIA_STREAM_UNAVAILABLE",
+      "ECONNRESET",
+      "ETIMEDOUT",
+      "EPIPE",
+      "EAI_AGAIN",
+      "ENETUNREACH",
+      "EHOSTUNREACH",
+      "MEDIA_DOWNLOAD_INTERRUPTED",
+      "MEDIA_DOWNLOAD_INVALID",
+      "MEDIA_DOWNLOAD_FAILED",
+      "LOCAL_ASR_TIMEOUT",
+      "TRANSCRIPTION_TIMEOUT"
+    ].includes(code);
+    const reason = source.xArticleErrorCode || (knownMediaCode ? code : "X_LOCAL_TRANSCRIPTION_FAILED");
+    const transport = /^(?:ECONNRESET|EPIPE|EAI_AGAIN|ETIMEDOUT|ERR_CONNECTION_RESET|ERR_NETWORK_CHANGED|HTTP_[45]\d\d)$/.test((originalFailure == null ? void 0 : originalFailure.xReadFailure) || "") ? originalFailure.xReadFailure : "";
+    const localMessage = originalFailure ? [reason, source.xSyndicationErrorCode, transport].filter(Boolean).join(" / ") : ["恢复 X 视频兜底提交", "本地视频转写超时"].includes(localError) ? localError : "X_LOCAL_TRANSCRIPTION_FAILED";
     if (originalFailure && !originalFailure.mediaResolutionDiagnostic) {
       originalFailure.mediaResolutionDiagnostic = {
         source: "x-video",
         mediaCandidateCount: 0,
         stages: [],
-        failure: { code: /^[A-Z][A-Z0-9_]{2,64}$/.test(originalFailure.code || "") ? originalFailure.code : "X_POST_FETCH_FAILED", stage: "media-url" }
+        failure: { code: reason, stage: originalFailure.channelsStage === "download" || /^X_MEDIA_HTTP_/.test(reason) ? "media-download" : source.xArticleErrorCode || /^X_(?:ARTICLE_|VIDEO_MEDIA_|MEDIA_RESOLUTION_)/.test(reason) ? "media-url" : "transcription" }
       };
     }
     const preserveLocalDiagnostic = /* @__PURE__ */ __name((error) => {
@@ -52732,6 +54409,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     if (this.settings.cloudFallbackEnabled !== true) throw preserveLocalDiagnostic(Object.assign(new Error("X 视频本地处理失败；请开启云端兜底。"), { code: "CLOUD_FALLBACK_DISABLED" }));
     if (!(binding == null ? void 0 : binding.token)) throw preserveLocalDiagnostic(Object.assign(new Error("X 视频云端兜底未提交：请先完成小程序绑定。"), { code: "CLOUD_FALLBACK_BINDING_REQUIRED" }));
     const gate = await this.evaluateCloudFallbackUserGate({ binding, featureName: "X 视频云端兜底" });
+    throwIfAborted(signal);
     if (!gate.allowed) throw preserveLocalDiagnostic(Object.assign(new Error(gate.message), { code: gate.code }));
     let job;
     try {
@@ -52748,7 +54426,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       });
     } catch (error) {
       if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
-      if ((error == null ? void 0 : error.code) === "CLOUD_FALLBACK_QUEUED") throw error;
+      if ((error == null ? void 0 : error.code) === "CLOUD_FALLBACK_QUEUED") throw preserveLocalDiagnostic(error);
       if (originalFailure == null ? void 0 : originalFailure.mediaResolutionDiagnostic) {
         const trace = originalFailure.mediaResolutionDiagnostic;
         trace.stages = [...trace.stages || [], {
@@ -52768,43 +54446,61 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
       throw attachFallbackSubmissionFailure(originalFailure || error, error.code === "INVALID_SOURCE" ? null : error);
     }
-    if (["succeeded", "no_speech"].includes(job.status) && job.content) {
-      return this.buildCloudFallbackContentRecord(record, job, { url, platform: "X" });
+    if (job.status === "succeeded" && job.content) {
+      return this.translateDeliveredX(await this.buildCloudFallbackContentRecord(record, job, { url, platform: "X" }), binding, signal);
     }
-    throw createCloudFallbackPendingError(job, localMessage, "X 视频已转交云端兜底，完成后自动同步");
+    throw preserveLocalDiagnostic(createCloudFallbackPendingError(job, localMessage, "X 内容已转交云端兜底，完成后自动同步"));
   }
-  async acquireOperatorXVideoContent(sourceUrl, { signal, onProgress, onTranscribing } = {}) {
+  async acquireOperatorXVideoContent(sourceUrl, { signal, onProgress, onTranscribing, transcribe, preflight } = {}) {
     var _a;
     const post = await xArticle.fetchPost(sourceUrl, (url, config) => this.requestXArticleJson(url, config), signal);
     const urls = [...new Set((post.videos || []).map(xArticle.videoUrl).filter(Boolean))];
     if (post.hasVideo && (!urls.length || urls.length !== post.expectedVideoCount || urls.length > 8))
       throw Object.assign(new Error("X 视频地址未完整取得"), { code: "X_MEDIA_RESOLUTION_EMPTY", retryable: true });
     const texts = [];
-    for (const url of urls) {
-      throwIfAborted(signal);
-      let tempPath;
-      try {
-        tempPath = await this.downloadMediaToTempFile(url, { sourceUrl, signal, onProgress, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES });
+    const staged = /* @__PURE__ */ new Map();
+    const download = /* @__PURE__ */ __name((url) => this.downloadMediaToTempFile(url, { sourceUrl, signal, onProgress, maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES }), "download");
+    try {
+      if (preflight) for (const url of urls) {
         throwIfAborted(signal);
-        onTranscribing == null ? void 0 : onTranscribing(true);
+        const file = await download(url);
+        staged.set(url, file);
+        await preflight(file);
+      }
+      for (const url of urls) {
         throwIfAborted(signal);
-        let result;
+        let tempPath;
         try {
-          result = await this.runOperatorLocalTranscription(tempPath, { signal });
-        } catch (error) {
-          if (error.code === "TRANSCRIPTION_NO_SPEECH" && ["non-speech-markers", "full-decode-and-vad-no-speech-segments", "empty-transcript-after-success"].includes(error.noSpeechEvidence)) result = { status: "no_speech" };
-          else throw error;
-        }
-        const text = String(typeof result === "string" ? result : (result == null ? void 0 : result.transcription) || "").trim();
-        if (!text && (result == null ? void 0 : result.status) !== "no_speech") throw Object.assign(new Error("X 视频未取得完整语音转写"), { code: "X_TRANSCRIPTION_INCOMPLETE", retryable: true });
-        texts.push((result == null ? void 0 : result.status) === "no_speech" ? "" : text);
-      } finally {
-        onTranscribing == null ? void 0 : onTranscribing(false);
-        if (tempPath) {
+          tempPath = preflight ? staged.get(url) : await download(url);
+          staged.delete(url);
+          throwIfAborted(signal);
+          onTranscribing == null ? void 0 : onTranscribing(true);
+          throwIfAborted(signal);
+          let result;
           try {
-            await fs.promises.rm(tempPath, { force: true });
-          } catch (_) {
+            result = await (transcribe || this.runOperatorLocalTranscription.bind(this))(tempPath, { signal });
+          } catch (error) {
+            if (silence.confirmed(error)) result = { status: "no_speech", noSpeechEvidence: error.noSpeechEvidence };
+            else throw error;
           }
+          const text = String(typeof result === "string" ? result : (result == null ? void 0 : result.transcription) || "").trim();
+          if (!text && !((result == null ? void 0 : result.status) === "no_speech" && silence.evidence.has(result.noSpeechEvidence))) throw Object.assign(new Error("X 视频未取得完整语音转写"), { code: "X_TRANSCRIPTION_INCOMPLETE", retryable: true });
+          texts.push(text);
+        } finally {
+          onTranscribing == null ? void 0 : onTranscribing(false);
+          if (tempPath) {
+            try {
+              await fs.promises.rm(tempPath, { force: true });
+            } catch (_) {
+            }
+          }
+        }
+      }
+    } finally {
+      for (const file of staged.values()) {
+        try {
+          await fs.promises.rm(file, { force: true });
+        } catch (_) {
         }
       }
     }
@@ -52814,6 +54510,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     return {
       status: urls.length && !transcription ? "no_speech" : "succeeded",
       transcription,
+      ...urls.length && !transcription ? { noSpeechEvidence: "all-x-videos-verified" } : {},
       resultKind: transcription ? "transcription" : urls.length ? "no_speech" : "content",
       content: {
         title: post.title || "X 内容",
@@ -52825,14 +54522,124 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       }
     };
   }
+  async translateDeliveredX(record, binding, signal) {
+    const meta = record.metadata || {};
+    if (meta.platform !== "X" || !meta.cloudFallbackJobId || !meta.markdown || meta.xDeliveryTranslationChecked || !isCloudFallbackRecordGenerationCurrent(record) || !(meta.cloudFallbackStatus === "succeeded" || fallbackDeliveryId(record))) return record;
+    const url = [meta.url, record.content, meta.originalUrl].find((link) => xArticle.postId(link));
+    if (!url) return { ...record, metadata: { ...meta, xTranslationIncomplete: true } };
+    const watch = this.activeRecordProgressWatch;
+    const result = await xArticle.translateDelivery(meta.markdown, url, async (payload, translationSignal) => {
+      const response = await this.requestJson(
+        "/x/translate",
+        "POST",
+        payload,
+        binding || null,
+        { signal: translationSignal, timeoutMs: 5e4, preserveSettings: true }
+      );
+      return (response == null ? void 0 : response.data) || response;
+    }, signal, () => {
+      var _a;
+      if (watch && watch === this.activeRecordProgressWatch && watch.recordId === getRecordId(record)) (_a = watch.touch) == null ? void 0 : _a.call(watch);
+    });
+    throwIfAborted(signal);
+    return { ...record, metadata: {
+      ...meta,
+      markdown: result.markdown,
+      xTranslationIncomplete: result.incomplete,
+      xDeliveryTranslationChecked: true
+    } };
+  }
+  async saveXCardImage(post, rootDir, dateFolder, title, signal) {
+    const url = xArticle.cardImageUrl(post.cardImage);
+    if (!url || !xArticle.postId(post.url) || this.getEffectiveArticleImageMode(post.url) !== "local") return "";
+    throwIfAborted(signal);
+    const maxBytes = 2 * 1024 * 1024;
+    const bytes = Buffer.from(await downloadArrayBufferViaNode(url, {}, {
+      allowRedirect: /* @__PURE__ */ __name(() => false, "allowRedirect"),
+      maxBytes,
+      totalTimeoutMs: 12e3,
+      signal
+    }));
+    throwIfAborted(signal);
+    if (bytes.length < 16 || bytes.length > maxBytes || bytes.readUIntBE(0, 3) !== 16767231 || bytes.readUInt16BE(bytes.length - 2) !== 65497) throw new Error("X 卡片图不是完整 JPEG");
+    let width = 0, height = 0;
+    for (let i = 2; i + 9 < bytes.length && bytes[i] === 255; ) {
+      const kind = bytes[i + 1], length = bytes.readUInt16BE(i + 2);
+      if (length < 2 || i + 2 + length > bytes.length || kind === 218) break;
+      if ((kind === 192 || kind === 194) && length >= 11) {
+        height = bytes.readUInt16BE(i + 5);
+        width = bytes.readUInt16BE(i + 7);
+        break;
+      }
+      i += 2 + length;
+    }
+    if (!width || !height || width > 4096 || height > 4096) throw new Error("X 卡片图尺寸无效");
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+    try {
+      if (bitmap.width !== width || bitmap.height !== height) throw new Error("X 卡片图解码尺寸不符");
+    } finally {
+      bitmap.close();
+    }
+    throwIfAborted(signal);
+    const root = normalizeConfiguredVaultPath(rootDir);
+    const noteDir = this.settings.noteSaveMode === "root" ? root : root + "/" + dateFolder;
+    const folder = normalizeVaultPath(noteDir + "/" + getSocialArticleLocalFolderTitle(post.url, title) + "/文章图片");
+    const digest = crypto.createHash("sha256").update(bytes).digest("hex");
+    const file = folder + "/x-card-" + digest.slice(0, 24) + ".jpg";
+    const adapter = this.app.vault.adapter;
+    await this.ensureFolder(folder);
+    throwIfAborted(signal);
+    if (!await adapter.exists(file)) {
+      throwIfAborted(signal);
+      await adapter.writeBinary(file, bytes);
+    }
+    throwIfAborted(signal);
+    if (!bytes.equals(Buffer.from(await adapter.readBinary(file)))) throw new Error("X 卡片图回读不符");
+    return file;
+  }
   async hydrateXArticle(record, rootDir, dateFolder, title, binding = null, options = {}) {
+    var _a, _b, _c;
     const metadata = record.metadata || {};
     const url = metadata.url || record.content;
     const signal = options.signal;
-    if (["succeeded", "no_speech"].includes(metadata.cloudFallbackStatus) && metadata.cloudFallbackJobId && metadata.markdown) return record;
+    if ((metadata.cloudFallbackStatus === "succeeded" || fallbackDeliveryId(record)) && metadata.cloudFallbackJobId && metadata.markdown) return this.translateDeliveredX(record, binding, signal);
+    throwIfAborted(signal);
     const pendingX = this.findCloudFallbackSubmission({ sourceType: "x_url", sourceUrl: url, recordId: getRecordId(record), retryCount: record.retryCount, binding });
     if (pendingX) return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, signal, title, localError: "恢复 X 视频兜底提交" });
-    const request = /* @__PURE__ */ __name((endpoint, config) => this.requestXArticleJson(endpoint, config), "request");
+    let retriedPost = false, requestedFx = false, lastReadFailure = "";
+    const request = /* @__PURE__ */ __name(async (endpoint, config) => {
+      var _a2, _b2;
+      const fx = endpoint.startsWith("https://api.fxtwitter.com/");
+      if (fx) requestedFx = true;
+      lastReadFailure = "";
+      const cooldown = fx ? "xArticleFxEmbedBlockedUntil" : "xArticleSyndicationBlockedUntil";
+      const started = Date.now();
+      for (; ; ) {
+        throwIfAborted(signal);
+        if (this[cooldown] > Date.now()) throw Object.assign(new Error("X 暂时限制访问频率"), { status: 429 });
+        try {
+          const payload = await this.requestXArticleJson(endpoint, config);
+          if (Number(payload == null ? void 0 : payload.code) === 429) throw Object.assign(new Error("X 暂时限制访问频率"), { status: 429 });
+          return payload;
+        } catch (error) {
+          if (isAbortError(error) || (signal == null ? void 0 : signal.aborted) || error.code === "ABORT_ERR") throw createAbortError();
+          const status = Number(error.status || error.statusCode);
+          if (status === 429 || ["X_RATE_LIMITED", "X_FXEMBED_RATE_LIMITED"].includes(error.code)) {
+            this[cooldown] = Date.now() + 15 * 60 * 1e3;
+            throw Object.assign(new Error("X 暂时限制访问频率"), { status: 429 });
+          }
+          const transport = error.code || ((_a2 = error.cause) == null ? void 0 : _a2.code) || ((_b2 = /\bnet::(ERR_CONNECTION_RESET|ERR_NETWORK_CHANGED)\b/.exec(error.message || "")) == null ? void 0 : _b2[1]);
+          const transient = status ? [408, 502, 503, 504].includes(status) : ["ECONNRESET", "EPIPE", "EAI_AGAIN", "ETIMEDOUT", "ERR_CONNECTION_RESET", "ERR_NETWORK_CHANGED"].includes(transport);
+          if (!transient || retriedPost || (config == null ? void 0 : config.method) !== "GET" || Date.now() - started >= 25e3) {
+            lastReadFailure = status ? "HTTP_" + status : transient ? transport : "";
+            throw error;
+          }
+          retriedPost = true;
+          await waitForPromiseWithAbort(sleep(250), signal);
+          if (Date.now() - started >= 25e3) throw error;
+        }
+      }
+    }, "request");
     let post;
     try {
       const skipSyndication = this.xArticleSyndicationBlockedUntil > Date.now();
@@ -52841,10 +54648,13 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       post = await xArticle.fetchPost(url, request, signal, { skipSyndication, skipFxEmbed });
       if (post.xSyndicationRateLimited) this.xArticleSyndicationBlockedUntil = Date.now() + 15 * 60 * 1e3;
     } catch (error) {
-      if (isAbortError(error)) throw error;
+      if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw createAbortError();
       if ((error.code === "X_RATE_LIMITED" || error.xSyndicationErrorCode === "X_RATE_LIMITED") && !(this.xArticleSyndicationBlockedUntil > Date.now())) this.xArticleSyndicationBlockedUntil = Date.now() + 15 * 60 * 1e3;
-      if ((error.code === "X_FXEMBED_RATE_LIMITED" || Number(error.status) === 429) && !(this.xArticleFxEmbedBlockedUntil > Date.now())) this.xArticleFxEmbedBlockedUntil = Date.now() + 15 * 60 * 1e3;
-      if ((binding == null ? void 0 : binding.token) && this.settings.cloudFallbackEnabled === true) {
+      if ((error.code === "X_FXEMBED_RATE_LIMITED" || error.xArticleProvider !== "syndication" && Number(error.status) === 429) && !(this.xArticleFxEmbedBlockedUntil > Date.now())) this.xArticleFxEmbedBlockedUntil = Date.now() + 15 * 60 * 1e3;
+      if (error.code !== "X_POST_URL_REQUIRED" && (binding == null ? void 0 : binding.token) && this.settings.cloudFallbackEnabled === true) {
+        if (lastReadFailure && ["X_FETCH_FAILED", "X_FXEMBED_FETCH_FAILED", "X_FXEMBED_HTTP_ERROR"].includes(error.code)) {
+          error.xReadFailure = lastReadFailure;
+        }
         return await this.maybeSubmitXVideoCloudFallback(record, {
           url,
           binding,
@@ -52878,7 +54688,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     const contentTitle = post.title || excerptTitle || (post.hasVideo ? "X 视频" : "图片");
     const pageTitle = `${post.author || "X"}：${contentTitle}`;
     const cleanMetadata = { ...metadata };
-    for (const key of ["transcription", "transcriptionStatus", "transcriptionError", "conversionError", "xArticleErrorCode", "aiMetadataError"]) delete cleanMetadata[key];
+    for (const key of ["transcription", "transcriptionStatus", "transcriptionError", "conversionError", "xArticleErrorCode", "aiMetadataError", "xImageWarnings"]) delete cleanMetadata[key];
     const articleMetadata = {
       ...cleanMetadata,
       url: post.url,
@@ -52895,6 +54705,13 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       xOriginalText: [post.text, post.quote && post.quote.text].filter(Boolean).join("\n\n"),
       xImageCount: post.images.length + (post.quote ? post.quote.images.length : 0)
     };
+    if (post.imageWarnings) {
+      articleMetadata.xImageWarnings = post.imageWarnings;
+      try {
+        new Notice(`X 有 ${post.imageWarnings} 项图片地址不可用，已跳过，继续处理其他内容。`);
+      } catch (_) {
+      }
+    }
     const articleRecord = { ...record, metadata: articleMetadata };
     const sourceMarkdown = xArticle.renderPost({ ...post, title: pageTitle });
     let videoTranscript = "";
@@ -52915,15 +54732,56 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     if (post.hasVideo) {
       mediaUrls = videoUrls;
       const failures = [];
-      let firstLocalFailure = null;
+      let firstLocalFailure = null, retriedDownload = false;
       const attemptedUrls = /* @__PURE__ */ new Set();
+      const readVideo = /* @__PURE__ */ __name(async (run) => {
+        var _a2, _b2, _c2, _d, _e, _f;
+        let firstDownloadFailure;
+        for (; ; ) {
+          throwIfAborted(signal);
+          if (this.xMediaBlockedUntil > Date.now()) throw Object.assign(new Error("X 视频下载暂时受限"), { code: "X_MEDIA_HTTP_429", channelsStage: "download" });
+          try {
+            const result = await run();
+            throwIfAborted(signal);
+            const meta = (result == null ? void 0 : result.metadata) || {};
+            if (meta.transcriptionStatus !== "failed") return result;
+            const trace = meta.mediaResolutionDiagnostic;
+            const code = meta.transcriptionErrorCode || meta.xVideoErrorCode || ((_a2 = trace == null ? void 0 : trace.failure) == null ? void 0 : _a2.code);
+            throw Object.assign(new Error(meta.transcriptionError || "X 视频本地转写未完成"), {
+              code: /^[A-Z][A-Z0-9_]{2,64}$/.test(code || "") ? code : "X_LOCAL_TRANSCRIPTION_FAILED",
+              mediaResolutionDiagnostic: trace
+            });
+          } catch (error) {
+            if (isSetupRequired(error) || fallbackOutbox.excluded(error)) throw error;
+            if (isAbortError(error) || (signal == null ? void 0 : signal.aborted) || error.code === "ABORT_ERR") throw createAbortError();
+            const trace = error.mediaResolutionDiagnostic;
+            const code = error.code || ((_b2 = trace == null ? void 0 : trace.failure) == null ? void 0 : _b2.code);
+            const status = Number(error.status || ((_c2 = trace == null ? void 0 : trace.failure) == null ? void 0 : _c2.status));
+            const download = error.channelsStage === "download" || ((_d = trace == null ? void 0 : trace.failure) == null ? void 0 : _d.stage) === "media-download" || /^X_MEDIA_(HTTP_|INCOMPLETE$|TIMEOUT$)/.test(code || "");
+            if (download && (status === 429 || code === "X_MEDIA_HTTP_429")) this.xMediaBlockedUntil = Date.now() + 15 * 60 * 1e3;
+            const transient = status ? [408, 502, 503, 504].includes(status) : /^(?:ECONNRESET|EPIPE|EAI_AGAIN|ETIMEDOUT|X_MEDIA_HTTP_(408|502|503|504)|X_MEDIA_INCOMPLETE|MEDIA_DOWNLOAD_INTERRUPTED)$/.test(code || "");
+            if (retriedDownload || !download || !transient || this.xMediaBlockedUntil > Date.now() || ((_e = trace == null ? void 0 : trace.downloadAttempts) == null ? void 0 : _e.length) > 1 || ((_f = trace == null ? void 0 : trace.downloadAttempts) == null ? void 0 : _f.some((item) => item.ok))) {
+              if (firstDownloadFailure && trace) trace.stages = [firstDownloadFailure, ...(trace.stages || []).slice(-11)];
+              throw error;
+            }
+            retriedDownload = true;
+            firstDownloadFailure = {
+              stage: "media-download",
+              attempted: true,
+              ok: false,
+              error: { code: /^[A-Z][A-Z0-9_]{2,64}$/.test(code || "") ? code : "MEDIA_DOWNLOAD_FAILED" }
+            };
+            await waitForPromiseWithAbort(sleep(250), signal);
+          }
+        }
+      }, "readVideo");
       const transcribeCandidates = /* @__PURE__ */ __name(async (urls, baseIndex = 0) => {
         for (const [index, videoUrl] of urls.entries()) {
           if (attemptedUrls.has(videoUrl)) continue;
           attemptedUrls.add(videoUrl);
           throwIfAborted(signal);
           try {
-            const result = await this.buildTranscriptRecordFromMedia(articleRecord, {
+            const result = await readVideo(() => this.buildTranscriptRecordFromMedia(articleRecord, {
               url: post.url,
               platform: "X",
               mediaUrl: videoUrl,
@@ -52938,7 +54796,7 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
               transcriptionLanguage: post.language === "en" ? "en" : "",
               maxBytes: MAX_CLOUD_FALLBACK_MEDIA_BYTES,
               mediaResolutionDiagnostic: { source: "x-video", mediaCandidateCount: 1, startedAt: (/* @__PURE__ */ new Date()).toISOString(), stages: [] }
-            });
+            }));
             const resultMetadata = result && result.metadata || {};
             if (resultMetadata.transcriptionStatus === "success" && String(resultMetadata.transcription || "").trim()) {
               const rawText = String(resultMetadata.transcription).trim();
@@ -52960,37 +54818,45 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
               if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
             }
           } catch (error) {
-            if (fallbackOutbox.watchdog(signal) && post.hasVideo && (binding == null ? void 0 : binding.token) && this.settings.cloudFallbackEnabled === true && !this.autoSyncDisposed && !this.getPendingStoppedTranscriptionDeletes().has(getRecordId(record)) && !isSetupRequired(error) && !fallbackOutbox.excluded(error)) {
-              await this.maybeSubmitXVideoCloudFallback(record, { url, binding, title, localError: "本地视频转写超时" });
+            if (isSetupRequired(error) || fallbackOutbox.excluded(error)) throw error;
+            if (fallbackOutbox.watchdog(signal) && post.hasVideo && (binding == null ? void 0 : binding.token) && this.settings.cloudFallbackEnabled === true && !this.autoSyncDisposed && !this.getPendingStoppedTranscriptionDeletes().has(getRecordId(record))) {
+              return await this.maybeSubmitXVideoCloudFallback(record, { url, binding, title, localError: "本地视频转写超时" });
             }
             if (isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw error;
             failures.push(String(error && error.message || "视频转写未完成"));
             firstLocalFailure = firstLocalFailure || error;
             const code = String(error && error.code || "");
             if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
+            if (this.xMediaBlockedUntil > Date.now()) break;
           }
         }
       }, "transcribeCandidates");
-      await transcribeCandidates(videoUrls);
-      if (post.hasVideo && !successful.length && !silent.length) {
+      const resumed = await transcribeCandidates(videoUrls);
+      if (resumed) return resumed;
+      if (!successful.length && !silent.length && !requestedFx && !["transcription", "local-component"].includes((_b = (_a = firstLocalFailure == null ? void 0 : firstLocalFailure.mediaResolutionDiagnostic) == null ? void 0 : _a.failure) == null ? void 0 : _b.stage) && !(this.xArticleFxEmbedBlockedUntil > Date.now()) && !(this.xMediaBlockedUntil > Date.now())) {
         videoDiagnostic.fallbackAttempted = true;
         try {
           const fallbackPost = await xArticle.fetchPost(url, request, signal, { skipSyndication: true });
           const fallbackUrls = Array.isArray(fallbackPost.videos) ? [...new Set(fallbackPost.videos.map(xArticle.videoUrl).filter(Boolean))].slice(0, 8) : [];
           videoDiagnostic.fallbackCandidateCount = fallbackUrls.length;
           const newFallbackUrls = fallbackUrls.filter((candidate) => !attemptedUrls.has(candidate));
-          if (newFallbackUrls.length) failures.length = 0;
-          await transcribeCandidates(newFallbackUrls, 0);
-          videoUrls = [...videoUrls, ...newFallbackUrls].slice(0, 8);
+          if (newFallbackUrls.length) {
+            failures.length = 0;
+            videoUrls = newFallbackUrls;
+            post.expectedVideoCount = Math.max(post.expectedVideoCount || 0, fallbackPost.expectedVideoCount || 0);
+            const recovered = await transcribeCandidates(newFallbackUrls, 0);
+            if (recovered) return recovered;
+          }
           mediaUrls = videoUrls;
         } catch (error) {
-          if (["CLOUD_FALLBACK_QUEUED", "CLOUD_FALLBACK_SUBMISSION_UNCERTAIN"].includes(error == null ? void 0 : error.code) || isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw error;
+          if (isSetupRequired(error) || fallbackOutbox.excluded(error) || isAbortError(error) || (signal == null ? void 0 : signal.aborted)) throw error;
+          firstLocalFailure = firstLocalFailure || error;
           const code = String(error && error.code || "");
           if (/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) videoDiagnostic.failureCodes.push(code);
         }
       }
       if (post.hasVideo) {
-        if (!successful.length && !silent.length || failures.length || (post.expectedVideoCount || 0) > videoUrls.length || (post.expectedVideoCount || 0) > 8) {
+        if (!successful.length && !silent.length || failures.length || (post.expectedVideoCount || 0) > successful.length + silent.length || (post.expectedVideoCount || 0) > 8) {
           if ((binding == null ? void 0 : binding.token) && this.settings.cloudFallbackEnabled === true) {
             return await this.maybeSubmitXVideoCloudFallback(record, {
               url,
@@ -53018,13 +54884,18 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     throwIfAborted(signal);
     const videoTranscriptSegments = successful.flatMap((item) => item.segments.map((segment) => ({ ...segment, videoIndex: item.index })));
+    const translationWatch = this.activeRecordProgressWatch;
     const ai = await xArticle.processCloudTranslation(
-      { ...post, title: contentTitle, videoTranscript },
+      { ...post, title: contentTitle, videoTranscript, videoTranscriptSegments, transcriptionError },
       async (payload, translationSignal) => {
         const response = await this.requestJson("/x/translate", "POST", payload, binding || null, { signal: translationSignal, timeoutMs: 5e4, preserveSettings: true });
         return response && response.data ? response.data : response;
       },
-      signal
+      signal,
+      () => {
+        var _a2;
+        if (translationWatch && this.activeRecordProgressWatch === translationWatch && translationWatch.recordId === getRecordId(record)) (_a2 = translationWatch.touch) == null ? void 0 : _a2.call(translationWatch);
+      }
     );
     if (ai.titleTranslation) ai.titleTranslation = `${post.author || "X"}：${ai.titleTranslation}`;
     const markdownSource = xArticle.renderPost({ ...post, title: pageTitle, videoTranscript, videoTranscriptSegments, transcriptionError }, ai);
@@ -53044,6 +54915,16 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
     }
     throwIfAborted(signal);
     if (imageFailures) markdown += "\n\n> 部分图片未能保存到本地，已保留原始图片链接。";
+    if (post.cardImage) {
+      try {
+        const cardFile = await this.saveXCardImage(post, rootDir, dateFolder, title || pageTitle, signal);
+        if (cardFile) markdown += "\n\n![[" + cardFile + "]]";
+      } catch (error) {
+        if (signal == null ? void 0 : signal.aborted) throw createAbortError();
+        markdown += "\n\n> X 链接卡片图片未能保存，可在原帖查看。";
+      }
+      throwIfAborted(signal);
+    }
     if (transcriptionError) markdown += `
 
 > ${post.hasVideo ? "X 视频转写未完成，原帖文字和图片已保留。" : transcriptionError}`;
@@ -53060,11 +54941,13 @@ model=${installStatus.hasModel ? installStatus.modelPath : "missing"}`,
       mediaUrls,
       mediaUrl: mediaUrls[0] || "",
       ...post.hasVideo ? { xVideoDiagnostic: videoDiagnostic } : {},
+      xTranslationIncomplete: Boolean((_c = ai.warnings) == null ? void 0 : _c.length),
+      xImageDownloadFailures: imageFailures,
       xAdvancedAiProcessed: true
     } };
   }
   async hydrateWebpageMarkdown(record, rootDir, dateFolder, title, binding = null, options = {}) {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d, _e, _f, _g;
     const signal = options.signal || null;
     throwIfAborted(signal);
     const metadata = record.metadata || {};
@@ -55663,6 +57546,9 @@ ${finalized.markdown}
         } else {
           const sourceType = isBilibiliUrl(url) ? "bilibili_url" : isXiaoyuzhouUrl(url) ? "xiaoyuzhou_url" : isWechatChannelsUrl(url) ? "wechat_channels_url" : isDouyinUrl(url) ? "douyin_url" : "";
           if (sourceType) {
+            if (fallbackOutbox.watchdog(signal) && (context == null ? void 0 : context.recordId) === getRecordId(record) && ((_g = this.currentProcessingAbortController) == null ? void 0 : _g.signal) === signal) {
+              context.extractionWatchdog = true;
+            }
             const gate = await this.evaluateCloudFallbackUserGate({
               binding,
               requireDouyinLogin: sourceType === "douyin_url",
@@ -56125,7 +58011,7 @@ ${finalized.markdown}
     return record;
   }
   async writeRecord(record, syncedAt, binding = null, legacyShouldPrefixTitle = false, progress = {}) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d, _e, _f, _g;
     if (legacyShouldPrefixTitle && typeof legacyShouldPrefixTitle === "object") {
       progress = legacyShouldPrefixTitle;
     }
@@ -56156,7 +58042,7 @@ ${finalized.markdown}
       record.metadata && record.metadata.url || ""
     ].filter(Boolean).join("\n")) : "";
     const textAsWebpage = Boolean(textWebpageUrl);
-    if (cloudFallbackCompleted && !(recordType === "webpage" || linkAsWebpage || textAsWebpage)) {
+    if (cloudFallbackCompleted && !(recordType === "file" && isRecognizedNoSpeechMetadata(record.metadata)) && !(recordType === "webpage" || linkAsWebpage || textAsWebpage)) {
       recordForMarkdown = {
         ...record,
         metadata: {
@@ -56220,6 +58106,7 @@ ${finalized.markdown}
           );
         }
       }
+      recordForMarkdown = await this.translateDeliveredX(recordForMarkdown, binding, signal);
       recordForMarkdown = await this.saveSourceMediaAttachment(recordForMarkdown, rootDir, dateFolder, title, { signal });
       title = await this.nextRecordTitle(noteDir, recordForMarkdown);
     }
@@ -56331,6 +58218,7 @@ ${finalized.markdown}
           title: fileTitle,
           committed: true,
           duplicateSkipped: true,
+          ...((_e = recordForMarkdown == null ? void 0 : recordForMarkdown.metadata) == null ? void 0 : _e.transcriptionSource) === "cloud-fallback" ? { deliveredByFallback: true } : {},
           conversionWarning: getRecordConversionWarning(recordForMarkdown),
           mediaResolutionDiagnostic: recordForMarkdown && recordForMarkdown.metadata ? recordForMarkdown.metadata.mediaResolutionDiagnostic || null : null,
           conversionDiagnostic: recordForMarkdown && recordForMarkdown.metadata ? recordForMarkdown.metadata.conversionDiagnostic || null : null,
@@ -56400,13 +58288,14 @@ ${finalized.markdown}
         }
       }
     }
-    if (verifiedArticleLease) (_e = this.wechatVerifiedArticleCache) == null ? void 0 : _e.take(verifiedArticleLease.url, verifiedArticleLease.article);
+    if (verifiedArticleLease) (_f = this.wechatVerifiedArticleCache) == null ? void 0 : _f.take(verifiedArticleLease.url, verifiedArticleLease.article);
     return {
       recordId: getRecordId(record),
       filePath,
       title: fileTitle,
       ...qualityRejectedPartial ? { partialSaved: { recordId: getRecordId(recordForMarkdown), filePath, title: fileTitle } } : {},
       committed: !qualityRejectedPartial,
+      ...((_g = recordForMarkdown == null ? void 0 : recordForMarkdown.metadata) == null ? void 0 : _g.transcriptionSource) === "cloud-fallback" ? { deliveredByFallback: true } : {},
       conversionWarning: getRecordConversionWarning(recordForMarkdown),
       mediaResolutionDiagnostic: recordForMarkdown && recordForMarkdown.metadata ? recordForMarkdown.metadata.mediaResolutionDiagnostic || null : null,
       conversionDiagnostic: recordForMarkdown && recordForMarkdown.metadata ? recordForMarkdown.metadata.conversionDiagnostic || null : null,
@@ -56763,8 +58652,31 @@ ${finalized.markdown}
       code
     }, binding);
   }
+  // Only look up known pending jobs, at serial writer boundaries. Never
+  // enqueue an arbitrary newly discovered record from a different generation.
+  async refreshBatchDeliveries(binding, skipped, sources, checkedSubmissions) {
+    const waiting = skipped.filter((item) => item.reason === "cloud-fallback-processing" && item.jobId && sources.has(item.recordId));
+    const { records } = await this.pollCloudFallbackJobs(
+      binding,
+      waiting.map((item) => sources.get(item.recordId)),
+      checkedSubmissions
+    );
+    const ready = [];
+    for (const item of waiting) {
+      const source = sources.get(item.recordId);
+      const next = records.find((r) => {
+        var _a, _b;
+        return getRecordId(r) === item.recordId && ((_a = r.metadata) == null ? void 0 : _a.cloudFallbackJobId) === item.jobId && getCloudFallbackRecordRetryCount(r) === getCloudFallbackRecordRetryCount(source) && (!((_b = source.metadata) == null ? void 0 : _b.cloudFallbackDeliveryKey) || r.metadata.cloudFallbackDeliveryKey === source.metadata.cloudFallbackDeliveryKey) && (isCloudFallbackCompletedRecord(r) || isCloudFallbackTerminalRecord(r));
+      });
+      if (next && !ready.some((r) => getRecordId(r) === item.recordId)) {
+        ready.push(next);
+        skipped.splice(skipped.indexOf(item), 1);
+      }
+    }
+    return ready;
+  }
   async syncBinding(binding, checkedSubmissions = null) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l;
     this.ensureSerializedSaveData();
     clearXiaohongshuRestriction();
     const bindingLabel = binding && (binding.label || binding.token) ? binding.label || binding.token : "";
@@ -56787,7 +58699,13 @@ ${finalized.markdown}
     let records = payload.data || [];
     const cloudFallbackPoll = await this.pollCloudFallbackJobs(binding, records, checkedSubmissions);
     const heldSubmissions = await this.flushFallbackIntents(binding, records, cloudFallbackPoll.jobs);
-    records = cloudFallbackPoll.records;
+    const sources = new Map((Array.isArray(records) ? records : []).map((row) => [getRecordId(row), row]));
+    records = [...cloudFallbackPoll.records];
+    for (const row of records) if (!sources.has(getRecordId(row))) sources.set(getRecordId(row), row);
+    const priority = /* @__PURE__ */ __name((row) => isCloudFallbackCompletedRecord(row) || isCloudFallbackTerminalRecord(row) || isCloudFallbackPendingRecord(row) ? 0 : 1, "priority");
+    records.sort((a, b) => priority(a) - priority(b));
+    const batchSize = records.length;
+    let nextDeliveryCheck = 0, checksLeft = 2;
     const pendingReview = normalizePendingReviewSummary(payload && payload.meta && payload.meta.pendingReview);
     const syncSnapshot = normalizeSyncRecordDiagnosticSnapshot(payload && payload.meta && payload.meta.syncSnapshot);
     const lifecycleAdvertised = Boolean(payload && payload.meta && payload.meta.syncLifecycleStatus === true);
@@ -56807,6 +58725,20 @@ ${finalized.markdown}
     for (let index = 0; index < records.length; index += 1) {
       if (this.autoSyncDisposed || this.backgroundSyncActive && this.settings.autoSyncEnabled === false) break;
       if (this.backgroundSyncActive && !this.getAutoSyncBindings().some((item) => item.token === binding.token)) break;
+      if (checksLeft && skipped.some((item) => item.reason === "cloud-fallback-processing" && item.jobId)) {
+        if (!nextDeliveryCheck) nextDeliveryCheck = Date.now() + 9e4;
+        if (Date.now() >= nextDeliveryCheck) {
+          checksLeft -= 1;
+          try {
+            const ready = await this.refreshBatchDeliveries(binding, skipped, sources, checkedSubmissions);
+            records.splice(index, 0, ...ready);
+          } catch (error) {
+            if (isAbortError(error)) throw error;
+          }
+          nextDeliveryCheck = Date.now() + 9e4;
+          if (this.autoSyncDisposed || this.backgroundSyncActive && (this.settings.autoSyncEnabled === false || !this.getAutoSyncBindings().some((item) => item.token === binding.token))) break;
+        }
+      }
       const record = records[index];
       const recordId = getRecordId(record);
       const cloudFallbackPending2 = isCloudFallbackPendingRecord(record);
@@ -56819,7 +58751,7 @@ ${finalized.markdown}
       }
       let writeSlot = null;
       let coldRestore = null;
-      const scopedDelivery = /^[a-f0-9]{64}$/.test(((_b = record.metadata) == null ? void 0 : _b.cloudFallbackDeliveryKey) || "") && record.metadata.cloudFallbackStatus === "succeeded" && isCloudFallbackRecordGenerationCurrent(record) ? fallbackDeliveryId(record) : "";
+      const scopedDelivery = /^[a-f0-9]{64}$/.test(((_b = record.metadata) == null ? void 0 : _b.cloudFallbackDeliveryKey) || "") && ["succeeded", "no_speech"].includes(record.metadata.cloudFallbackStatus) && isCloudFallbackRecordGenerationCurrent(record) ? fallbackDeliveryId(record) : "";
       const autoRetryKey = this.getAutoSyncRecordKey(binding, recordId);
       const previousFailure = this.getRecentSyncFailures().find((item) => item.recordId === recordId && item.bindingToken === normalizeBindCodeInput(binding.token));
       const previousAttemptId = String(previousFailure && previousFailure.attemptId || "").trim();
@@ -56861,8 +58793,8 @@ ${finalized.markdown}
       }
       const progress = {
         bindingLabel,
-        current: index + 1,
-        total: records.length
+        current: Math.max(1, index + 1 - (records.length - batchSize)),
+        total: batchSize
       };
       let lifecycle = { enabled: false };
       let localCommitFact = null;
@@ -57156,7 +59088,7 @@ ${finalized.markdown}
         }
         localCommitFact = item;
         if (this.autoSyncController) this.autoSyncController.succeeded(autoRetryKey);
-        written.push(item);
+        written.push(cloudFallbackCompleted ? { ...item, deliveredByFallback: true } : item);
         if (item.conversionWarning) {
           conversionWarnings.push(item.conversionWarning);
         }
@@ -57233,7 +59165,21 @@ ${finalized.markdown}
           skipped.push({ recordId, reason: "cloud-fallback-submission-pending" });
           continue;
         }
-        if (recordProcessingStalled && !((_j = error == null ? void 0 : error.diagnostic) == null ? void 0 : _j.cloudFallback) && (!error || error.code !== "CLOUD_FALLBACK_QUEUED")) {
+        const ctx = this.currentProcessingContext;
+        let timeoutDecision;
+        if (recordProcessingStalled && error && lifecycle.attemptId && (ctx == null ? void 0 : ctx.attemptId) === lifecycle.attemptId && ctx.recordId === recordId && this.currentProcessingAbortController === processingAbortController) {
+          const rejected = ctx.extractionWatchdog && ctx.submissionRejected === error ? submissionGate(error) : null;
+          const localGate = ctx.localAsrAttempted && error.code === "RECORD_PROCESSING_TIMEOUT" && error.cloudFallbackGateCode;
+          const decision = sanitizeFallbackDecision(ctx.extractionWatchdog && ((_j = error.diagnostic) == null ? void 0 : _j.cloudFallback) || (rejected || localGate) && {
+            status: "not_submitted",
+            code: (rejected == null ? void 0 : rejected.gateCode) || localGate,
+            stage: rejected == null ? void 0 : rejected.gateStage
+          });
+          if ((decision == null ? void 0 : decision.status) === "not_submitted" && decision.code !== "CLOUD_FALLBACK_SUBMIT_FAILED") {
+            timeoutDecision = decision;
+          }
+        }
+        if (recordProcessingStalled && !((_k = error == null ? void 0 : error.diagnostic) == null ? void 0 : _k.cloudFallback) && (!error || error.code !== "CLOUD_FALLBACK_QUEUED")) {
           error = Object.assign(new Error("单条记录处理长时间没有进展（超过 15 分钟），已标记失败并继续下一条；请在小程序里重试这条记录。"), {
             code: "RECORD_PROCESSING_TIMEOUT"
           });
@@ -57246,8 +59192,21 @@ ${finalized.markdown}
           });
           continue;
         }
+        const queuedJob = (error == null ? void 0 : error.code) === "CLOUD_FALLBACK_QUEUED" && error.cloudFallbackJob && normalizeCloudFallbackJob(error.cloudFallbackJob);
+        if ((queuedJob == null ? void 0 : queuedJob.status) === "failed" && queuedJob.retryable === false && ["CLOUD_MEDIA_TOO_LONG", "CLOUD_MEDIA_DURATION_UNKNOWN"].includes((_l = queuedJob.error) == null ? void 0 : _l.code) && queuedJob.recordId === recordId && isCloudFallbackJobForRecord(queuedJob, record) && queuedJob.bindingFingerprint === getSyncLifecycleBindingFingerprint(binding.token) && queuedJob.clientId === this.settings.clientId) {
+          error = Object.assign(new Error(queuedJob.error.message), {
+            code: "CLOUD_FALLBACK_FAILED",
+            fallbackStatus: "failed",
+            diagnostic: { cloudFallback: {
+              status: "failed",
+              code: queuedJob.error.code,
+              stage: "duration",
+              jobId: queuedJob.jobId,
+              recordRetryCount: queuedJob.recordRetryCount
+            } }
+          });
+        }
         if (error && error.code === "CLOUD_FALLBACK_QUEUED") {
-          const queuedJob = error.cloudFallbackJob && normalizeCloudFallbackJob(error.cloudFallbackJob);
           if (queuedJob) {
             try {
               await this.attachCloudFallbackRecordContext(queuedJob, record, binding, lifecycle);
@@ -57274,7 +59233,7 @@ ${finalized.markdown}
           }
           continue;
         }
-        const message = failureMessage(error) || error.message || String(error);
+        const message = localFallbackSetupHint(error) || failureMessage(error) || error.message || String(error);
         const setupRequired = isSetupRequired(error);
         const partialSavedInfo = error.partialSaved || null;
         const deletionResult = await this.consumePendingStoppedTranscriptionDelete(getRecordId(record));
@@ -57291,6 +59250,7 @@ ${finalized.markdown}
           diagnosticId,
           binding,
           error,
+          timeoutDecision,
           stage: progress.stage || "processing",
           retryCount: record.retryCount,
           sourceUrl: sanitizeSourceLink(getDiagnosticSourceUrl(record))

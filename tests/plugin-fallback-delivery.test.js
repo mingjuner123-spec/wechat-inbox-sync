@@ -140,6 +140,123 @@ async function test(name, run) { await run(); count++; console.log(`PASS ${name}
     p.acknowledgeCloudFallbackJobForRecord = async () => { events.push('ack'); if (ackFails) throw Error('offline'); };
     return { p, events };
   }
+  const proof = require(path.join(root, 'src/silence-proof'));
+  const strong = (more={}) => ({ deliveryKey: 'd'.repeat(64), recordSourceFingerprint: cloudFallbackRecordSourceFingerprint(record),
+    error: proof.outcome('verified-silent-audio').error, retryable: false, ...more });
+  await test('scoped no speech claims, writes original link, commits marker, then completes and acknowledges', async () => {
+    const { p, events } = flow('no_speech');
+    const { hasFallbackDeliveryMarker } = require(path.join(root, 'src/fallback-delivery-marker'));
+    Object.assign(p.settings.cloudFallbackJobs[0],strong());
+    const files = new Map();
+    p.settings = { ...Plugin.__test.mergeSettings({ inboxDir: 'Inbox', noteSaveMode: 'root', aiProvider: 'off' }), ...p.settings };
+    p.ensureFolder = async () => {}; p.nextRecordTitle = async () => 'fixture';
+    p.saveSourceMediaAttachment = p.enrichRecordMetadataWithAi = async r => r;
+    p.appendAdvancedAi = async s => s;
+    p.app = { vault: { create: async (f, s) => { assert(!files.has(f)); files.set(f, s); }, getMarkdownFiles: () => [...files.keys()].filter(f => f.endsWith('.md')).map(path => ({ path })), cachedRead: async f => files.get(f.path), adapter: { exists: async f => files.has(f), read: async f => files.get(f), write: async (f, s) => files.set(f, s), remove: async f => files.delete(f) } } };
+    let saved;
+    p.writeRecord = async (r,...rest) => {
+      saved=r;
+      const item = await Plugin.prototype.writeRecord.call(p,r,...rest);
+      events.push('write');
+      return item;
+    };
+    const result = await p.syncBinding(binding,false);
+    assert.deepEqual(events,['claim','write','ack','complete']);
+    assert.equal(result.written.length,1);
+    assert.equal(saved.metadata.cloudFallbackResultKind,'no_speech');
+    const note = files.get(result.written[0].filePath);
+    assert.ok(hasFallbackDeliveryMarker(note,saved));
+    assert.ok(note.includes(record.content));
+    assert.match(note,/未检测到可转写语音/);
+    assert.doesNotMatch(note,/转写失败|转写处理中|synthetic transcript/);
+    assert.equal(await Plugin.prototype.findExistingRecordNotePath.call(p,saved),result.written[0].filePath);
+  });
+  await test('no speech cannot displace a scoped result or borrow text across devices',async()=>{
+    const silent=job({status:'no_speech',transcription:'',...strong()}), tx=job({...strong(),jobId:'text-job',error:null});
+    const anchored={...record,metadata:{...record.metadata,cloudFallbackJobId:silent.jobId}};
+    for(const rows of [[silent,tx],[tx,silent]]) assert.equal(selectCloudFallbackDelivery(rows,anchored),tx);
+    assert.equal(selectCloudFallbackDelivery([silent,{...tx,clientId:'other'}],anchored),silent);
+    assert.equal(selectCloudFallbackDelivery([silent,{...tx,recordRetryCount:1}],anchored),silent);
+    assert.equal(selectCloudFallbackDelivery([silent,{...tx,deliveryKey:'a'.repeat(64)}],anchored),silent);
+    assert.equal(selectCloudFallbackDelivery([silent,{...tx,transcription:''}],anchored).jobId,tx.jobId);
+    const existing={...record,metadata:{...record.metadata,transcription:'kept',transcriptionStatus:'success'}};
+    const p=plugin([silent]);
+    const got=await p.pollCloudFallbackJobs(binding,[existing]);
+    assert.equal(got.records[0].metadata.transcription,'kept');
+    assert.equal(got.records[0].metadata.cloudFallbackJobId,undefined);
+  });
+  for(const [name,invalid] of Object.entries({
+    missingProof:{error:null},weak:{error:{...strong().error,stage:'empty-transcript-after-success'}},
+    stale:{recordRetryCount:1}, wrongSource:{recordSourceFingerprint:'a'.repeat(64)},
+    weakIdentity:{deliveryKey:''}, retryable:{retryable:true},wrongDevice:{clientId:'other'},
+  })) await test('unverified no speech cannot commit or ACK '+name,async()=>{
+    const {p,events}=flow('no_speech');
+    Object.assign(p.settings.cloudFallbackJobs[0],strong(invalid));
+    await p.syncBinding(binding,false);
+    assert.ok(!events.includes('ack')&&!events.includes('write'));
+  });
+  await test('completion outage preserves local receipt and committed delivery for replay',async()=>{
+    const {p,events}=flow('no_speech',{reportFails:true});
+    Object.assign(p.settings.cloudFallbackJobs[0],strong());
+    await p.syncBinding(binding,false);
+    assert.deepEqual(events,['claim','write','ack','complete']);
+    assert.ok(p.findCompletedSyncReceipt(binding,record.id)?.fallbackDeliveryId);
+    assert.equal(p.settings.pendingSyncLifecycleAttempts[0].stage,'committed');
+  });
+  for(const [name,weak] of [['valid',false],['missing evidence',true],['partial count',true]]) await test('X poll '+name,async()=>{
+    const base={...record,content:'https://x.com/example/status/123456',metadata:{platform:'X',url:'https://x.com/example/status/123456'}};
+    const x=job({...strong(),sourceType:'x_url',status:'no_speech',transcription:'',recordSnapshot:base,
+      recordSourceFingerprint:cloudFallbackRecordSourceFingerprint(base),sourceUrl:base.content,
+      content:{markdown:'original',imageUrls:[],videoCount:2,noSpeechVideoCount:name==='partial count'?1:2},
+      error:name==='missing evidence'?null:proof.outcome('all-x-videos-verified').error});
+    const p=plugin([x]);
+    const got=(await p.pollCloudFallbackJobs(binding,[base])).records[0];
+    const {fallbackDeliveryId}=require(path.join(root,'src/fallback-delivery-marker'));
+    assert.equal(Boolean(fallbackDeliveryId(got)),!weak);
+    if(!weak)assert.equal(got.metadata.markdown,'original');
+  });
+  for(const [name,m] of Object.entries({valid:{},missing:{providerRequestId:''},unready:{mediaReady:false},bad:{mediaFormat:'mp4'}}))
+    await test('provider controlled media '+name,async()=>{
+      const {p,events}=flow('no_speech');
+      Object.assign(p.settings.cloudFallbackJobs[0],strong({
+        error:proof.providerProof({status:'no_speech',providerNoSpeechCode:'20000003'},'fixture').error,
+        providerRequestId:'fixture',mediaReady:true,mediaFormat:'mp3',mediaSize:1000,phase:'asr',backend:'doubao',...m,
+      }));
+      await p.syncBinding(binding,false);
+      assert.equal(events.includes('write'),name==='valid');
+      assert.equal(events.includes('ack'),name==='valid');
+    });
+  await test('long serial batch releases a known finished job before the next slow capture and only once', async () => {
+    for (const outcome of ['succeeded','failed','waiting','offline','none']) {
+      const {p,events}=flow('succeeded');
+      const regular=['one','two','three','four','five'].map(id=>({...record,id}));
+      const linked=status=>({...record,metadata:{...record.metadata,cloudFallbackJobId:'job-first',cloudFallbackStatus:status,
+        ...(status==='succeeded'?{transcriptionStatus:'success',transcription:'fixture'}:{})}});
+      const writes=[];
+      let checks=0, now=Date.now();
+      const oldNow=Date.now;
+      try {
+        Date.now=()=>now;
+        p.requestJson=async url=>{assert.ok(url.startsWith('/records?'));return {data:regular,meta:{syncLifecycleStatus:true}};};
+        p.pollCloudFallbackJobs=async (_binding, rows)=>{
+          if (++checks===1) return {records:outcome==='none'?regular:[...regular,linked('queued')],jobs:[]};
+          assert.deepEqual(rows.map(r=>r.id),[record.id]);
+          if(outcome==='offline')throw Error('offline');
+          return {records:[linked(outcome==='waiting'?'queued':outcome)],jobs:[]};
+        };
+        p.acknowledgeCloudFallbackJobForRecord=async r=>{if(r.metadata.cloudFallbackJobId) events.push('ack');};
+        p.writeRecord=async r=>{writes.push(r.id);now+=100000;return {recordId:r.id,title:r.id,committed:true};};
+        const result=await p.syncBinding(binding,false);
+        const delivered=outcome==='succeeded', remains=['waiting','offline'].includes(outcome);
+        assert.equal(checks,outcome==='none'?1:remains?3:2);
+        assert.deepEqual(writes,delivered?['one',record.id,'two','three','four','five']:regular.map(r=>r.id));
+        assert.equal(result.cloudFallbackPending,remains?1:0);
+        assert.equal(result.failed.length,outcome==='failed'?1:0);
+        assert.equal(result.written.filter(r=>r.deliveredByFallback).length,delivered?1:0);
+        assert.equal(events.filter(e=>e==='ack').length,delivered?1:0);
+      } finally {Date.now=oldNow;}
+    }
+  });
   await test('new delivery always validates with server even during active local lease', async () => {
     const p = plugin(); let body;
     p.reportSyncLifecycleStatus = async (_id, input) => { body = input; return { data: { attemptId: 'server-validated', leaseUntil: '2099-01-01T00:00:00Z' } }; };
@@ -176,8 +293,10 @@ async function test(name, run) { await run(); count++; console.log(`PASS ${name}
     const { p, events } = flow('succeeded'); const result = await p.syncBinding(binding, false);
     assert.equal(result.written.length, 1); assert.deepEqual(events, ['claim', 'write', 'ack', 'complete']);
   });
-  for (const failure of [404, 405, 500]) await test('completion outage replays the original numbered commit without rewriting: ' + failure, async () => {
-    const { p, events } = flow('succeeded');
+  for (const state of ['succeeded','no_speech']) for (const failure of [404, 405, 500]) await test(state+' completion outage replays the original numbered commit without rewriting: ' + failure, async () => {
+    const { p, events } = flow(state);
+    if(state==='no_speech')Object.assign(p.settings.cloudFallbackJobs[0],strong());
+
     const attempts = [];
     p.reportSyncRecordCompletionBestEffort = Plugin.prototype.reportSyncRecordCompletionBestEffort;
     p.acknowledgeCloudFallbackJobForRecord = Plugin.prototype.acknowledgeCloudFallbackJobForRecord;
@@ -380,11 +499,20 @@ async function test(name, run) { await run(); count++; console.log(`PASS ${name}
     p.saveSourceMediaAttachment = p.enrichRecordMetadataWithAi = async r => r;
     p.appendAdvancedAi = async s => s;
     p.app = { vault: { create: async (f, s) => { assert(!files.has(f)); files.set(f, s); }, getMarkdownFiles: () => [...files.keys()].filter(f => f.endsWith('.md')).map(path => ({ path })), cachedRead: async f => files.get(f.path), adapter: { exists: async f => files.has(f), read: async f => files.get(f), write: async (f, s) => files.set(f, s), remove: async f => files.delete(f) } } };
-    const r = { ...record, type: 'webpage', content:'https://x.com/example/status/123456', metadata: { title: 'fixture', platform:'X', markdown:'## 正文\n\n原帖文字和图片\n\n'+(outcome==='transcription'?'完整转写':'原文已保存'), cloudFallbackJobId:'x-job', cloudFallbackStatus:outcome==='no_speech'?'no_speech':'succeeded', cloudFallbackResultKind:outcome, cloudFallbackDeliveryKey:'d'.repeat(64), transcriptionStatus:outcome==='no_speech'?'no_speech':outcome==='transcription'?'success':undefined, conversionStatus:outcome==='no_speech'?'no_speech':'success', noSpeechEvidence:outcome==='no_speech'?'cloud-confirmed-no-speech':undefined, transcription:outcome==='transcription'?'完整转写':'', transcriptionSource:'cloud-fallback',cloudFallbackRecordRetryCount:0 } };
+    const r = { ...record, type: 'webpage', content:'https://x.com/example/status/123456', metadata: { title: 'fixture', platform:'X', markdown:'## 正文\n\n原帖文字和图片\n\n'+(outcome==='transcription'?'完整转写':'原文已保存'), cloudFallbackJobId:'x-job', ...(outcome==='no_speech'?{cloudFallbackError:proof.outcome('all-x-videos-verified').error}:{}), cloudFallbackStatus:outcome==='no_speech'?'no_speech':'succeeded', cloudFallbackResultKind:outcome, cloudFallbackDeliveryKey:'d'.repeat(64), transcriptionStatus:outcome==='no_speech'?'no_speech':outcome==='transcription'?'success':undefined, conversionStatus:outcome==='no_speech'?'no_speech':'success', noSpeechEvidence:outcome==='no_speech'?'cloud-confirmed-no-speech':undefined, transcription:outcome==='transcription'?'完整转写':'', transcriptionSource:'cloud-fallback',cloudFallbackRecordRetryCount:0 } };
+    r.metadata.url = r.content;
+    r.metadata.markdown += '\n\nThis is the saved original.';
+    let translations = 0;
+    p.requestJson=async (path,verb,payload)=>{
+      assert.equal(path,'/x/translate');translations++;
+      return {data:{translations:payload.items.map(item=>({id:item.id,text:'这是保存的原文。'}))}};
+    };
     p.hydrateXArticle = async value => value;
     const item = await p.writeRecord(r, new Date().toISOString(), binding, false);
     assert.equal(item.committed, true);
     assert.match(files.get(item.filePath),/原帖文字和图片/);
+    assert.match(files.get(item.filePath),/这是保存的原文。\n\n> This is the saved original\./);
+    assert.equal(translations,1);
     if(outcome==='transcription')assert.match(files.get(item.filePath),/完整转写/);
     assert(hasFallbackDeliveryMarker(files.get(item.filePath), r));
     assert.equal(await Plugin.prototype.findExistingRecordNotePath.call(p, r), item.filePath);
