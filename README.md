@@ -104,12 +104,16 @@ Then choose **Local transcription** in the plugin settings and click **One-click
 4. Markdown notes and attachments are written locally into the current vault.
 5. After successful sync, the plugin marks the cloud record as synced.
 
-## Privacy
+## Privacy and network use
 
-- The plugin stores the sync API URL, bind code, and optional speech API keys locally in the current Obsidian vault configuration.
-- Speech API keys are not sent to the mini program by this plugin. They are only used locally by the plugin when it calls the selected speech provider.
-- The plugin sends network requests to the configured sync API and, only when enabled, to the selected speech-to-text provider.
-- Cloud inbox content exists in the configured CloudBase environment until the backend marks it synced and applies its cleanup policy.
+Version 1.4.66 removes the automatic reporting of local transcription events and sync diagnostics. Queued diagnostic events from older versions are discarded on upgrade. You can still inspect and copy diagnostic information locally. Review it before choosing to share it. Updating this plugin does not erase data previously sent to a server.
+
+- The plugin stores connection settings, binding credentials and optional speech API keys in the vault configuration. Treat these files as private.
+- Binding, entitlement checks and sync use the configured sync service. Sync may run in the background. The service receives record and device identifiers, processing status, failure codes and completion acknowledgments including note titles. Cloud inbox data is subject to the service's cleanup policy.
+- Web extraction contacts the original sites, media hosts and supported content providers. For example, X extraction can request an alternative public representation of a post from FxEmbed. Attachments can be retrieved from temporary cloud URLs.
+- Local transcription and OCR use components outside the vault. Component installation or repair can contact download servers. If you use a speech provider, the plugin sends the input to that provider with the configured credentials.
+- Cloud fallback can send source links or media, task details and failure context to the configured service for processing. Translation, transcript correction and AI metadata features can send text, titles or source information to the sync service or configured provider. These operations may run during sync depending on your settings and access.
+- The plugin no longer checks for new versions on startup or after a sync failure.
 
 ## Supported Content
 

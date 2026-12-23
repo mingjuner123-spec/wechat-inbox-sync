@@ -6,7 +6,6 @@ const Module = require('node:module');
 const {
   ALLOWED_EVENT_FIELDS,
   createDiagnosticId,
-  createSyncDiagnosticReporter,
   getBindingFingerprint,
   normalizeDiagnosticEvent,
   normalizeOutbox,
@@ -110,215 +109,11 @@ const eventTwo = makeEvent({ attemptId: 'attempt-00000002' });
 assert.notStrictEqual(eventOne.eventId, eventTwo.eventId, 'event id includes attempt identity');
 
 async function runOutboxTests() {
-  let clock = nowValue;
-  let persisted = [];
-  const calls = [];
-  let mode = 'fail';
-  let filteredSnapshot = null;
-  const legacySuccessReporter = createSyncDiagnosticReporter({
-    initialOutbox: [{
-      event: makeEvent({
-        eventId: 'event-legacy-success-0001',
-        outcome: 'succeeded',
-      }),
-      bindingFingerprint: getBindingFingerprint(bindingA),
-      createdAt: new Date(clock).toISOString(),
-      nextAttemptAt: clock,
-      uploadAttempts: 0,
-    }],
-    now: () => clock,
-    saveOutbox: async (value) => { filteredSnapshot = JSON.parse(JSON.stringify(value)); },
-  });
-  await legacySuccessReporter.whenIdle();
-  assert.deepStrictEqual(filteredSnapshot, [], 'legacy success outbox entries are filtered and persisted');
-  assert.strictEqual(legacySuccessReporter.getPendingCount(), 0);
-  const rejectedSuccess = legacySuccessReporter.enqueue(
-    makeEvent({ eventId: 'event-new-success-0001', outcome: 'success' }),
-    bindingA,
-  );
-  assert.strictEqual(rejectedSuccess.queued, false, 'success outcomes are rejected before enqueue');
-  assert.strictEqual(rejectedSuccess.reason, 'success-outcome-rejected');
-  legacySuccessReporter.dispose();
-
-  const reporter = createSyncDiagnosticReporter({
-    initialOutbox: [],
-    now: () => clock,
-    pluginVersion: '1.3.175',
-    platform: 'win32',
-    getBindings: () => [bindingA],
-    retryBaseMs: 1000,
-    requestTimeoutMs: 20,
-    saveOutbox: async (value) => { persisted = JSON.parse(JSON.stringify(value)); },
-    postEvents: async (events, binding) => {
-      calls.push({ events, binding });
-      if (mode === 'fail') {
-        const error = new Error('server unavailable');
-        error.status = 503;
-        throw error;
-      }
-      if (mode === 'empty-ack') return { acceptedEventIds: [] };
-      if (mode === 'no-ack') return { success: true, data: { accepted: true } };
-      return { acceptedEventIds: events.map((event) => event.eventId) };
-    },
-  });
-  assert.strictEqual(
-    reporter.enqueue(makeEvent({ attemptId: '' }), bindingA).queued,
-    false,
-    'events without a server attempt do not enter the aggregate denominator',
-  );
-  const queued = reporter.enqueue(makeEvent({ sourceLink: sourceLinkFixture }), bindingA);
-  assert.strictEqual(queued.queued, true);
-  assert.strictEqual(queued.event.sourceUrl, 'https://v.douyin.com/abc123/?from=copy&modal_id=123456789');
-  await reporter.whenIdle();
-  assert.strictEqual(persisted.length, 1);
-  assert.strictEqual(persisted[0].bindingFingerprint, getBindingFingerprint(bindingA));
-  assert.strictEqual(Object.prototype.hasOwnProperty.call(persisted[0], 'token'), false);
-  assert.strictEqual(persisted[0].event.sourceUrl, 'https://v.douyin.com/abc123/?from=copy&modal_id=123456789');
-
-  const wrongBindingFlush = await reporter.flush({ bindings: [bindingB] });
-  assert.strictEqual(wrongBindingFlush.sent, 0);
-  assert.strictEqual(calls.length, 0, 'an outbox item must not use a different binding');
-
-  const failedFlush = await reporter.flush({ bindings: [bindingA] });
-  assert.strictEqual(failedFlush.failed, 1);
-  assert.strictEqual(reporter.getPendingCount(), 1);
-  assert.strictEqual(reporter.getOutbox()[0].uploadAttempts, 1);
-  assert.ok(reporter.getOutbox()[0].nextAttemptAt > clock);
-
-  clock = reporter.getOutbox()[0].nextAttemptAt;
-  mode = 'empty-ack';
-  const emptyAckFlush = await reporter.flush({ bindings: [bindingA] });
-  assert.strictEqual(emptyAckFlush.sent, 0, 'empty acknowledgements must not dequeue events');
-  assert.strictEqual(emptyAckFlush.failed, 1);
-  assert.strictEqual(reporter.getPendingCount(), 1);
-  assert.strictEqual(reporter.getOutbox()[0].uploadAttempts, 2);
-
-  clock = reporter.getOutbox()[0].nextAttemptAt;
-  mode = 'no-ack';
-  const noAckFlush = await reporter.flush({ bindings: [bindingA] });
-  assert.strictEqual(noAckFlush.sent, 0, 'a response without explicit event ids must not dequeue');
-  assert.strictEqual(noAckFlush.failed, 1);
-  assert.strictEqual(reporter.getPendingCount(), 1);
-  assert.strictEqual(reporter.getOutbox()[0].uploadAttempts, 3);
-
-  const restart = createSyncDiagnosticReporter({
-    initialOutbox: persisted,
-    now: () => clock,
-    pluginVersion: '1.3.175',
-    platform: 'win32',
-    getBindings: () => [bindingA],
-    retryBaseMs: 1,
-    saveOutbox: async (value) => { persisted = JSON.parse(JSON.stringify(value)); },
-    postEvents: async (events, binding) => {
-      calls.push({ events, binding });
-      return { success: true, data: { acceptedEventIds: events.map((event) => event.eventId) } };
-    },
-  });
-  // The persisted snapshot was captured after the first failed request. It is
-  // still a durable event after a new reporter instance is created.
-  assert.strictEqual(restart.getPendingCount(), 1);
-  clock = restart.getOutbox()[0].nextAttemptAt;
-  const sent = await restart.flush({ bindings: [bindingA] });
-  assert.strictEqual(sent.sent, 1);
-  assert.strictEqual(restart.getPendingCount(), 0);
-
-  const batchCalls = [];
-  const batchReporter = createSyncDiagnosticReporter({
-    initialOutbox: [],
-    now: () => clock,
-    pluginVersion: '1.3.175',
-    platform: 'win32',
-    getBindings: () => [bindingA],
-    saveOutbox: async () => {},
-    postEvents: async (events, binding) => {
-      batchCalls.push({ events, binding });
-      return { success: true, data: { eventId: events[0].eventId } };
-    },
-  });
-  batchReporter.enqueue(makeEvent({ eventId: 'event-batch-0001', syncRecordId: 'record-batch-1' }), bindingA);
-  batchReporter.enqueue(makeEvent({ eventId: 'event-batch-0002', syncRecordId: 'record-batch-2' }), bindingA);
-  await batchReporter.whenIdle();
-  const partialBatch = await batchReporter.flush({ bindings: [bindingA] });
-  assert.strictEqual(batchCalls.length, 1, 'diagnostics are posted as one batch');
-  assert.strictEqual(batchCalls[0].events.length, 2);
-  assert.strictEqual(partialBatch.sent, 1, 'single-event acknowledgement removes only that event');
-  assert.strictEqual(batchReporter.getPendingCount(), 1, 'unacknowledged batch item remains durable');
-  batchReporter.dispose();
-
-  let releaseRaceBindingA;
-  let raceBindingAStarted;
-  const raceBindingAStartedPromise = new Promise((resolve) => { raceBindingAStarted = resolve; });
-  const raceCalls = [];
-  const raceReporter = createSyncDiagnosticReporter({
-    initialOutbox: [
-      {
-        event: makeEvent({
-          eventId: 'event-race-binding-a-0001',
-          attemptId: 'attempt-race-binding-a-1',
-          syncRecordId: 'record-race-a',
-        }),
-        bindingFingerprint: getBindingFingerprint(bindingA),
-        createdAt: new Date(clock).toISOString(),
-        nextAttemptAt: clock,
-        uploadAttempts: 0,
-      },
-      {
-        event: makeEvent({
-          eventId: 'event-race-binding-b-0001',
-          attemptId: 'attempt-race-binding-b-1',
-          syncRecordId: 'record-race-b',
-        }),
-        bindingFingerprint: getBindingFingerprint(bindingB),
-        createdAt: new Date(clock).toISOString(),
-        nextAttemptAt: clock,
-        uploadAttempts: 0,
-      },
-    ],
-    now: () => clock,
-    getBindings: () => [bindingA, bindingB],
-    saveOutbox: async () => {},
-    postEvents: async (events, binding) => {
-      raceCalls.push({ events, binding });
-      if (binding === bindingA) {
-        raceBindingAStarted();
-        await new Promise((resolve) => { releaseRaceBindingA = resolve; });
-      }
-      return { acceptedEventIds: events.map((event) => event.eventId) };
-    },
-  });
-  const raceFlush = raceReporter.flush({ bindings: [bindingA, bindingB] });
-  await raceBindingAStartedPromise;
-  const clearedDuringRace = await raceReporter.clearRecord({
-    binding: bindingB,
-    syncRecordId: 'record-race-b',
-  });
-  assert.strictEqual(clearedDuringRace.cleared, 1);
-  releaseRaceBindingA();
-  const raceResult = await raceFlush;
-  assert.strictEqual(raceResult.sent, 1);
-  assert.deepStrictEqual(raceCalls.map((call) => call.binding), [bindingA], 'a deferred binding does not send a record cleared while A was in flight');
-  assert.strictEqual(raceReporter.getPendingCount(), 0);
-  raceReporter.dispose();
-
-  let timedOut = false;
-  const timeoutReporter = createSyncDiagnosticReporter({
-    initialOutbox: [],
-    now: () => clock,
-    getBindings: () => [bindingA],
-    requestTimeoutMs: 5,
-    retryBaseMs: 1000,
-    postEvents: () => new Promise(() => {}),
-  });
-  timeoutReporter.enqueue(makeEvent({ eventId: 'event-timeout-0001' }), bindingA);
-  const began = Date.now();
-  const timeoutResult = await timeoutReporter.flush({ bindings: [bindingA] });
-  timedOut = Date.now() - began < 1000;
-  assert.strictEqual(timedOut, true, 'report request has a bounded timeout');
-  assert.strictEqual(timeoutResult.failed, 1);
-  timeoutReporter.dispose();
-  assert.strictEqual(timeoutReporter.enqueue(makeEvent({ eventId: 'event-after-stop-1' }), bindingA).queued, false);
-  reporter.dispose();
-  restart.dispose();
+  // Legacy outboxes of every kind are discarded before the first start.
+  const helper = require('../obsidian-plugin/wechat-inbox-sync/src/sync-diagnostic-reporter');
+  assert.equal(helper.createSyncDiagnosticReporter, undefined);
+  assert.equal(helper.DIAGNOSTIC_ENDPOINT, undefined);
+  assert.ok(!Object.values(helper).some(value => /requestJson|postEvents/.test(String(value))));
 }
 
 async function runPluginHookTest() {
@@ -394,7 +189,11 @@ async function runPluginHookTest() {
   const directRecord = { _id: 'record-hook-direct' };
   const directSent = [];
   const directPlugin = makePlugin(directRecord, directSent);
-  const directReporter = directPlugin.getSyncDiagnosticReporter();
+  const directEvidenceEvents = [];
+  assert.equal(directPlugin.getSyncDiagnosticReporter, undefined);
+  assert.equal(directPlugin.queueSyncDiagnosticFailure, undefined);
+  const localFailure = options => directEvidenceEvents.push(normalizeDiagnosticEvent(
+    directPlugin.formatLocalSyncFailure(options), { now: new Date().toISOString() }));
   const controlledEvidenceCases = [
     [{ code: 'DOUYIN_CHALLENGE' }, 'challenge_detected'],
     [{ code: 'DOUYIN_NO_MEDIA' }, 'parser_rejected'],
@@ -408,7 +207,7 @@ async function runPluginHookTest() {
   controlledEvidenceCases.forEach(([errorOptions, expectedEvidence], index) => {
     const controlledError = new Error('controlled diagnostic fixture');
     Object.assign(controlledError, errorOptions);
-    directPlugin.queueSyncDiagnosticFailure({
+    localFailure({
       recordId: `record-evidence-${index + 1}`,
       attemptId: `attempt-evidence-${index + 1}`,
       binding: bindingA,
@@ -418,7 +217,7 @@ async function runPluginHookTest() {
   });
   const unconfirmedNoSpeechError = new Error('no speech code without full decode evidence');
   unconfirmedNoSpeechError.code = 'TRANSCRIPTION_NO_SPEECH';
-  directPlugin.queueSyncDiagnosticFailure({
+  localFailure({
     recordId: 'record-evidence-no-speech-unconfirmed',
     attemptId: 'attempt-evidence-no-speech-unconfirmed',
     binding: bindingA,
@@ -427,29 +226,24 @@ async function runPluginHookTest() {
   });
   const genericComponentError = new Error('component install failed');
   genericComponentError.code = 'LOCAL_COMPONENT_UNAVAILABLE';
-  directPlugin.queueSyncDiagnosticFailure({
+  localFailure({
     recordId: 'record-evidence-generic-component',
     attemptId: 'attempt-evidence-generic',
     binding: bindingA,
     error: genericComponentError,
     retryCount: 0,
   });
-  await directReporter.whenIdle();
-  await directReporter.flush({ bindings: [bindingA] });
-  const directEvidenceEvents = directSent
-    .filter((call) => call.path === '/diagnostics/events')
-    .flatMap((call) => call.body.events);
+  assert.deepStrictEqual(directSent, []);
   controlledEvidenceCases.forEach(([, expectedEvidence], index) => {
     const event = directEvidenceEvents.find((candidate) => candidate.syncRecordId === `record-evidence-${index + 1}`);
-    assert.ok(event, `controlled evidence event ${index + 1} is posted`);
+    assert.ok(event, `controlled evidence event ${index + 1} is available locally`);
     assert.ok(event.evidenceCodes.includes(expectedEvidence), `controlled evidence maps to ${expectedEvidence}`);
   });
   const unconfirmedNoSpeechEvent = directEvidenceEvents.find((candidate) => candidate.syncRecordId === 'record-evidence-no-speech-unconfirmed');
-  assert.ok(unconfirmedNoSpeechEvent, 'unconfirmed no-speech event is posted');
+  assert.ok(unconfirmedNoSpeechEvent, 'unconfirmed no-speech event is available locally');
   assert.strictEqual(unconfirmedNoSpeechEvent.evidenceCodes.includes('asr_no_speech'), false, 'error code alone cannot claim no speech');
   const genericComponentEvent = directEvidenceEvents.find((candidate) => candidate.syncRecordId === 'record-evidence-generic-component');
   assert.deepStrictEqual(genericComponentEvent.evidenceCodes, ['no_matching_evidence']);
-  directReporter.dispose();
 
   const raceFixtureNow = Date.now();
   const expiredRaceEvent = makeEvent({
@@ -476,17 +270,13 @@ async function runPluginHookTest() {
   racePlugin.saveData = async (settings) => await new Promise((resolve) => {
     delayedWrites.push({ snapshot: JSON.parse(JSON.stringify(settings)), resolve });
   });
-  const raceReporter = racePlugin.getSyncDiagnosticReporter();
-  raceReporter.enqueue(makeEvent({
-    eventId: 'event-race-0001',
-    occurredAt: new Date(raceFixtureNow - 60 * 1000).toISOString(),
-  }), bindingA);
-  raceReporter.dispose();
-  const outboxWrite = raceReporter.whenIdle();
+  racePlugin.ensureSerializedSaveData();
+  const outboxWrite = racePlugin.saveData(racePlugin.settings);
   for (let index = 0; index < 5; index += 1) await Promise.resolve();
   assert.strictEqual(delayedWrites.length, 1);
   const rebindWrite = racePlugin.saveSettings({
     ...racePlugin.settings,
+    syncDiagnosticOutbox: [{event: makeEvent()}],
     bindings: [bindingB],
     token: bindingB.token,
   });
@@ -500,7 +290,7 @@ async function runPluginHookTest() {
   await rebindWrite;
   const raceSnapshot = racePlugin.settings;
   assert.strictEqual(raceSnapshot.bindings[0].token, bindingB.token.toUpperCase(), 'rebind survives serialized persistence');
-  assert.strictEqual(raceSnapshot.syncDiagnosticOutbox.length, 1, 'rebind does not erase the durable outbox');
+  assert.ok(!('syncDiagnosticOutbox' in raceSnapshot), 'rebind cannot restore a retired outbox');
 
   const successRecord = {
     _id: 'record-hook-success',
@@ -512,18 +302,14 @@ async function runPluginHookTest() {
   const successSent = [];
   const successPlugin = makePlugin(successRecord, successSent);
   const successResult = await successPlugin.syncBinding(bindingA, false);
-  const successReporter = successPlugin.getSyncDiagnosticReporter();
-  await successReporter.whenIdle();
-  await successReporter.flush({ bindings: [bindingA] });
   const successDiagnostics = successSent
     .filter((call) => call.path === '/diagnostics/events')
     .flatMap((call) => call.body.events);
   assert.strictEqual(successResult.written.length, 1, 'syncBinding success writes the local record');
   assert.strictEqual(successResult.failed.length, 0, 'syncBinding success has no failed records');
   assert.strictEqual(successDiagnostics.length, 0, 'actual syncBinding success does not create a diagnostic event');
-  assert.strictEqual(successReporter.getPendingCount(), 0, 'actual syncBinding success leaves no diagnostic outbox entry');
+  assert.ok(!('syncDiagnosticOutbox' in successPlugin.settings));
   assert.strictEqual(successSent.some((call) => /\/synced$/.test(call.path)), true, 'success waits for local write before completion ack');
-  successReporter.dispose();
 
   const cleanupCreatedAt = new Date(raceFixtureNow - (2 * 60 * 1000)).toISOString();
   const cleanupOutbox = [
@@ -565,32 +351,15 @@ async function runPluginHookTest() {
   ];
   const cleanupSent = [];
   const cleanupPlugin = makePlugin(successRecord, cleanupSent, null, null, cleanupOutbox);
-  const cleanupReporter = cleanupPlugin.getSyncDiagnosticReporter();
-  assert.strictEqual(cleanupReporter.getPendingCount(), 3);
+  for (const old of [cleanupOutbox, [...cleanupOutbox, ...cleanupOutbox], null, {events: cleanupOutbox}]) {
+    const cleaned = PluginClass.__test.mergeSettings({syncDiagnosticOutbox: old, bindings:[bindingA]});
+    assert.ok(!('syncDiagnosticOutbox' in cleaned));
+    assert.strictEqual(cleaned.bindings[0].token,bindingA.token.toUpperCase());
+  }
   await cleanupPlugin.syncBinding(bindingA, false);
-  await cleanupReporter.whenIdle();
-  const retainedAfterSuccess = cleanupReporter.getOutbox();
-  assert.strictEqual(
-    retainedAfterSuccess.some((entry) => entry.bindingFingerprint === getBindingFingerprint(bindingA)
-      && entry.event.syncRecordId === successRecord._id),
-    false,
-    'normal completion clears stale failure diagnostics for the committed binding and record',
-  );
-  assert.strictEqual(
-    retainedAfterSuccess.some((entry) => entry.bindingFingerprint === getBindingFingerprint(bindingB)
-      && entry.event.syncRecordId === successRecord._id),
-    true,
-    'normal completion keeps the same record under another binding',
-  );
-  assert.strictEqual(
-    retainedAfterSuccess.some((entry) => entry.bindingFingerprint === getBindingFingerprint(bindingA)
-      && entry.event.syncRecordId === 'record-hook-other'),
-    true,
-    'normal completion keeps other failure records under the same binding',
-  );
+  assert.ok(!('syncDiagnosticOutbox' in cleanupPlugin.settings));
   assert.strictEqual(cleanupSent.some((call) => call.path === '/diagnostics/events'), false);
   assert.strictEqual(cleanupSent.some((call) => /\/synced$/.test(call.path)), true);
-  cleanupReporter.dispose();
 
   const unacknowledgedRecord = {
     _id: 'record-hook-unacknowledged',
@@ -607,12 +376,8 @@ async function runPluginHookTest() {
     { recordId: unacknowledgedRecord._id, title: 'safe title', filePath: 'vault/safe.md', committed: false },
   );
   const unacknowledgedResult = await unacknowledgedPlugin.syncBinding(bindingA, false);
-  const unacknowledgedReporter = unacknowledgedPlugin.getSyncDiagnosticReporter();
-  await unacknowledgedReporter.whenIdle();
-  await unacknowledgedReporter.flush({ bindings: [bindingA] });
   assert.strictEqual(unacknowledgedResult.written.length, 1, 'missing write acknowledgement does not change sync business result');
   assert.strictEqual(unacknowledgedSent.some((call) => call.path === '/diagnostics/events'), false, 'success is reported only after an explicit write acknowledgement');
-  unacknowledgedReporter.dispose();
 
   const failureRecord = {
     _id: 'record-hook-failure',
@@ -626,25 +391,18 @@ async function runPluginHookTest() {
   networkError.code = 'NETWORK_FAILED';
   const failurePlugin = makePlugin(failureRecord, failureSent, networkError);
   const failureResult = await failurePlugin.syncBinding(bindingA, false);
-  const failureReporter = failurePlugin.getSyncDiagnosticReporter();
-  await failureReporter.whenIdle();
-  await failureReporter.flush({ bindings: [bindingA] });
-  const failureDiagnostics = failureSent
-    .filter((call) => call.path === '/diagnostics/events')
-    .flatMap((call) => call.body.events);
   assert.strictEqual(failureResult.written.length, 0, 'syncBinding failure does not report a local write');
   assert.strictEqual(failureResult.failed.length, 1, 'actual syncBinding failure remains failed');
-  assert.strictEqual(failureDiagnostics.length, 1, 'actual syncBinding failure enqueues one diagnostic');
-  assert.strictEqual(failureDiagnostics[0].outcome, 'failed');
-  assert.strictEqual(failureDiagnostics[0].errorType, 'NETWORK_FAILED');
-  assert.strictEqual(
-    failureDiagnostics[0].sourceUrl,
-    'https://v.douyin.com/abc123/?from=copy&modal_id=123456789',
-    'failed sync passes the record page URL through the sanitized sourceUrl field',
-  );
-  assert.deepStrictEqual(failureDiagnostics[0].evidenceCodes, ['no_matching_evidence'], 'generic network failure is not mislabeled timeout');
+  const rejected = failureSent.filter(call => call.body?.status === 'failed');
+  assert.strictEqual(rejected.length, 1);
+  assert.deepStrictEqual(Object.keys(rejected[0].body).sort(), ['attemptId', 'code', 'status']);
+  for (const calls of [successSent, cleanupSent, unacknowledgedSent, failureSent]) {
+    assert.ok(calls.every(call => call.path === '/transcriptions/fallback/jobs/recover' || /^\/records(?:\?status=pending|\/[^/]+\/(?:status|synced))$/.test(call.path)),JSON.stringify(calls.map(c=>c.path)));
+    assert.doesNotMatch(JSON.stringify(calls.map(call => call.body)), /technicalReport|sourceUrl|DO_NOT_STORE|evidenceCodes|syncDiagnosticOutbox/);
+  }
+  assert.match(failurePlugin.getSyncDiagnosticText(), /record-hook-failure/);
+  assert.doesNotMatch(failurePlugin.getSyncDiagnosticText(), /DO_NOT_STORE/);
   assert.strictEqual(failureSent.some((call) => /\/synced$/.test(call.path)), false, 'failed sync never reports completion');
-  failureReporter.dispose();
 }
 
 async function main() {

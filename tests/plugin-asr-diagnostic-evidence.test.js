@@ -12,7 +12,6 @@ const {
 } = require('../obsidian-plugin/wechat-inbox-sync/src/failure-technical-report');
 const {
   MAX_OUTBOX_BYTES,
-  createSyncDiagnosticReporter,
   getBindingFingerprint,
   normalizeDiagnosticEvent,
   normalizeOutbox,
@@ -355,52 +354,23 @@ assert.ok(normalizedOutbox.some(entry => entry.event.technicalReport.text.includ
   assert.strictEqual(asyncMediaIdentity.durationReason, 'not_probed');
   assert.strictEqual(asyncMediaIdentity.mediaKind, 'downloaded_media');
   assert.strictEqual(asyncMediaIdentity.audioStatus, 'unavailable');
-  let now = Date.parse('2026-10-09T01:06:00.000Z');
-  const uploaded = [];
-  const reporter = createSyncDiagnosticReporter({
-    initialOutbox: [normalizedOutbox[0]],
-    now: () => now,
-    getBindings: () => [binding],
-    saveOutbox: async () => {},
-    postEvents: async (events) => {
-      uploaded.push(...events);
-      return { acceptedEventIds: events.map(event => event.eventId) };
-    },
-  });
-  const result = await reporter.flush({ bindings: [binding] });
-  assert.strictEqual(result.sent, 1);
-  assert.strictEqual(uploaded.length, 1);
-  assert.ok(uploaded[0].technicalReport.text.includes('diagnostic detail'));
-  assert.strictEqual(uploaded[0].technicalReport.capturedAt, largeReport.capturedAt);
-  assert.strictEqual(uploaded[0].technicalReport.truncated, true);
-  assert.strictEqual(uploaded[0].technicalReport.originalBytes, largeReport.originalBytes);
-  assert.strictEqual(uploaded[0].technicalReport.unavailableReason, largeReport.unavailableReason);
-  assert.strictEqual(JSON.parse(uploaded[0].technicalReport.text).evidenceCompleteness, undefined);
-  assert.strictEqual(reporter.getPendingCount(), 0);
-  reporter.dispose();
-
-  let offlineNow = Date.parse('2026-10-09T01:06:00.000Z');
-  let offlinePersisted = [];
-  const offlineReporter = createSyncDiagnosticReporter({
-    initialOutbox: [normalizedOutbox[1]],
-    now: () => offlineNow,
-    getBindings: () => [binding],
-    saveOutbox: async (value) => { offlinePersisted = JSON.parse(JSON.stringify(value)); },
-    postEvents: async () => { throw new Error('offline'); },
-  });
-  const offlineResult = await offlineReporter.flush({ bindings: [binding] });
-  assert.strictEqual(offlineResult.failed, 1);
-  assert.strictEqual(offlineReporter.getOutbox()[0].fullEvidencePending, true);
-  assert.ok(offlinePersisted[0].fullEvidence, 'offline retry snapshot keeps complete compressed report');
-  assert.strictEqual(offlinePersisted[0].fullEvidence.capturedAt, largeReport.capturedAt);
-  assert.strictEqual(offlinePersisted[0].fullEvidence.truncated, true);
-  assert.strictEqual(offlinePersisted[0].fullEvidence.originalBytes, largeReport.originalBytes);
-  assert.strictEqual(offlinePersisted[0].fullEvidence.unavailableReason, largeReport.unavailableReason);
-  offlineReporter.dispose();
+  const diagnosticModule = require('../obsidian-plugin/wechat-inbox-sync/src/sync-diagnostic-reporter');
+  assert.equal(diagnosticModule.createSyncDiagnosticReporter, undefined);
+  // Historical compressed reports can be inspected locally, never rescheduled.
+  for (const legacy of normalizedOutbox.slice(0, 2)) {
+    const snapshot = JSON.parse(JSON.stringify(legacy.fullEvidence));
+    assert.equal(snapshot.capturedAt, largeReport.capturedAt);
+    assert.equal(snapshot.truncated, true);
+    assert.equal(snapshot.originalBytes, largeReport.originalBytes);
+    assert.equal(snapshot.unavailableReason, largeReport.unavailableReason);
+    const text = require('node:zlib').gunzipSync(Buffer.from(snapshot.data, 'base64')).toString('utf8');
+    assert.ok(text.includes('diagnostic detail'));
+    assert.equal(JSON.parse(text).evidenceCompleteness, undefined);
+  }
 
   fs.rmSync(fixtureDir, { recursive: true, force: true });
   fs.rmSync(sessionRoot, { recursive: true, force: true });
-  console.log('PASS: ASR input identity, bounded running checkpoints, and durable full-report retry');
+  console.log('PASS: ASR input identity, bounded running checkpoints, and local legacy diagnostic redaction');
 })().catch((error) => {
   fs.rmSync(fixtureDir, { recursive: true, force: true });
   fs.rmSync(sessionRoot, { recursive: true, force: true });

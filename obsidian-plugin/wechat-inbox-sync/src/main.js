@@ -18,9 +18,6 @@ const { buildEnglishAsrScript } = require('./asr-language-script-utils');
 const { createAutoSyncController } = require('./auto-sync-controller');
 const {
   createDiagnosticId,
-  createSyncDiagnosticReporter,
-  getBindingFingerprint,
-  normalizeOutbox,
   sanitizeSourceLink,
 } = require('./sync-diagnostic-reporter');
 const channelsDiagnostic = require('./wechat-channels-diagnostic-utils');
@@ -64,7 +61,6 @@ const failureScope = require('./failure-diagnostic-scope');
 const { runLocalAsrWithQualityRetry, shouldRetryLocalAsrQualityFailure } = require('./local-asr-quality-retry');
 const { correctTranscriptSegments, resolveCorrectionProvider } = require('./transcript-correction-client');
 const { alignCorrectionSegments, sameCorrectionFacts } = require('./transcript-correction-utils');
-const { createLocalAsrTelemetry } = require('./local-asr-telemetry');
 const { inspectChannelsVadAssets, runChannelsQualityRecovery } = require('./channels-asr-quality-recovery');
 const {
   inspectCachedChannelsVadAssets,
@@ -459,7 +455,7 @@ const XIAOHONGSHU_SESSION_PARTITION = 'persist:wechat-inbox-sync-xiaohongshu';
 // document request must present the mobile surface; media downloads are not
 // affected by this and keep the shared social headers.
 const XIAOHONGSHU_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const PLUGIN_RUNTIME_VERSION = '1.4.65';
+const PLUGIN_RUNTIME_VERSION = '1.4.66';
 const PLUGIN_RUNTIME_BUILD_MARKER = 'clipboard-link-path-v1+dns-recovery-v1+receipt-reconcile-v1+wechat-navigation-history-v2+macos-cpu-recovery-v1+wechat-article-pacing-v1+ocr-private-first-v1+channels-failure-v1+xhs-comment-diagnostic-v1+xhs-video-diagnostic-v2+xhs-static-document-v1+asr-resume-v1+xhs-comment-recovery-v1+wechat-article-pre-imagepost-v1+zhihu-toutiao-article-v1+xhs-cloud-fallback-v1+fallback-upload-timeout-telemetry-v1+asr-diagnostic-candidate-match-v1';
 
 const LEGACY_OFFICIAL_SYNC_API_BASES = [
@@ -706,7 +702,6 @@ const DEFAULT_SETTINGS = {
   recentSyncFailures: [],
   pendingSyncLifecycleAttempts: [],
   completedSyncReceipts: [],
-  syncDiagnosticOutbox: [],
 };
 
 const XIAOHONGSHU_OCR_MAX_IMAGES = 18;
@@ -3939,7 +3934,8 @@ function mergeSettings(savedSettings, platform = os.platform()) {
     merged.pendingSyncLifecycleAttempts,
   );
   merged.completedSyncReceipts = normalizeCompletedSyncReceipts(merged.completedSyncReceipts);
-  merged.syncDiagnosticOutbox = normalizeOutbox(merged.syncDiagnosticOutbox);
+  // Retire only the former diagnostic queue. Preserve delivery and retry state.
+  delete merged.syncDiagnosticOutbox;
 
   return merged;
 }
@@ -12665,23 +12661,6 @@ async function readTranscriptSegmentsSidecar(outputPath) {
   }
 }
 
-async function readTranscriptEngineSidecar(outputPath) {
-  const output = String(outputPath || '').trim();
-  if (!output) return null;
-  const sidecarPath = output.replace(/\.txt$/i, '') + '.engine.json';
-  try {
-    const text = await fs.promises.readFile(sidecarPath, 'utf8');
-    const payload = JSON.parse(String(text).replace(/^﻿/, ''));
-    return {
-      engine: String(payload && payload.engine || 'unknown'),
-      fallback: Boolean(payload && payload.fallback === true),
-      reason: String(payload && payload.reason || ''),
-    };
-  } catch (error) {
-    return null;
-  }
-}
-
 function getElectronBrowserWindow() {
   try {
     const electron = require('electron');
@@ -18192,7 +18171,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     if (this.__serializedSaveData || typeof this.saveData !== 'function') return;
     const rawSaveData = this.saveData.bind(this);
     this.__serializedSaveData = true;
-    this.syncDiagnosticPersistencePromise = Promise.resolve();
+    this.settingsPersistencePromise = Promise.resolve();
     this.saveData = (settings) => {
       let snapshot = settings;
       try {
@@ -18201,62 +18180,17 @@ class WechatObsidianInboxPlugin extends Plugin {
         // Obsidian settings are plain JSON in production. Preserve the
         // original object if an isolated test supplies a non-JSON fixture.
       }
-      const previous = this.syncDiagnosticPersistencePromise || Promise.resolve();
+      const previous = this.settingsPersistencePromise || Promise.resolve();
       const next = previous
         .catch(() => {})
         .then(() => rawSaveData(snapshot));
-      this.syncDiagnosticPersistencePromise = next;
+      this.settingsPersistencePromise = next;
       return next;
     };
   }
 
-  getSyncDiagnosticReporter() {
-    if (this.syncDiagnosticReporter) return this.syncDiagnosticReporter;
-    this.ensureSerializedSaveData();
-    const currentSettings = this.settings && typeof this.settings === 'object' ? this.settings : {};
-    this.syncDiagnosticReporter = createSyncDiagnosticReporter({
-      initialOutbox: currentSettings.syncDiagnosticOutbox,
-      pluginVersion: PLUGIN_RUNTIME_VERSION,
-      platform: process.platform,
-      getBindings: () => (typeof this.getActiveBindings === 'function' ? this.getActiveBindings() : []),
-      saveOutbox: async (value) => {
-        const syncDiagnosticOutbox = normalizeOutbox(value);
-        this.settings = {
-          ...(this.settings || {}),
-          syncDiagnosticOutbox,
-        };
-        if (typeof this.saveData === 'function') await this.saveData(this.settings);
-      },
-      requestJson: (path, method, body, binding, options) => this.requestJson(
-        path,
-        method,
-        body,
-        binding,
-        options,
-      ),
-    });
-    return this.syncDiagnosticReporter;
-  }
-
-  queueSyncDiagnosticEvent(event, binding) {
-    const attemptId = String(event && event.attemptId || '').trim();
-    // The cloud aggregate uses the server-issued attempt as its denominator.
-    // Legacy lifecycle routes do not provide one, so do not fabricate a
-    // diagnostic event that would look like a measured attempt.
-    if (!/^[A-Za-z0-9_-]{8,128}$/.test(attemptId)) {
-      return { queued: false, reason: 'missing-attempt' };
-    }
-    try {
-      return this.getSyncDiagnosticReporter().enqueue(event, binding);
-    } catch (error) {
-      // Diagnostic reporting must never change the sync result or create a
-      // second user-visible failure. The reporter already keeps the raw error
-      // out of its persisted state.
-      return { queued: false, reason: 'reporter-error' };
-    }
-  }
-
-  queueSyncDiagnosticFailure({
+  // Local support formatting only. Never invoked automatically during sync.
+  formatLocalSyncFailure({
     recordId,
     attemptId,
     diagnosticId,
@@ -18268,7 +18202,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     sourceUrl,
   } = {}) {
     const normalizedRecordId = String(recordId || '').trim();
-    if (!binding || !binding.token) return { queued: false, reason: 'missing-binding' };
+    if (!binding || !binding.token) return null;
     const errorMessage = String(error && error.message || error || '').toLowerCase();
     const transportCode = String(error && error.code || '').toUpperCase();
     const diagnostic = error && error.diagnostic && typeof error.diagnostic === 'object'
@@ -18380,8 +18314,7 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
     let technicalReport;
     try { technicalReport = buildFailureTechnicalReport({
-      // Keep the existing lifecycle and event classification. Only the technical
-      // report carries the original local timeout alongside the submission gate.
+      // The local report can show a timeout and its original submission gate.
       error: timeoutDecision ? {
         ...error, name: error.name, message: error.message, stack: error.stack, cause: error.cause,
         code: 'RECORD_PROCESSING_TIMEOUT',
@@ -18390,7 +18323,7 @@ class WechatObsidianInboxPlugin extends Plugin {
       recordId: normalizedRecordId, attemptId, stage: diagnosticStage,
       retryCount: Number(retryCount) || 0, asrRoot, settings: this.settings,
     }); } catch (_) { technicalReport = unavailableTechnicalReport('read_failed'); }
-    return this.queueSyncDiagnosticEvent({
+    return {
       diagnosticId,
       attemptId,
       syncRecordId: normalizedRecordId,
@@ -18402,10 +18335,10 @@ class WechatObsidianInboxPlugin extends Plugin {
       evidenceCodes,
       technicalReport,
       ...(String(sourceUrl || '').trim() ? { sourceUrl: String(sourceUrl).trim() } : {}),
-    }, binding);
+    };
   }
 
-  // Once per app session, and only to decide whether to mention an update.
+  // Explicit calls only. Startup and failed syncs never request a manifest.
   // Nothing is persisted: this check must never write settings, because a
   // settings write is the one operation that can disturb a user's bindings.
   // Any failure (offline, blocked host, bad JSON) is silent.
@@ -18443,7 +18376,7 @@ class WechatObsidianInboxPlugin extends Plugin {
         new Notice(message, 10000);
         return latest;
       } catch (_) {
-        // Failed checks stay retryable so a later sync failure can show an update prompt.
+        // Failed manual checks stay retryable.
         return '';
       } finally {
         if (this.__pluginUpdateCheckPromise === checkPromise) this.__pluginUpdateCheckPromise = null;
@@ -18456,13 +18389,7 @@ class WechatObsidianInboxPlugin extends Plugin {
   async onload() {
     this.ensureSerializedSaveData();
     const savedSettings = await this.loadData();
-    const savedDiagnosticOutbox = savedSettings && Array.isArray(savedSettings.syncDiagnosticOutbox)
-      ? savedSettings.syncDiagnosticOutbox
-      : null;
-    const diagnosticOutboxNeedsPersistence = Boolean(
-      savedDiagnosticOutbox
-      && normalizeOutbox(savedDiagnosticOutbox).length !== savedDiagnosticOutbox.length,
-    );
+    const discardOldReports = !!savedSettings && Object.prototype.hasOwnProperty.call(savedSettings, 'syncDiagnosticOutbox');
     this.settings = mergeSettings(savedSettings);
     try {
       await this.applySettingsRollbackGuard();
@@ -18473,21 +18400,9 @@ class WechatObsidianInboxPlugin extends Plugin {
       || !savedSettings.clientId
       || shouldPersistNormalizedInboxDir(savedSettings, this.settings)
       || shouldPersistAutoLocalAsrPlatform(savedSettings)
-      || diagnosticOutboxNeedsPersistence) {
+      || discardOldReports) {
       await this.saveData(this.settings);
     }
-    this.localAsrTelemetry = createLocalAsrTelemetry({
-      send: (events) => this.reportLocalAsrTelemetry(events),
-      platform: process.platform,
-      arch: process.arch,
-    });
-    this.localAsrTelemetry.setMetadata({
-      pluginVersion: this.manifest && this.manifest.version ? this.manifest.version : '',
-      engine: this.getLocalAsrEngineKind(),
-    });
-    this.register(() => {
-      if (this.localAsrTelemetry) this.localAsrTelemetry.flush().catch(() => {});
-    });
     this.lastSyncDiagnostic = null;
     this.lastXiaohongshuBrowserDiagnostic = null;
     this.syncStatusBar = typeof this.addStatusBarItem === 'function' ? this.addStatusBarItem() : null;
@@ -18507,10 +18422,6 @@ class WechatObsidianInboxPlugin extends Plugin {
     this.currentProcessingContext = null;
     this.pendingStoppedTranscriptionDeletes = new Map();
     this.syncInboxPromise = null;
-    this.getSyncDiagnosticReporter();
-    this.register(() => {
-      if (this.syncDiagnosticReporter) this.syncDiagnosticReporter.dispose();
-    });
     this.startFeishuImageDisplay();
     {
       const layoutWorkspace = this.app && this.app.workspace;
@@ -18631,8 +18542,6 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
 
     this.startAutoSync();
-    this.getSyncDiagnosticReporter().kick();
-    void this.maybeCheckPluginUpdate().catch(() => {});
   }
 
   async saveSettings(nextSettings, { pendingDoubaoMutation = null } = {}) {
@@ -18640,13 +18549,9 @@ class WechatObsidianInboxPlugin extends Plugin {
     // A caller that forgets the argument must not silently rebuild settings
     // from defaults: that is exactly how bindings were once wiped.
     if (!nextSettings || typeof nextSettings !== 'object') nextSettings = this.settings || {};
-    if (this.syncDiagnosticPersistencePromise) {
-      await this.syncDiagnosticPersistencePromise.catch(() => {});
+    if (this.settingsPersistencePromise) {
+      await this.settingsPersistencePromise.catch(() => {});
     }
-    // A diagnostic enqueue may have persisted a newer outbox while this
-    // settings write was waiting. Keep that latest snapshot so an unrelated
-    // settings update cannot restore an older outbox and lose an event.
-    const latestOutbox = this.settings && this.settings.syncDiagnosticOutbox;
     const latestDoubaoTasks = { ...(this.settings && this.settings.pendingDoubaoTasks || {}) };
     if (pendingDoubaoMutation && pendingDoubaoMutation.key) {
       if (pendingDoubaoMutation.task) latestDoubaoTasks[pendingDoubaoMutation.key] = pendingDoubaoMutation.task;
@@ -18654,7 +18559,6 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
     this.settings = mergeSettings({
       ...(nextSettings || {}),
-      ...(Array.isArray(latestOutbox) ? { syncDiagnosticOutbox: latestOutbox } : {}),
       pendingDoubaoTasks: latestDoubaoTasks,
     });
     this.settings.settingsRevision = (Number(this.settings.settingsRevision) || 0) + 1;
@@ -22240,30 +22144,6 @@ class WechatObsidianInboxPlugin extends Plugin {
     return getLocalAsrInstallRoot(os.homedir(), mode, platform);
   }
 
-  getLocalAsrEngineKind() {
-    try {
-      const root = this.getConfiguredLocalAsrInstallRoot();
-      for (const name of ['transcribe.ps1', 'transcribe.sh', 'transcribe']) {
-        const scriptPath = path.join(root, name);
-        if (!fs.existsSync(scriptPath)) continue;
-        const text = fs.readFileSync(scriptPath, 'utf8');
-        if (/sensevoice/i.test(text)) return 'sensevoice';
-        if (/whisper/i.test(text)) return 'whisper';
-      }
-    } catch (_) {
-      // Engine detection is telemetry-only; never block transcription.
-    }
-    return 'unknown';
-  }
-
-  async reportLocalAsrTelemetry(events) {
-    if (!Array.isArray(events) || !events.length) return;
-    const bindings = typeof this.getActiveBindings === 'function' ? this.getActiveBindings() : [];
-    const binding = Array.isArray(bindings) && bindings.length ? bindings[0] : null;
-    if (!binding) return;
-    await this.requestJson('/telemetry/local-asr', 'POST', { events }, binding, { timeoutMs: 10000 });
-  }
-
   getBundledLocalAsrInstallerPath() {
     const fileName = this.getConfiguredLocalAsrPlatform() === 'darwin' ? 'install-local-asr-macos.sh' : 'install-local-asr.ps1';
     return path.join(this.getPluginBaseDir(), 'local-asr', fileName);
@@ -24091,27 +23971,9 @@ class WechatObsidianInboxPlugin extends Plugin {
       new Notice('本地转写组件正在安装中，请等待当前安装完成后再重试。');
       return await this.localAsrInstallPromise;
     }
-    this.localAsrTelemetry?.track('install_started', {
-      engine: this.getLocalAsrEngineKind(),
-      stage: 'download',
-      code: options.reason || 'manual',
-    });
     this.localAsrInstallPromise = this.doInstallLocalAsr(options);
     try {
-      const result = await this.localAsrInstallPromise;
-      this.localAsrTelemetry?.track('install_succeeded', {
-        engine: this.getLocalAsrEngineKind(),
-        stage: 'selftest',
-        code: result && result.skipped ? 'SKIPPED' : 'INSTALLED',
-      });
-      return result;
-    } catch (error) {
-      this.localAsrTelemetry?.track('install_failed', {
-        engine: this.getLocalAsrEngineKind(),
-        stage: 'download',
-        code: error && error.code || 'INSTALL_FAILED',
-      });
-      throw error;
+      return await this.localAsrInstallPromise;
     } finally {
       this.localAsrInstallPromise = null;
     }
@@ -24173,18 +24035,7 @@ class WechatObsidianInboxPlugin extends Plugin {
           localAsrInstallMode: installMode,
           localTranscriptionCommand: getDefaultLocalTranscriptionCommand(platform, installRoot),
         });
-        this.localAsrTelemetry?.track('engine_selected', {
-          engine: 'sensevoice',
-          stage: 'selftest',
-          code: 'SENSEVOICE_NATIVE',
-        });
         new Notice('SenseVoice 引擎已更新，whisper 保留为兜底。');
-      } else if (!senseVoice.skipped) {
-        this.localAsrTelemetry?.track('install_failed', {
-          engine: 'sensevoice',
-          stage: 'download',
-          code: senseVoice.error && senseVoice.error.code || 'SENSEVOICE_INSTALL_FAILED',
-        });
       }
       return {
         skipped: !senseVoice.success,
@@ -24321,18 +24172,8 @@ class WechatObsidianInboxPlugin extends Plugin {
     }
     const senseVoice = await this.installSenseVoiceNative(installRoot, { asset: senseVoiceAsset });
     if (senseVoice.success) {
-      this.localAsrTelemetry?.track('engine_selected', {
-        engine: 'sensevoice',
-        stage: 'selftest',
-        code: 'SENSEVOICE_NATIVE',
-      });
       new Notice('SenseVoice 引擎已启用，whisper 保留为兜底。');
     } else if (!senseVoice.skipped) {
-      this.localAsrTelemetry?.track('install_failed', {
-        engine: 'sensevoice',
-        stage: 'download',
-        code: senseVoice.error && senseVoice.error.code || 'SENSEVOICE_INSTALL_FAILED',
-      });
       writeLocalAsrInstallLog({
         installRoot,
         platform,
@@ -26435,14 +26276,6 @@ class WechatObsidianInboxPlugin extends Plugin {
       throw error;
     }
     throwIfAborted(options.signal);
-    const telemetryStartedAt = Date.now();
-    const telemetryEngine = this.getLocalAsrEngineKind();
-    this.localAsrTelemetry?.setMetadata({ engine: telemetryEngine });
-    this.localAsrTelemetry?.track('transcribe_started', {
-      engine: telemetryEngine,
-      stage: 'transcribe',
-      code: options.reason || 'sync',
-    });
     const scope = operatorRun(this, audioUrl, options);
     try {
       if (scope) {
@@ -27121,19 +26954,6 @@ class WechatObsidianInboxPlugin extends Plugin {
         }),
       });
       const rawTranscriptionSegments = await readTranscriptSegmentsSidecar(outputPath);
-      const engineState = await readTranscriptEngineSidecar(outputPath);
-      if (engineState && engineState.fallback) {
-        this.localAsrTelemetry?.track('fallback_started', {
-          engine: 'whisper',
-          stage: 'fallback',
-          code: engineState.reason || 'SENSEVOICE_FALLBACK',
-        });
-        this.localAsrTelemetry?.track('fallback_succeeded', {
-          engine: 'whisper',
-          stage: 'fallback',
-          code: engineState.reason || 'SENSEVOICE_FALLBACK',
-        });
-      }
       const corrected = await this.applyAiTranscriptCorrection({
         transcription,
         transcriptionSegments: rawTranscriptionSegments,
@@ -27143,14 +26963,6 @@ class WechatObsidianInboxPlugin extends Plugin {
       const transcriptionSegments = Array.isArray(corrected.transcriptionSegments)
         ? corrected.transcriptionSegments
         : rawTranscriptionSegments;
-      this.localAsrTelemetry?.track('transcribe_succeeded', {
-        engine: engineState && engineState.engine === 'sensevoice-python'
-          ? 'sensevoice'
-          : (engineState && engineState.engine) || telemetryEngine,
-        stage: 'transcribe',
-        durationMs: Date.now() - telemetryStartedAt,
-        code: qualityRetried ? 'QUALITY_RETRY' : 'OK',
-      });
       return options.includeQualityDetails === true
         ? {
           transcription: finalTranscription,
@@ -27175,31 +26987,6 @@ class WechatObsidianInboxPlugin extends Plugin {
         if (abortController.signal.aborted || options.signal?.aborted) error = createAbortError();
         else if (proof && (!streamMissing || proof === 'verified-no-audio-track')) error = silence.silentError(proof);
         else if (markerOnly) error = silence.emptyError();
-      }
-      if (!silence.confirmed(error)) {
-        this.localAsrTelemetry?.track('transcribe_failed', {
-          engine: telemetryEngine,
-          stage: (error && error.channelsStage) || 'transcribe',
-          code: (error && error.code) || 'TRANSCRIPTION_FAILED',
-          durationMs: Date.now() - telemetryStartedAt,
-        });
-        try {
-          const engineState = await readTranscriptEngineSidecar(outputPath);
-          if (engineState && engineState.fallback) {
-            this.localAsrTelemetry?.track('fallback_started', {
-              engine: 'whisper',
-              stage: 'fallback',
-              code: engineState.reason || 'SENSEVOICE_FALLBACK',
-            });
-            this.localAsrTelemetry?.track('fallback_failed', {
-              engine: 'whisper',
-              stage: 'fallback',
-              code: (error && error.code) || 'FALLBACK_FAILED',
-            });
-          }
-        } catch (_) {
-          // Fallback telemetry is best-effort.
-        }
       }
       error.channelsStage = error.channelsStage || channelsStage;
       session.status = isAbortError(error) ? 'cancelled' : error.code === 'TRANSCRIPTION_NO_SPEECH' ? 'no_speech' : 'failed';
@@ -34629,15 +34416,6 @@ class WechatObsidianInboxPlugin extends Plugin {
       await this.reportSyncRecordCompletion(recordId, noteTitle, binding, lifecycle);
       await this.forgetCompletedDailyLimit(binding, recordId);
       if (this.autoSyncController) this.autoSyncController.succeeded(retryKey);
-      try {
-        await this.getSyncDiagnosticReporter().clearRecord({
-          binding,
-          syncRecordId: recordId,
-        });
-      } catch (_) {
-        // Diagnostic cleanup must never turn a confirmed sync completion into
-        // a user-visible completion failure.
-      }
       return null;
     } catch (error) {
       const keepCommit = lifecycle.attemptId && isLegacySyncLifecycleError(error);
@@ -35298,17 +35076,6 @@ class WechatObsidianInboxPlugin extends Plugin {
           });
           continue;
         }
-        this.queueSyncDiagnosticFailure({
-          recordId,
-          attemptId: lifecycle.attemptId,
-          diagnosticId,
-          binding,
-          error,
-          timeoutDecision,
-          stage: progress.stage || 'processing',
-          retryCount: record.retryCount,
-        sourceUrl: sanitizeSourceLink(getDiagnosticSourceUrl(record)),
-        });
         // An interrupted local write must not close an otherwise deliverable
         // cloud result. Give a stalled write one persisted retry, not a loop.
         if (scopedDelivery && lifecycle.enabled && lifecycle.attemptId
@@ -35356,9 +35123,14 @@ class WechatObsidianInboxPlugin extends Plugin {
           }
         }
 
-    const diagnostic = error && error.diagnostic && typeof error.diagnostic === 'object'
-      ? retainedSyncFailureDiagnostic(error.diagnostic, this.settings, true)
-      : null;
+        // Preserve a confirmed timeout decision for local copy only. Never
+        // append diagnostics to a lifecycle request or a fallback submission.
+        const localDetails = timeoutDecision
+          ? { ...error.diagnostic, cloudFallback: timeoutDecision }
+          : error.diagnostic;
+        const diagnostic = localDetails && typeof localDetails === 'object'
+          ? retainedSyncFailureDiagnostic(localDetails, this.settings, true)
+          : null;
         const diagnosticSourceUrl = sanitizeSourceLink(getDiagnosticSourceUrl(record));
         const failedAt = new Date().toISOString();
         let failedTitle = '小红书内容';
@@ -35721,11 +35493,6 @@ class WechatObsidianInboxPlugin extends Plugin {
       const pendingSetupEntries = outstandingFailures.filter(item => item.setupRequired);
       const displayedFailures = failed.filter((item) => !item.partialSaved);
       const waitingForCloud = hasPendingCloudResult(skipped);
-      if (showNotice && displayedFailures.length) {
-        // Offer an update when one exists, without asserting that the current
-        // failure was caused by the plugin version.
-        void this.maybeCheckPluginUpdate({ failureContext: true }).catch(() => {});
-      }
       let finalMessage = buildSyncResultNotice(
         written,
         skipped,
@@ -36443,9 +36210,6 @@ WechatObsidianInboxPlugin.__test = {
   getPlatformArticleBrowserPreferences,
   WechatInboxSettingTab,
   createDiagnosticId,
-  createSyncDiagnosticReporter,
-  getBindingFingerprint,
-  normalizeOutbox,
   getDurablyResolvedFailureRecordIds,
   buildDouyinFallbackMarkdown,
   buildXiaohongshuFallbackMarkdown,

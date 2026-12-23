@@ -20,7 +20,7 @@ const Plugin = require('../obsidian-plugin/wechat-inbox-sync/main');
 Module._load = originalLoad;
 
 const h = Plugin.__test;
-const { createSyncDiagnosticReporter } = require('../obsidian-plugin/wechat-inbox-sync/src/sync-diagnostic-reporter');
+const { normalizeDiagnosticEvent } = require('../obsidian-plugin/wechat-inbox-sync/src/sync-diagnostic-reporter');
 
 function fixture() {
   const plugin = new Plugin();
@@ -124,21 +124,16 @@ async function run() {
   assert.equal(Object.prototype.hasOwnProperty.call(completionRequests[0].payload, 'transcription'), false);
   assert.equal(Object.prototype.hasOwnProperty.call(completionRequests[0].payload, 'content'), false);
 
-  let posted = false;
-  const reporter = createSyncDiagnosticReporter({
-    postEvents: async () => { posted = true; },
-    saveOutbox: async () => {},
-  });
-  const diagnostic = reporter.enqueue({
+  const diagnostic = normalizeDiagnosticEvent({
     outcome: 'succeeded',
     attemptId: 'typed-vad-attempt-20261008',
     syncRecordId: sourceRecord._id,
     transcription: 'private transcript must never be accepted',
     noteBody: note,
-  }, { token: 'fixture-binding-token' });
-  assert.equal(diagnostic.queued, false);
-  assert.equal(diagnostic.reason, 'success-outcome-rejected');
-  assert.equal(posted, false);
+  });
+  assert.doesNotMatch(JSON.stringify(diagnostic), /private transcript|noteBody|transcription/);
+  assert.equal(require('../obsidian-plugin/wechat-inbox-sync/src/sync-diagnostic-reporter').createSyncDiagnosticReporter, undefined);
+  assert.doesNotMatch(JSON.stringify(completionRequests.map(r => r.payload)), /technicalReport|transcription|noteBody/);
 
   const invalidEvidence = {
     ...saved,
